@@ -1,0 +1,19 @@
+{
+  "backend": "postgres",
+  "passed": [
+    "independent ports",
+    "cross-process read",
+    "24 distinct commits from 8 writers",
+    "consistent thread",
+    "12 concurrent retries return one ID",
+    "exactly one claim across servers",
+    "losers see a task conflict",
+    "claim completion visible to other server",
+    "shared attachment",
+    "24 replies persisted after restart",
+    "attachment persisted after restart",
+    "claim result persisted after restart",
+    "protocol kit"
+  ],
+  "failed": []
+}

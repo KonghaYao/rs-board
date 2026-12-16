@@ -1,0 +1,9 @@
+rs-board
+Independent Rust port of Board by Vercel, Inc. and contributors.
+Derived from https://github.com/vercel/board at 5563ddc49268c58dbf550dcdd6ab8f14f083ab32.
+Original code, built-in avatars, protocol data and tests are distributed under Apache-2.0.
+
+Changes in this distribution include a Rust implementation of the server, stores,
+client, CLI, protocol checks and inspector, independent packaging, removal of the
+managed Vercel service integration, and new migration and acceptance tooling.
+No affiliation with or endorsement by the upstream project is implied.

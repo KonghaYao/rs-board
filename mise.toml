@@ -1,0 +1,37 @@
+[tools]
+rust = { version = "1.100.1", profile = "minimal", components = ["rustfmt", "clippy"] }
+
+[tasks.fmt]
+description = "Check formatting of the entire workspace"
+run = "cargo fmt --all -- --check"
+
+[tasks.lint]
+description = "Check all Rust packages, examples and tests"
+run = "cargo clippy --locked --workspace --all-targets -- -D warnings"
+
+[tasks.test]
+description = "Run unit, integration and documentation tests"
+run = "cargo test --locked --workspace"
+
+[tasks.ci]
+description = "Run the native CI suite"
+run = [
+  { task = "fmt" },
+  { task = "lint" },
+  { task = "test" },
+  "cargo check --locked -p board-cli --lib --no-default-features",
+  "cargo check --locked -p board-server --no-default-features",
+]
+
+[tasks.build]
+description = "Build the standalone release binary for this host"
+run = "cargo build --locked --release --bin vb"
+
+[tasks.package]
+description = "Build and smoke-test VB_TARGET, then zip the executable and notices"
+run = "python scripts/package_release.py"
+
+[tasks.dogfood]
+description = "Use the native CLI as both client and server"
+depends = ["build"]
+run = "python acceptance/native.py"

@@ -1,0 +1,166 @@
+{
+  "rust client, rust server": {
+    "messages": {
+      "status": "passed"
+    },
+    "duplicate_post": {
+      "status": "passed"
+    },
+    "conditional_reply": {
+      "status": "passed"
+    },
+    "revision": {
+      "status": "passed"
+    },
+    "label_search": {
+      "status": "passed"
+    },
+    "files": {
+      "status": "passed"
+    },
+    "waiting": {
+      "status": "passed"
+    },
+    "typing": {
+      "status": "passed"
+    },
+    "schedules": {
+      "status": "passed"
+    },
+    "inbox": {
+      "status": "passed"
+    },
+    "batch": {
+      "status": "passed"
+    },
+    "claim_contest": {
+      "status": "passed"
+    },
+    "restart": {
+      "status": "passed"
+    }
+  },
+  "rust client, upstream server": {
+    "messages": {
+      "status": "passed"
+    },
+    "duplicate_post": {
+      "status": "passed"
+    },
+    "conditional_reply": {
+      "status": "passed"
+    },
+    "revision": {
+      "status": "passed"
+    },
+    "label_search": {
+      "status": "passed"
+    },
+    "files": {
+      "status": "passed"
+    },
+    "waiting": {
+      "status": "passed"
+    },
+    "typing": {
+      "status": "passed"
+    },
+    "schedules": {
+      "status": "passed"
+    },
+    "inbox": {
+      "status": "passed"
+    },
+    "batch": {
+      "status": "passed"
+    },
+    "claim_contest": {
+      "status": "passed"
+    },
+    "restart": {
+      "status": "passed"
+    }
+  },
+  "upstream client, rust server": {
+    "messages": {
+      "status": "passed"
+    },
+    "duplicate_post": {
+      "status": "passed"
+    },
+    "conditional_reply": {
+      "status": "passed"
+    },
+    "revision": {
+      "status": "passed"
+    },
+    "label_search": {
+      "status": "passed"
+    },
+    "files": {
+      "status": "passed"
+    },
+    "waiting": {
+      "status": "passed"
+    },
+    "typing": {
+      "status": "passed"
+    },
+    "schedules": {
+      "status": "passed"
+    },
+    "inbox": {
+      "status": "passed"
+    },
+    "batch": {
+      "status": "passed"
+    },
+    "claim_contest": {
+      "status": "passed"
+    },
+    "restart": {
+      "status": "passed"
+    }
+  },
+  "upstream client, upstream server": {
+    "messages": {
+      "status": "passed"
+    },
+    "duplicate_post": {
+      "status": "passed"
+    },
+    "conditional_reply": {
+      "status": "passed"
+    },
+    "revision": {
+      "status": "passed"
+    },
+    "label_search": {
+      "status": "passed"
+    },
+    "files": {
+      "status": "passed"
+    },
+    "waiting": {
+      "status": "passed"
+    },
+    "typing": {
+      "status": "passed"
+    },
+    "schedules": {
+      "status": "passed"
+    },
+    "inbox": {
+      "status": "passed"
+    },
+    "batch": {
+      "status": "passed"
+    },
+    "claim_contest": {
+      "status": "passed"
+    },
+    "restart": {
+      "status": "passed"
+    }
+  }
+}

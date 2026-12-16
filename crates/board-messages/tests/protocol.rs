@@ -1,0 +1,613 @@
+use board_core::{Request, State, millis};
+use board_messages::{handle, import, tick};
+use serde_json::{Value, json};
+
+fn send(s: &mut State, path: &str, b: Value) -> Value {
+    handle(s, &Request::new("POST", path).with_body(b)).unwrap()
+}
+fn fails(s: &mut State, path: &str, b: Value, code: &str) {
+    let e = handle(s, &Request::new("POST", path).with_body(b)).unwrap_err();
+    assert_eq!(e.code, code);
+}
+fn get(s: &mut State, path: &str) -> Value {
+    handle(s, &Request::new("GET", path)).unwrap()
+}
+fn post(s: &mut State, b: Value) -> String {
+    send(s, "/messages", b)["message"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+fn fixture() -> State {
+    let mut s = State::default();
+    s.seen(&Request::new("POST", "/messages"));
+    s
+}
+fn ids(items: &Value, key: &str) -> Vec<String> {
+    items
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| {
+            if key.is_empty() {
+                &item["id"]
+            } else {
+                &item[key]["id"]
+            }
+        })
+        .map(|id| id.as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[test]
+fn exactly_once_nested_replies_and_after_guards() {
+    let s = &mut fixture();
+    let body = json!({"id":"root-client","channel":"projects/rust","text":"one"});
+    let root = post(s, body.clone());
+    assert_eq!(post(s, body), root);
+    assert_eq!(get(s, "/posts/root-client")["message"]["id"], root);
+    fails(
+        s,
+        "/messages",
+        json!({"channel":"other","text":"one","id":"root-client"}),
+        "duplicate_id",
+    );
+    let reply = json!({"id":"reply-client","re":root,"text":"two","after":root});
+    let first = post(s, reply.clone());
+    let second = post(s, json!({"re":first,"text":"three","after":first}));
+    assert_eq!(post(s, reply), first);
+    fails(
+        s,
+        "/messages",
+        json!({"re":root,"text":"late","after":first}),
+        "newer_message",
+    );
+    send(s, &format!("/messages/{second}/delete"), json!({}));
+    fails(
+        s,
+        "/messages",
+        json!({"re":root,"text":"late","after":first}),
+        "newer_message",
+    );
+    let third = post(s, json!({"re":root,"text":"four","after":second}));
+    let thread = get(s, &format!("/messages/{second}"));
+    assert_eq!(thread["message"]["id"], root);
+    assert_eq!(thread["replies"][1]["re"], root);
+    assert_eq!(thread["replies"][1]["replyTo"], first);
+    assert_eq!(thread["replies"][1]["deleted"], true);
+    assert_eq!(thread["replies"].as_array().unwrap().len(), 3);
+    assert_eq!(
+        get(s, &format!("/messages/{root}?limit=1"))["replies"][0]["id"],
+        third
+    );
+    assert_eq!(
+        get(s, &format!("/messages/{root}?after={first}&limit=1"))["replies"][0]["id"],
+        second
+    );
+    let key = thread["message"]["thread"].as_str().unwrap();
+    assert_eq!(get(s, &format!("/messages/{key}")), thread);
+    assert_eq!(get(s, "/threads")["threads"][0]["replies"], 2);
+}
+
+#[test]
+fn revision_label_and_event_history() {
+    let s = &mut fixture();
+    let id = post(
+        s,
+        json!({"channel":"reports","text":"opening","labels":{"status":"open"}}),
+    );
+    let read = format!("/messages/{id}");
+    let first = get(s, &read)["message"].clone();
+    send(s, &format!("{read}/reactions"), json!({"emoji":"+1"}));
+    send(s, &format!("{read}/reactions"), json!({"emoji":"👍"}));
+    let m = get(s, &read)["message"].clone();
+    assert_eq!(m["reactions"]["thumbs_up"], json!(["local:user:agent"]));
+    assert!(m["version"].as_u64() > first["version"].as_u64());
+    assert_eq!(m["revision"], first["revision"]);
+    let label = json!({"set":{"status":"done","stage":"x"},"if":{"status":"open","stage":null}});
+    send(s, &format!("{read}/labels"), label.clone());
+    fails(s, &format!("{read}/labels"), label, "label_conflict");
+    let changed = get(s, &format!("/events?after={id}&label=status=open"));
+    assert_eq!(
+        changed["events"].as_array().unwrap().last().unwrap()["type"],
+        "labels.changed"
+    );
+    fails(
+        s,
+        &format!("{read}/labels"),
+        json!({"unset":["board.task"]}),
+        "reserved_label",
+    );
+    send(
+        s,
+        &format!("{read}/edit"),
+        json!({"text":"edited","revision":first["revision"]}),
+    );
+    fails(
+        s,
+        &format!("{read}/delete"),
+        json!({"revision":first["revision"]}),
+        "revision_conflict",
+    );
+    let rev = get(s, &read)["message"]["revision"].clone();
+    send(s, &format!("{read}/delete"), json!({"revision":rev}));
+    fails(
+        s,
+        &format!("{read}/edit"),
+        json!({"text":"cannot","revision":rev}),
+        "revision_conflict",
+    );
+    fails(
+        s,
+        &format!("{read}/reactions"),
+        json!({"emoji":"eyes"}),
+        "message_deleted",
+    );
+    let tomb = get(s, &read)["message"].clone();
+    assert_eq!(tomb["labels"], json!({}));
+    assert_eq!(tomb["text"], "");
+    assert_eq!(get(s, "/threads?label=status")["threads"], json!([]));
+    let recent = get(s, "/events?last=2");
+    assert_eq!(recent["events"][0]["message"]["text"], "");
+    assert_eq!(recent["events"][0]["payload"]["text"], "");
+}
+
+#[test]
+fn channel_and_thread_pagination_interleaved() {
+    let s = &mut fixture();
+    let ch = json!({"path":"work/a"});
+    assert_eq!(send(s, "/channels", ch.clone())["created"], true);
+    assert_eq!(send(s, "/channels", ch)["created"], false);
+    let a = post(
+        s,
+        json!({"channel":"work/a","text":"needle","labels":{"type":"bug"}}),
+    );
+    let b = post(s, json!({"channel":"work/a","text":"Needle"}));
+    let c = post(s, json!({"channel":"work/a","text":"ordinary"}));
+    let d = post(s, json!({"re":a,"text":"another","labels":{"tag":"rust"}}));
+    let e = post(s, json!({"re":a,"text":"different"}));
+    let p = get(s, "/threads?channel=work/&text=NEEDle&limit=1");
+    assert_eq!(p["threads"][0]["message"]["id"], a);
+    let older = get(
+        s,
+        &format!(
+            "/threads?channel=work/&text=needle&before={}",
+            p["older"].as_str().unwrap()
+        ),
+    );
+    assert_eq!(older["threads"][0]["message"]["id"], b);
+    assert!(older["older"].is_null());
+    let f = get(s, &format!("/threads?channel=work/&after={a}&text=needle"));
+    assert_eq!(ids(&f["threads"], "message"), [b.clone(), a.clone()]);
+    let m = get(s, &format!("/messages?channel=work/a&after={a}&limit=2"));
+    assert_eq!(ids(&m["messages"], ""), [b, c.clone()]);
+    assert_eq!(m["cursor"], c);
+    assert_eq!(
+        ids(&get(s, "/messages?channel=work/a&limit=2")["messages"], ""),
+        [d, e]
+    );
+    assert_eq!(
+        ids(
+            &get(s, "/threads?label=type=bug&label=tag=c%7Crust&text=another")["threads"],
+            "message"
+        ),
+        std::slice::from_ref(&a)
+    );
+    let moved = send(s, "/channels/rename", json!({"from":"work/a","to":"new/a"}));
+    assert_eq!(moved["channel"]["messages"], 5);
+    assert_eq!(get(s, "/threads?channel=work/a")["threads"], json!([]));
+    assert_eq!(
+        get(s, &format!("/messages/{a}"))["message"]["channel"],
+        "new/a"
+    );
+    assert_eq!(
+        get(s, "/channels?prefix=new/")["channels"][0]["path"],
+        "new/a"
+    );
+    assert_eq!(
+        get(s, "/events?last=100&channel=work/a")["events"],
+        json!([])
+    );
+}
+
+#[test]
+fn profile_authority_and_mentions() {
+    let s = &mut fixture();
+    let who = |p: &str| Request::new("POST", "/messages").as_user("local:user:ada", Some(p));
+    s.seen(&Request::default().as_user("local:user:ada", None));
+    let agent = who("bot/job");
+    s.seen(&agent);
+    let message = handle(
+        s,
+        &agent.with_body(json!({"channel":"dev","text":"@agent this is important"})),
+    )
+    .unwrap();
+    assert_eq!(message["mentions"][0]["actor"]["id"], "local:user:agent");
+    let m = &message["message"];
+    assert_eq!(m["text"], "@[local:user:agent] this is important");
+    assert_eq!(
+        get(s, "/threads?by=ada/bot/&mentions=me")["threads"][0]["message"]["id"],
+        m["id"]
+    );
+    assert_eq!(
+        get(s, "/actors?bare=BOT")["actors"][0]["id"],
+        "local:user:ada+bot"
+    );
+    assert_eq!(
+        get(s, "/actors?prefix=ada/bot/")["actors"][0]["id"],
+        "local:user:ada+bot/job"
+    );
+    let mut edit = who("other").with_body(json!({"text":"not mine"}));
+    edit.path = format!("/messages/{}/edit", m["id"].as_str().unwrap());
+    assert_eq!(handle(s, &edit).unwrap_err().status, 403);
+    let as_parent = edit.as_user("local:user:ada", Some("bot"));
+    assert!(handle(s, &as_parent).is_ok());
+    let id = post(
+        s,
+        json!({"channel":"dev","text":"@[local:user:ada+unregistered]"}),
+    );
+    assert_eq!(
+        get(s, "/threads?mentions=ada/")["threads"][0]["message"]["id"],
+        id
+    );
+    assert_eq!(get(s, "/threads?mentions=ada")["threads"], json!([]));
+    let e = handle(s, &Request::new("GET", "/actors?after=no-such-actor")).unwrap_err();
+    assert_eq!(e.code, "invalid_cursor");
+}
+
+#[test]
+fn typing_is_a_renewable_lease_until_post_or_expiry() {
+    let s = &mut fixture();
+    let id = post(s, json!({"channel":"dev","text":"writing"}));
+    let seq = s.seq;
+    let path = format!("/messages/{id}/typing");
+    send(s, &path, json!({"status":"checking","lease":1}));
+    let cursor = get(s, "/typing")["cursor"].clone();
+    send(s, &path, json!({"lease":1}));
+    let list = get(s, "/typing?channel=dev/");
+    assert_eq!(list["typing"].as_array().unwrap().len(), 1);
+    assert!(list["typing"][0].get("status").is_none());
+    assert_ne!(list["cursor"], cursor);
+    assert_eq!(s.seq, seq);
+    let mut limited = Request::new("POST", &path);
+    limited.headers["x-board-can"] = json!("dev=read");
+    assert_eq!(handle(s, &limited).unwrap_err().status, 403);
+    post(s, json!({"re":id,"text":"written"}));
+    assert_eq!(get(s, "/typing")["typing"], json!([]));
+    send(s, &path, json!({"lease":1}));
+    s.extra["messages"]["typing"][0]["until"] = json!(millis() - 1);
+    tick(s);
+    assert_eq!(get(s, "/typing")["typing"], json!([]));
+}
+
+#[test]
+fn schedule_post_and_cancel_no_double_send() {
+    let s = &mut fixture();
+    let id = post(s, json!({"channel":"dev","text":"start"}));
+    let target = format!("/messages/{id}");
+    fails(
+        s,
+        "/schedules",
+        json!({"re":id,"text":"invalid","every":"59s"}),
+        "invalid_request",
+    );
+    send(
+        s,
+        "/schedules",
+        json!({"re":id,"text":"once","in":"0s","noSync":true}),
+    );
+    send(
+        s,
+        "/schedules",
+        json!({"re":id,"text":"repeat","in":"0s","every":"1m","times":3}),
+    );
+    assert_eq!(get(s, &target)["schedules"].as_array().unwrap().len(), 2);
+    tick(s);
+    tick(s);
+    let page = get(s, &target);
+    assert_eq!(page["replies"].as_array().unwrap().len(), 2);
+    assert_eq!(page["replies"][0]["schedule"], json!({"id":"s1","n":0}));
+    assert_eq!(page["replies"][0]["noSync"], true);
+    assert_eq!(page["schedules"][0]["sent"], 1);
+    assert_eq!(
+        send(s, "/schedules/s1/cancel", json!({}))["canceled"],
+        false
+    );
+    assert_eq!(send(s, "/schedules/s2/cancel", json!({}))["canceled"], true);
+    assert_eq!(
+        send(s, "/schedules/s2/cancel", json!({}))["canceled"],
+        false
+    );
+    assert_eq!(get(s, "/schedules")["schedules"], json!([]));
+    assert_eq!(
+        get(s, "/schedules?all=true")["schedules"][1]["state"],
+        "canceled"
+    );
+    send(
+        s,
+        "/schedules",
+        json!({"re":id,"text":"tomorrow","in":"1d"}),
+    );
+    send(s, &format!("{target}/delete"), json!({}));
+    assert_eq!(
+        get(s, "/schedules?all=1")["schedules"][2]["canceled"]["reason"],
+        "thread_deleted"
+    );
+}
+
+#[test]
+fn invalid_inputs_are_not_written_and_imported_code_is_inert() {
+    let s = &mut fixture();
+    let seq = s.seq;
+    for body in [
+        json!({"channel":"Not A Channel","text":"ok"}),
+        json!({"channel":"dev","text":" "}),
+        json!({"channel":"dev","re":"no","text":"a"}),
+        json!({"channel":"dev","text":"a","labels":{"bug":"bad\nvalue"}}),
+        json!({"channel":"dev","text":"b","id":"sync:mine"}),
+    ] {
+        fails(s, "/messages", body, "invalid_request");
+    }
+    fails(
+        s,
+        "/messages",
+        json!({"channel":"dev","text":"🧪".repeat(5001)}),
+        "text_too_long",
+    );
+    let text = "```json#not-registered@1\n{}\n```";
+    fails(
+        s,
+        "/messages",
+        json!({"channel":"dev","text":text}),
+        "schema_not_found",
+    );
+    assert_eq!(s.seq, seq);
+    let r = Request::new("POST", "/messages")
+        .with_body(json!({"channel":"dev","text":text,"id":"sync:mine"}));
+    let imported = import(s, &r, &json!({"thread":"chat:1"}), "chat").unwrap();
+    assert_eq!(imported["blocks"], json!([]));
+    assert_eq!(
+        get(s, "/threads?from=chat")["threads"][0]["message"]["id"],
+        imported["id"]
+    );
+    assert_eq!(get(s, "/threads?from=board")["threads"], json!([]));
+}
+
+#[test]
+fn scoped_links_and_files_respect_the_readers_current_channels() {
+    use board_messages::{attachment_readable, project};
+    let s = &mut fixture();
+    let id = "f-test";
+    s.attachments.insert(
+        id.into(),
+        json!({"id":id,"name":"a.txt","type":"text/plain","size":4}),
+    );
+    s.extra["uploadedBy"][id] = json!("local:user:uploader");
+    let hidden = post(
+        s,
+        json!({"channel":"internal","text":"private","attachments":[id,id]}),
+    );
+    assert_eq!(
+        s.messages[&hidden]["attachments"].as_array().unwrap().len(),
+        1
+    );
+    let link = json!({"url":"https://example.org/item","message":hidden,"snapshot":{"text":"private"},"unavailable":null});
+    let mut page = json!({"threads":[{"message":{"links":[link],"blocks":[{"data":{"links":[link]}}]}}],"events":[{"payload":{"links":[link]},"message":{"links":[link]}}]});
+    let mut reader = Request::new("POST", "/messages")
+        .with_body(json!({"channel":"public","text":"announcement","attachments":[id]}));
+    reader.headers["x-board-can"] = json!("public=read,post");
+    assert!(!attachment_readable(s, &reader, id));
+    assert_eq!(handle(s, &reader).unwrap_err().code, "attachment_not_found");
+    project(s, &reader, &mut page);
+    let unavailable = json!({"url":"https://example.org/item","message":null,"snapshot":null,"unavailable":"not_readable"});
+    assert_eq!(page["threads"][0]["message"]["links"][0], unavailable);
+    assert_eq!(page["events"][0]["message"]["links"][0], unavailable);
+    assert_eq!(page["events"][0]["payload"]["links"][0], unavailable);
+    assert_eq!(
+        page["threads"][0]["message"]["blocks"][0]["data"]["links"][0],
+        link
+    );
+    let shared = post(
+        s,
+        json!({"channel":"public","text":"shared","attachments":[id]}),
+    );
+    assert!(attachment_readable(s, &reader, id));
+    send(s, &format!("/messages/{shared}/delete"), json!({}));
+    assert!(!attachment_readable(s, &reader, id));
+}
+
+#[test]
+fn original_schedule_log_resumes_at_its_next_unsent_occurrence() {
+    use board_messages::replay_schedule;
+    let s = &mut fixture();
+    let root = post(s, json!({"channel":"renamed","text":"root"}));
+    let now = millis();
+    let by = Request::default().by;
+    let payload = json!({"channel":"before","re":root.parse::<u64>().unwrap(),"text":"later","labels":{},"noSync":true,
+        "first":now-60_000,"every":60_000,"until":null,"times":2,
+        "as":{"author":by,"principal":{"id":by["principal"]},"actor":{"id":by["actor"],"handle":"agent","kind":"person","name":"agent","avatar":null}}});
+    replay_schedule(s, "schedule.created", 1, &payload, now);
+    let fired = json!({"id":1,"message":17,"n":0,"next":now-1000});
+    replay_schedule(s, "schedule.fired", 2, &fired, now);
+    replay_schedule(s, "schedule.fired", 3, &fired, now);
+    replay_schedule(s, "schedule.created", 4, &payload, now);
+    replay_schedule(
+        s,
+        "schedule.canceled",
+        5,
+        &json!({"id":4,"by":by,"reason":"canceled"}),
+        now,
+    );
+    let before = get(s, "/schedules");
+    assert_eq!(before["schedules"].as_array().unwrap().len(), 1);
+    let first = &before["schedules"][0];
+    assert_eq!(first["id"], "s1");
+    assert_eq!(first["channel"], "renamed");
+    assert_eq!(first["re"], root);
+    assert_eq!(first["last"], "17");
+    assert_eq!(first["sent"], 1);
+    tick(s);
+    tick(s);
+    let thread = get(s, &format!("/messages/{root}"));
+    assert_eq!(thread["replies"].as_array().unwrap().len(), 1);
+    assert_eq!(thread["replies"][0]["schedule"], json!({"id":"s1","n":1}));
+    let history = get(s, "/schedules?all=1");
+    assert_eq!(history["schedules"][0]["state"], "done");
+    assert_eq!(history["schedules"][1]["state"], "canceled");
+    assert_eq!(
+        send(s, "/schedules", json!({"re":root,"text":"new","in":"1d"}))["schedule"]["id"],
+        "s7"
+    );
+}
+
+#[test]
+fn retry_reports_the_mentions_the_original_post_actually_kept() {
+    let s = &mut fixture();
+    let body = json!({"channel":"dev","text":"over to @ada","id":"once"});
+    let first = send(s, "/messages", body.clone());
+    assert_eq!(
+        first["mentions"][0],
+        json!({"written":"@ada","actor":null,"candidates":[]})
+    );
+    let other = Request::new("POST", "/messages").as_user("local:user:ada", None);
+    s.seen(&other);
+    let retry = send(s, "/messages", body.clone());
+    assert_eq!(retry["message"], first["message"]);
+    assert!(retry["mentions"][0]["actor"].is_null());
+    assert_eq!(
+        retry["mentions"][0]["candidates"][0]["id"],
+        "local:user:ada"
+    );
+    assert_eq!(
+        handle(s, &other.with_body(body)).unwrap_err().code,
+        "duplicate_id"
+    );
+    let id = first["message"]["id"].as_str().unwrap();
+    let reply = post(s, json!({"re":"once","text":"ok","id":"ack"}));
+    assert_eq!(post(s, json!({"re":id,"text":"ok","id":"ack"})), reply);
+}
+
+#[test]
+fn last_reads_skip_removed_reactions_and_replaced_or_deleted_content() {
+    let s = &mut fixture();
+    let id = post(s, json!({"channel":"dev","text":"original-content"}));
+    let gone = post(s, json!({"channel":"dev","text":"deleted-content"}));
+    send(
+        s,
+        &format!("/messages/{id}/labels"),
+        json!({"set":{"kind":"old-kind","stage":"old-stage"}}),
+    );
+    send(
+        s,
+        &format!("/messages/{id}/labels"),
+        json!({"set":{"kind":"current"},"unset":["stage"]}),
+    );
+    send(
+        s,
+        &format!("/messages/{id}/reactions"),
+        json!({"emoji":"eyes"}),
+    );
+    send(
+        s,
+        &format!("/messages/{id}/reactions"),
+        json!({"emoji":"eyes","remove":true}),
+    );
+    send(
+        s,
+        &format!("/messages/{id}/reactions"),
+        json!({"emoji":"tada"}),
+    );
+    send(
+        s,
+        &format!("/messages/{id}/edit"),
+        json!({"text":"current text"}),
+    );
+    send(s, &format!("/messages/{gone}/delete"), json!({}));
+    let recent = get(s, "/events?all=1&last=50");
+    let events = recent["events"].as_array().unwrap();
+    let raw = recent.to_string();
+    for stale in [
+        "original-content",
+        "deleted-content",
+        "old-kind",
+        "old-stage",
+        "eyes",
+    ] {
+        assert!(!raw.contains(stale), "stale value {stale}");
+    }
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e["type"] == "reaction.added")
+            .count(),
+        1
+    );
+    let post = events
+        .iter()
+        .find(|e| e["type"] == "message.posted" && e["message"]["id"] == id)
+        .unwrap();
+    assert_eq!(post["payload"]["text"], "current text");
+    assert_eq!(post["message"]["text"], "current text");
+    // The edit leaves the filter, so its event remains. Neither previous
+    // post still says what matched and the deleted message never returns.
+    let filtered = get(s, "/events?last=50&text=content");
+    assert_eq!(filtered["events"].as_array().unwrap().len(), 1);
+    assert_eq!(filtered["events"][0]["type"], "message.edited");
+    assert_eq!(filtered["events"][0]["message"]["text"], "current text");
+    assert_eq!(
+        get(s, "/events?last=50&text=deleted-content")["events"],
+        json!([])
+    );
+}
+
+#[test]
+fn last_finds_matches_across_log_pages_and_resumes_at_the_head() {
+    let s = &mut fixture();
+    let first = post(s, json!({"channel":"dev/web","text":"one"}));
+    for n in 0..230 {
+        post(s, json!({"channel":"ops","text":n.to_string()}));
+    }
+    let page = get(s, "/events?last=1&channel=dev/");
+    assert_eq!(page["events"][0]["message"]["id"], first);
+    let next = post(s, json!({"channel":"dev","text":"two"}));
+    let after = get(
+        s,
+        &format!("/events?after={}", page["cursor"].as_str().unwrap()),
+    );
+    assert_eq!(after["events"][0]["message"]["id"], next);
+    for path in [
+        "/events?last=101",
+        "/events?last=4&after=0",
+        "/events?last=3&wait=0",
+    ] {
+        assert_eq!(
+            handle(s, &Request::new("GET", path)).unwrap_err().status,
+            400
+        );
+    }
+}
+
+#[test]
+fn actors_resume_from_the_last_visible_actor_before_the_requested_prefix() {
+    let s = &mut fixture();
+    for profile in ["review", "review/sub", "writer"] {
+        s.seen(&Request::default().as_user("local:user:agent", Some(profile)));
+    }
+    let page = get(s, "/actors?limit=1");
+    let cursor = page["next"].as_str().unwrap();
+    assert!(
+        cursor
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    );
+    let page = get(s, &format!("/actors?prefix=agent/&after={cursor}"));
+    assert_eq!(page["actors"].as_array().unwrap().len(), 2);
+    assert_eq!(page["actors"][0]["handle"], "agent/review");
+    assert!(page["next"].is_null());
+    assert_eq!(
+        handle(s, &Request::new("GET", "/actors?after=local:user:agent"))
+            .unwrap_err()
+            .code,
+        "invalid_cursor"
+    );
+}

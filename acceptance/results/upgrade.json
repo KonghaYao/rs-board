@@ -1,0 +1,24 @@
+{
+  "passed": [
+    "upgrade legacy directory",
+    "same JSON for read review",
+    "same JSON for read 2",
+    "same JSON for read 6",
+    "same JSON for tasks work",
+    "same JSON for channels",
+    "same JSON for grants",
+    "same JSON for inbox",
+    "same JSON for schedules --all",
+    "same JSON for schemas",
+    "same JSON for read ops",
+    "repeat original idempotency key",
+    "download old bytes",
+    "write after import",
+    "restart neither lost nor replayed data",
+    "original identity persists",
+    "task claim persists",
+    "source A2 log remains intact",
+    "SQLite integrity"
+  ],
+  "failed": []
+}

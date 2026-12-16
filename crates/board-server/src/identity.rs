@@ -1,0 +1,175 @@
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
+use board_core::{Error, Request, Result, millis};
+use chrono::{DateTime, SecondsFormat};
+use p256::ecdsa::{Signature, SigningKey, signature::Signer};
+use rand::rngs::OsRng;
+use regex::Regex;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{fs, io::Write, path::PathBuf, sync::LazyLock};
+
+pub struct Identity {
+    pub handle: String,
+    pub token: String,
+    pub expires: String,
+    expires_ms: i64,
+    pub audience: String,
+}
+impl Identity {
+    pub fn issue(audience: &str, handle: &str) -> Self {
+        let issued = millis() / 1000;
+        let exp = issued + 30 * 24 * 3600;
+        let jwt = format!(
+            "{}.{}",
+            B64.encode(br#"{"alg":"ES256","kid":"local","typ":"JWT"}"#),
+            B64.encode(
+                json!({"iss":"board:local","aud":audience,"sub":handle,"iat":issued,"exp":exp})
+                    .to_string()
+            )
+        );
+        let key = SigningKey::random(&mut OsRng);
+        let sig: Signature = key.sign(jwt.as_bytes());
+        let token = format!("{jwt}.{}", B64.encode(sig.to_bytes()));
+        Self {
+            handle: handle.to_owned(),
+            token,
+            expires: DateTime::from_timestamp(exp, 0)
+                .unwrap()
+                .to_rfc3339_opts(SecondsFormat::Millis, true),
+            expires_ms: exp * 1000,
+            audience: audience.to_string(),
+        }
+    }
+    pub fn save(&self) -> anyhow::Result<LocalToken> {
+        let dir = board_client::config_dir()?.join("local");
+        fs::create_dir_all(&dir)?;
+        let path = dir.join(format!(
+            "{}.json",
+            &hex::encode(Sha256::digest(self.audience.as_bytes()))[..32]
+        ));
+        let mut options = fs::OpenOptions::new();
+        options.create(true).truncate(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let tmp = dir.join(format!(".{}.tmp", uuid::Uuid::new_v4()));
+        let mut file = options.open(&tmp)?;
+        write!(
+            file,
+            "{}",
+            json!({"url":self.audience,"token":self.token,"handle":self.handle})
+        )?;
+        drop(file);
+        fs::rename(tmp, &path)?;
+        Ok(LocalToken(path))
+    }
+    pub fn authenticate(&self, r: Request, tailnet: bool, audience: &str) -> Result<Request> {
+        let supplied = r.headers["authorization"]
+            .as_str()
+            .and_then(|s| s.strip_prefix("Bearer "));
+        let own = audience == self.audience
+            && supplied == Some(&self.token)
+            && millis() < self.expires_ms;
+        static LOGIN: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"^[a-z0-9][a-z0-9._-]{0,63}@[a-z0-9][a-z0-9.-]{0,127}$").unwrap()
+        });
+        let login = r.headers["tailscale-user-login"]
+            .as_str()
+            .filter(|_| tailnet && supplied.is_none())
+            .map(|login| login.trim().to_ascii_lowercase())
+            .filter(|login| LOGIN.is_match(login));
+        let principal = if let Some(login) = login {
+            let origin = audience.trim_end_matches("/api/board");
+            if r.headers["sec-fetch-site"]
+                .as_str()
+                .is_some_and(|s| !matches!(s, "same-origin" | "none"))
+                || r.headers["origin"].as_str().is_some_and(|s| s != origin)
+            {
+                return Err(Error::new(
+                    403,
+                    "forbidden",
+                    "a page on another site can't act as you on this board",
+                ));
+            }
+            format!("tailscale:user:{login}")
+        } else if own {
+            format!("local:user:{}", self.handle)
+        } else {
+            return Err(Error::new(
+                401,
+                "unauthorized",
+                if supplied.is_none() {
+                    "missing bearer token"
+                } else {
+                    "invalid token"
+                },
+            ));
+        };
+        let mut req = r;
+        if let Some(header) = req.headers["x-board-can"].as_str() {
+            board_access::parse_can(header)?;
+        }
+        let profile = req.headers["x-board-profile"]
+            .as_str()
+            .map(profile_name)
+            .transpose()?;
+        req = req.as_user(&principal, profile.as_deref());
+        Ok(req)
+    }
+}
+pub struct LocalToken(PathBuf);
+impl Drop for LocalToken {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+fn profile_name(input: &str) -> Result<String> {
+    static PROFILE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)^[a-z][a-z0-9-]*(?:/[a-z0-9](?:[a-z0-9_-]*[a-z0-9])?)*$").unwrap()
+    });
+    let name = input
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .trim_matches('"');
+    if name.len() > 128 || !PROFILE.is_match(name) {
+        return Err(Error::new(400, "invalid_profile", "invalid profile name"));
+    }
+    Ok(name.to_ascii_lowercase())
+}
+pub fn local_handle() -> String {
+    let raw = std::env::var("USER")
+        .or_else(|_| std::env::var("USERNAME"))
+        .ok()
+        .filter(|v| !v.is_empty())
+        .or_else(|| {
+            std::process::Command::new("id")
+                .arg("-un")
+                .output()
+                .ok()
+                .map(|v| String::from_utf8_lossy(&v.stdout).trim().to_owned())
+        })
+        .unwrap_or_else(|| "user".into());
+    let normalized = Regex::new("[^a-z0-9._-]+")
+        .unwrap()
+        .replace_all(&raw.to_ascii_lowercase(), "-")
+        .into_owned();
+    let part = normalized.trim_matches(|c: char| !c.is_ascii_alphanumeric());
+    let plain = part[..part.len().min(64)].trim_end_matches(|c: char| !c.is_ascii_alphanumeric());
+    if plain.is_empty() {
+        "user".into()
+    } else {
+        plain.into()
+    }
+}
+pub fn me(s: &board_core::State, r: &Request, expires: &str) -> Value {
+    let a = r.actor_view();
+    let mut out = json!({"actor":r.actor(),"principal":r.principal(),"kind":a["kind"],"handle":a["handle"],"name":a["name"],"avatar":a["avatar"],"profile":r.by["profile"],"expiresAt":expires,"can":board_access::summary(s,r)});
+    if a.get("via").is_some() {
+        out["via"] = a["via"].clone();
+    }
+    out
+}

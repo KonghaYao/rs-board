@@ -1,0 +1,38 @@
+[package]
+name = "board-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+p256 = {version="0.13", features=["ecdsa"]}
+async-stream = "0.3"
+board-core = { path = "../board-core" }
+board-store = { path = "../board-store" }
+board-messages = { path = "../board-messages" }
+board-tasks = { path = "../board-tasks" }
+board-access = { path = "../board-access" }
+board-sync = { path = "../board-sync" }
+board-client = { path = "../board-client" }
+board-inspector = { path = "../board-inspector", optional = true }
+serde_json.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+rand.workspace = true
+base64.workspace = true
+sha2.workspace = true
+regex.workspace = true
+hex.workspace = true
+url.workspace = true
+tokio.workspace = true
+axum.workspace = true
+anyhow.workspace = true
+percent-encoding.workspace = true
+futures-util.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[features]
+default = ["inspector"]
+inspector = ["dep:board-inspector"]

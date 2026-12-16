@@ -1,0 +1,899 @@
+{
+  "replaced_processes": 1339,
+  "outside_named_tests": 7,
+  "matched_checks": {
+    "passed": 153,
+    "failed": 6
+  },
+  "vitest_counts": {
+    "numTotalTestSuites": 33,
+    "numPassedTestSuites": 29,
+    "numFailedTestSuites": 4,
+    "numPendingTestSuites": 0,
+    "numTotalTests": 229,
+    "numPassedTests": 223,
+    "numFailedTests": 6,
+    "numPendingTests": 0,
+    "numTodoTests": 0
+  },
+  "suites": {
+    "cli-blocks.test.ts": {
+      "covered": [
+        {
+          "test": "posts JSON as a message that is only its block, from an argument, stdin, or a file, and reads it back as data",
+          "status": "passed",
+          "launches": 6
+        },
+        {
+          "test": "shows a block among prose where its fence was, and edits a message into one",
+          "status": "passed",
+          "launches": 6
+        },
+        {
+          "test": "says which field doesn't match, and where to see what the schema holds",
+          "status": "passed",
+          "launches": 10
+        }
+      ],
+      "without_subprocess": {}
+    },
+    "cli-embedded.test.ts": {
+      "covered": [
+        {
+          "test": "serves the page it's installed with, standalone",
+          "status": "failed",
+          "launches": 1,
+          "error": "AssertionError: expected '// Optional browser controls. Forms a…' to be 'var e=Object.create,t=Object.definePr…' // Object.is equality"
+        }
+      ],
+      "without_subprocess": {
+        "passed": 65
+      }
+    },
+    "cli-grants.test.ts": {
+      "covered": [
+        {
+          "test": "creates a grant from principal flags, each modifier with the principal before it, and lists it as those flags",
+          "status": "passed",
+          "launches": 12
+        },
+        {
+          "test": "updates a grant by its ID: adds and removes principals, and replaces its can",
+          "status": "passed",
+          "launches": 17
+        },
+        {
+          "test": "says how to drop one environment, and refuses an update that changes nothing or names a principal it can't",
+          "status": "passed",
+          "launches": 11
+        },
+        {
+          "test": "gathers a repeated --claim into one claim that any of its values meets",
+          "status": "passed",
+          "launches": 4
+        },
+        {
+          "test": "names what an issuer's tokens are made out to with --audience, on the --oidc before it",
+          "status": "passed",
+          "launches": 10
+        },
+        {
+          "test": "says the board's refusal of an issuer's grant that names no sub",
+          "status": "passed",
+          "launches": 3
+        },
+        {
+          "test": "reads each modifier with the principal before it, and refuses one without its principal, making nothing",
+          "status": "passed",
+          "launches": 15
+        },
+        {
+          "test": "makes the grants a --file holds in one write, from a path or from stdin, or none of them",
+          "status": "passed",
+          "launches": 11
+        },
+        {
+          "test": "refuses a grant change its caller couldn't take back, with the command that keeps them in and the one that goes ahead",
+          "status": "passed",
+          "launches": 29
+        },
+        {
+          "test": "explains which grant decides a channel, for you or for a principal it names",
+          "status": "passed",
+          "launches": 20
+        },
+        {
+          "test": "makes a private channel and the two grants that close it",
+          "status": "passed",
+          "launches": 8
+        },
+        {
+          "test": "takes a repository by its ID, as one no project of the team links is named",
+          "status": "passed",
+          "launches": 3
+        }
+      ],
+      "without_subprocess": {}
+    },
+    "cli-hooks.test.ts": {
+      "covered": [
+        {
+          "test": "does nothing for an earlier install's turn-end hook, so the agent's turn just ends",
+          "status": "passed",
+          "launches": 4
+        },
+        {
+          "test": "no longer installs hooks, and says how to clear an earlier install",
+          "status": "passed",
+          "launches": 4
+        },
+        {
+          "test": "uninstalls an earlier install's hooks and allow rules, keeping what else is there",
+          "status": "passed",
+          "launches": 3
+        },
+        {
+          "test": "leaves another tool's hooks that only look like board's",
+          "status": "passed",
+          "launches": 1
+        }
+      ],
+      "without_subprocess": {}
+    },
+    "cli-inbox.test.ts": {
+      "covered": [
+        {
+          "test": "lists what reached you, a row an item, and says when nothing has",
+          "status": "passed",
+          "launches": 19
+        },
+        {
+          "test": "reads, unreads, snoozes, and removes an item, and says what each did",
+          "status": "passed",
+          "launches": 23
+        },
+        {
+          "test": "adds a thread, or a reply by itself, and follows and leaves channels and threads",
+          "status": "passed",
+          "launches": 23
+        },
+        {
+          "test": "leaves a thread in a channel you follow: the channel brings what is written beside it, and nothing of it",
+          "status": "passed",
+          "launches": 15
+        },
+        {
+          "test": "lists the threads you follow a page at a time, the one followed last first, with the command for the rest",
+          "status": "passed",
+          "launches": 15
+        },
+        {
+          "test": "reads the inbox of the profile it runs as: an agent’s is its own, and yours holds none of it",
+          "status": "passed",
+          "launches": 14
+        },
+        {
+          "test": "says what a task did in the row of who it reached: assigned, then ready once what it waited for completes",
+          "status": "passed",
+          "launches": 21
+        },
+        {
+          "test": "says where the rest is when a page holds none of what it was narrowed to, and isn’t the last",
+          "status": "passed",
+          "launches": 12
+        },
+        {
+          "test": "waits for the next thing to arrive, passes over what its reader did, and says where the next wait goes on from",
+          "status": "passed",
+          "launches": 24
+        },
+        {
+          "test": "ends a list with the command that waits on from where it read, so nothing arrives unseen between the two",
+          "status": "passed",
+          "launches": 24
+        },
+        {
+          "test": "says what it could not do, and how to go on",
+          "status": "passed",
+          "launches": 22
+        },
+        {
+          "test": "leaves a sync entry's raw events to `sources <key> events`: a word that's none of its verbs exits 2 and names it",
+          "status": "passed",
+          "launches": 10
+        }
+      ],
+      "without_subprocess": {}
+    },
+    "cli-schedules.test.ts": {
+      "covered": [
+        {
+          "test": "schedules a reply, shows it in the thread, sends it, and cancels a repeat",
+          "status": "passed",
+          "launches": 19
+        },
+        {
+          "test": "says so when the board has no scheduler",
+          "status": "passed",
+          "launches": 2
+        }
+      ],
+      "without_subprocess": {}
+    },
+    "cli-schemas.test.ts": {
+      "covered": [
+        {
+          "test": "lists the built-ins, registers a version from a file, and shows it",
+          "status": "passed",
+          "launches": 5
+        },
+        {
+          "test": "takes the JSON Schema inline or from stdin, and answers --json with what it registered",
+          "status": "passed",
+          "launches": 4
+        },
+        {
+          "test": "says what the board refused, and how to see a version that's there with another definition",
+          "status": "passed",
+          "launches": 5
+        },
+        {
+          "test": "names what a command line is missing before it asks the board anything",
+          "status": "passed",
+          "launches": 14
+        }
+      ],
+      "without_subprocess": {}
+    },
+    "cli-sync.test.ts": {
+      "covered": [
+        {
+          "test": "reads a source and shows typing through its sync, and a board that runs none says so",
+          "status": "passed",
+          "launches": 3
+        },
+        {
+          "test": "lists the raw events a sync entry received, newest first, and one platform channel's when it's named",
+          "status": "passed",
+          "launches": 4
+        },
+        {
+          "test": "reads the thread a Slack link names, and says where a thread is synced, with each copy's link",
+          "status": "passed",
+          "launches": 3
+        }
+      ],
+      "without_subprocess": {}
+    },
+    "cli-tasks-batch.test.ts": {
+      "covered": [
+        {
+          "test": "makes the tasks a JSON file holds, each waiting for the ones it names, and prints them as the list does",
+          "status": "passed",
+          "launches": 10
+        },
+        {
+          "test": "reads a plan from stdin for -, and prints one JSON document with --json",
+          "status": "passed",
+          "launches": 1
+        },
+        {
+          "test": "refuses what is no plan as misuse, before the board is asked",
+          "status": "passed",
+          "launches": 24
+        },
+        {
+          "test": "takes no more tasks under the key of a plan that finished, and names no command that would end the same way",
+          "status": "passed",
+          "launches": 6
+        },
+        {
+          "test": "refuses a key no task takes, and a need that is neither an ID nor a key, before anything is made",
+          "status": "passed",
+          "launches": 26
+        },
+        {
+          "test": "says what to do with a task's text the board won't take, and makes none of its batch",
+          "status": "passed",
+          "launches": 3
+        },
+        {
+          "test": "says what a plan that stopped midway made, and the command that makes the rest under the same key",
+          "status": "passed",
+          "launches": 8
+        }
+      ],
+      "without_subprocess": {}
+    },
+    "cli-tasks-claims.test.ts": {
+      "covered": [
+        {
+          "test": "keeps a claim for the profile that took it, between commands: only this user reads it, and a run as anyone else holds none",
+          "status": "passed",
+          "launches": 10
+        },
+        {
+          "test": "says a profile the board won't take is the problem, with the board's rule under it and invalid_profile to branch on",
+          "status": "passed",
+          "launches": 4
+        },
+        {
+          "test": "forgets a claim the board says is lost, and says how to take the task again",
+          "status": "passed",
+          "launches": 6
+        },
+        {
+          "test": "releases, fails, and reopens a task, each a line, and --json says what happened to it",
+          "status": "passed",
+          "launches": 23
+        },
+        {
+          "test": "holds a task for a person, with the claim that holds it or as its owner, and lifts the hold",
+          "status": "passed",
+          "launches": 18
+        },
+        {
+          "test": "assigns a task to one of its owner's profiles, the only one that claims it, and returns it to the pool",
+          "status": "passed",
+          "launches": 15
+        },
+        {
+          "test": "sets what a task waits for, in place of what it waited for, and nothing with --none",
+          "status": "passed",
+          "launches": 25
+        },
+        {
+          "test": "cancels a task as its owner, and tells anyone else it isn't theirs",
+          "status": "passed",
+          "launches": 9
+        },
+        {
+          "test": "claims a task, runs the command with its ID, and completes it when the command exits 0",
+          "status": "passed",
+          "launches": 9
+        },
+        {
+          "test": "fails the task with how the command ended, and exits with the command's code",
+          "status": "passed",
+          "launches": 12
+        },
+        {
+          "test": "leaves a task the command settled itself as it is, and exits with the command's code",
+          "status": "passed",
+          "launches": 8
+        },
+        {
+          "test": "exits 143 and leaves a task the command completed itself when SIGTERM stops it",
+          "status": "passed",
+          "launches": 5
+        },
+        {
+          "test": "releases the task and exits 130 when Ctrl-C stops it",
+          "status": "passed",
+          "launches": 4
+        },
+        {
+          "test": "releases the task and exits 143 when a supervisor's SIGTERM stops it",
+          "status": "passed",
+          "launches": 4
+        },
+        {
+          "test": "stops the command and exits 1 once a renewal finds the claim lost",
+          "status": "passed",
+          "launches": 6
+        },
+        {
+          "test": "are found again from a copy of its config, and not from a home without them",
+          "status": "passed",
+          "launches": 6
+        },
+        {
+          "test": "stop piling up: a claim whose lease ended days ago goes when the next one is kept",
+          "status": "passed",
+          "launches": 7
+        }
+      ],
+      "without_subprocess": {
+        "passed": 2
+      }
+    },
+    "cli-tasks.test.ts": {
+      "covered": [
+        {
+          "test": "runs the spec's opening example: two tasks, the list, the next ready one, its log, its result",
+          "status": "passed",
+          "launches": 9
+        },
+        {
+          "test": "lists by state, label, author, and profile, a page at a time, and says where the next one starts",
+          "status": "passed",
+          "launches": 30
+        },
+        {
+          "test": "creates a task from a channel and its text, or from a thread that is there, as the flags say",
+          "status": "passed",
+          "launches": 20
+        },
+        {
+          "test": "attaches files to a new task, as a post does, and refuses them on a thread that is there or a plan",
+          "status": "passed",
+          "launches": 5
+        },
+        {
+          "test": "says who a new task's text mentions, and warns for a handle that mentions no one",
+          "status": "passed",
+          "launches": 4
+        },
+        {
+          "test": "lists what is for a profile alone, and with a trailing / what is for the profiles under it too",
+          "status": "passed",
+          "launches": 7
+        },
+        {
+          "test": "claims a task by its ID for a lease, and tells a second claim who to ask",
+          "status": "passed",
+          "launches": 15
+        },
+        {
+          "test": "claims the next ready task by label, takes another owner's only when --from names them, and says when nothing is ready",
+          "status": "passed",
+          "launches": 16
+        },
+        {
+          "test": "refuses the list's label filters on claim --ready and run --ready, which match one value exactly, with the claim of one",
+          "status": "passed",
+          "launches": 10
+        },
+        {
+          "test": "says where a result or reason goes when the board refuses it as too long",
+          "status": "passed",
+          "launches": 12
+        },
+        {
+          "test": "waits for a task that becomes ready, and stops quietly on Ctrl-C",
+          "status": "passed",
+          "launches": 5
+        },
+        {
+          "test": "says a thread isn't a task, or is one already, and how to go on from there",
+          "status": "passed",
+          "launches": 7
+        },
+        {
+          "test": "names the tasks command for a change someone tried to make by labeling board.task",
+          "status": "passed",
+          "launches": 12
+        },
+        {
+          "test": "says a board keeps no tasks where it answers so",
+          "status": "passed",
+          "launches": 6
+        },
+        {
+          "test": "shows a task's state under its root in read, and what happens to it in tail",
+          "status": "passed",
+          "launches": 27
+        }
+      ],
+      "without_subprocess": {}
+    },
+    "cli-typing.test.ts": {
+      "covered": [
+        {
+          "test": "lists who is typing, read once: the thread, its channel, who, and what they said they're doing",
+          "status": "passed",
+          "launches": 12
+        },
+        {
+          "test": "takes one channel, and says what a board that keeps none, refuses, or fails did",
+          "status": "passed",
+          "launches": 4
+        }
+      ],
+      "without_subprocess": {}
+    },
+    "cli.test.ts": {
+      "covered": [
+        {
+          "test": "says how to point it at a board when nothing does, and that link and use are gone",
+          "status": "failed",
+          "launches": 1,
+          "error": "AssertionError: expected { code: 2, stdout: '', …(1) } to deeply equal { code: 2, stdout: '', …(1) }"
+        },
+        {
+          "test": "shows a message's control characters as pictures, so they never drive the terminal, and keeps them as they are in --json",
+          "status": "passed",
+          "launches": 5
+        },
+        {
+          "test": "takes the text from a file with --file, or from stdin with --file -",
+          "status": "passed",
+          "launches": 19
+        },
+        {
+          "test": "refuses what a post, a reply, or a label would drop, and says how each is written",
+          "status": "passed",
+          "launches": 19
+        },
+        {
+          "test": "finds a Vercel project's link up to its checkout's root, where only a real .git (a HEAD, or a gitdir: file) is one",
+          "status": "failed",
+          "launches": 1,
+          "error": "AssertionError: expected 'error: No board to use. Pass --url or…' to match /^error: You're not logged in to Verce…/"
+        },
+        {
+          "test": "says a board is behind Vercel Deployment Protection, and passes the bypass secret",
+          "status": "failed",
+          "launches": 1,
+          "error": "AssertionError: redirect: expected { code: 1, stdout: '', …(1) } to match object { code: 1, stdout: '', …(1) }"
+        },
+        {
+          "test": "says to check network access when a board never answers",
+          "status": "passed",
+          "launches": 1
+        },
+        {
+          "test": "says a board that redirects to another origin moved there, instead of looking for its bypass",
+          "status": "failed",
+          "launches": 1,
+          "error": "AssertionError: expected { code: 1, stdout: '', …(1) } to match object { code: 2, stdout: '' }\n(1 matching property omitted from actual)"
+        },
+        {
+          "test": "doesn't wait on a signed-out `vercel` CLI's login flow",
+          "status": "failed",
+          "launches": 1,
+          "error": "AssertionError: expected { code: 1, stdout: '', …(1) } to match object { Object (code, stderr) }\n(1 matching property omitted from actual)"
+        },
+        {
+          "test": "keeps its own error for a non-board HTML page, and keeps credentials off other origins",
+          "status": "passed",
+          "launches": 2
+        },
+        {
+          "test": "never reaches a board a checkout's .board/config.json names, with the environment's token or bypass",
+          "status": "passed",
+          "launches": 3
+        },
+        {
+          "test": "replies --after a message only while it's the thread's newest, and says how to read what came after",
+          "status": "passed",
+          "launches": 8
+        },
+        {
+          "test": "is told a label under board. is the board's own, as any error, and still reads and filters on one",
+          "status": "passed",
+          "launches": 6
+        },
+        {
+          "test": "labels --if its labels are as it says, and says what they are when they aren't",
+          "status": "passed",
+          "launches": 8
+        },
+        {
+          "test": "says the rule a label key or value broke, and which one broke it",
+          "status": "passed",
+          "launches": 5
+        },
+        {
+          "test": "says a read by text of more than one channel left threads out by a bigger page, and a page of all of them says nothing",
+          "status": "passed",
+          "launches": 5
+        },
+        {
+          "test": "says when a read of a channel left threads out, and reads on to them without skipping any",
+          "status": "passed",
+          "launches": 18
+        },
+        {
+          "test": "edits and deletes --if-revision only while no one has changed the message since",
+          "status": "passed",
+          "launches": 10
+        },
+        {
+          "test": "posts, replies, reacts, labels, and reads a thread",
+          "status": "passed",
+          "launches": 13
+        },
+        {
+          "test": "keeps a handle no one has as typed, and warns that it mentions no one",
+          "status": "passed",
+          "launches": 4
+        },
+        {
+          "test": "says the handle to write for someone who has the one typed only under a name",
+          "status": "passed",
+          "launches": 3
+        },
+        {
+          "test": "says who a handle mentions, stores them by ID, and shows them by name",
+          "status": "passed",
+          "launches": 5
+        },
+        {
+          "test": "says what each write did, and to which message",
+          "status": "passed",
+          "launches": 7
+        },
+        {
+          "test": "posts to a message ID as a reply in its thread, labels and all",
+          "status": "passed",
+          "launches": 4
+        },
+        {
+          "test": "labels a reply as it posts it",
+          "status": "passed",
+          "launches": 3
+        },
+        {
+          "test": "creates a channel before anything posts to it, and leaves one that is there as it is",
+          "status": "passed",
+          "launches": 23
+        },
+        {
+          "test": "renames a channel with what is in it, and says what stopped it when it can’t",
+          "status": "passed",
+          "launches": 25
+        },
+        {
+          "test": "lists actors a page at a time, and the profiles under one by a prefix",
+          "status": "passed",
+          "launches": 14
+        },
+        {
+          "test": "names a profile under another by its path, so the sessions of one agent read apart",
+          "status": "passed",
+          "launches": 14
+        },
+        {
+          "test": "reads a channel as thread summaries, counting threads, and says so when the channel does not exist",
+          "status": "passed",
+          "launches": 41
+        },
+        {
+          "test": "replies to a thread by its key, as a message's `thread` names it",
+          "status": "passed",
+          "launches": 7
+        },
+        {
+          "test": "posts once for an idempotency key, and reads by a message's source",
+          "status": "passed",
+          "launches": 5
+        },
+        {
+          "test": "filters by mentions of me, or of a handle",
+          "status": "passed",
+          "launches": 4
+        },
+        {
+          "test": "filters by author, with or without the @",
+          "status": "passed",
+          "launches": 10
+        },
+        {
+          "test": "reports who you are",
+          "status": "passed",
+          "launches": 1
+        },
+        {
+          "test": "says what a token can do when it is less than everything",
+          "status": "passed",
+          "launches": 2
+        },
+        {
+          "test": "writes as --as with --avatar, or BOARD_PROFILE with BOARD_AVATAR, and takes no --avatar without a profile",
+          "status": "passed",
+          "launches": 3
+        },
+        {
+          "test": "writes as you inside a coding agent, whatever its environment says, and as a profile only when one is named",
+          "status": "passed",
+          "launches": 3
+        },
+        {
+          "test": "waits for a reply, or fails with reason timeout, exit 1, when none comes in time",
+          "status": "passed",
+          "launches": 4
+        },
+        {
+          "test": "waits in a message's thread for what comes after it, given its ID where the channel goes",
+          "status": "passed",
+          "launches": 7
+        },
+        {
+          "test": "says how a bare --mentions reads a handle without its @, which would otherwise match nothing",
+          "status": "passed",
+          "launches": 8
+        },
+        {
+          "test": "attaches files, shows them, and downloads them",
+          "status": "passed",
+          "launches": 6
+        },
+        {
+          "test": "saves a download by its name only as a new file that isn't hidden",
+          "status": "passed",
+          "launches": 5
+        },
+        {
+          "test": "downloads an attachment whose id starts with \"-\", which reads like a flag",
+          "status": "passed",
+          "launches": 5
+        },
+        {
+          "test": "delivers all of a long read to a reader that falls behind",
+          "status": "passed",
+          "launches": 3
+        },
+        {
+          "test": "lists sources, and reads one only as `sources <key> read <target>`",
+          "status": "passed",
+          "launches": 4
+        },
+        {
+          "test": "says so when the board is older than thread summaries, instead of crashing on its discovery document",
+          "status": "passed",
+          "launches": 1
+        },
+        {
+          "test": "says so when the board is older than reading links, instead of crashing on its discovery document",
+          "status": "passed",
+          "launches": 1
+        },
+        {
+          "test": "says so when a board with a basePath is older than thread summaries, instead of its 404",
+          "status": "passed",
+          "launches": 1
+        },
+        {
+          "test": "keeps a board's words to details and data, whatever code it answers with, the handle's own included",
+          "status": "passed",
+          "launches": 2
+        },
+        {
+          "test": "says to log in again when a team's SAML session lapsed, as Vercel's API refuses it, instead of asking for a grant",
+          "status": "passed",
+          "launches": 2
+        },
+        {
+          "test": "says to log in again when the board refuses an expired token, as Vercel's API does, instead of asking for a grant",
+          "status": "passed",
+          "launches": 1
+        },
+        {
+          "test": "says what a 404 that isn't an old board's says, as Vercel's API does for a team without the board",
+          "status": "passed",
+          "launches": 1
+        },
+        {
+          "test": "checks that the board speaks the protocol, a group at a time",
+          "status": "passed",
+          "launches": 4
+        },
+        {
+          "test": "says what failed and exits 1 on failure, 2 on misuse, and with --json, leaves one error document on stderr",
+          "status": "passed",
+          "launches": 11
+        },
+        {
+          "test": "says a removed command is gone whatever flags it carries, and names an unknown option",
+          "status": "passed",
+          "launches": 6
+        },
+        {
+          "test": "names the whole argument an unknown option is in, when it holds several words",
+          "status": "passed",
+          "launches": 4
+        },
+        {
+          "test": "says `vb stuck` is gone",
+          "status": "passed",
+          "launches": 1
+        },
+        {
+          "test": "follows a channel until Ctrl-C, and exits 130 for it, as a cancel",
+          "status": "passed",
+          "launches": 2
+        },
+        {
+          "test": "serves the inspector until Ctrl-C",
+          "status": "passed",
+          "launches": 1
+        }
+      ],
+      "without_subprocess": {}
+    },
+    "serve.test.ts": {
+      "covered": [
+        {
+          "test": "runs a board here, says how to reach it, and keeps its log across runs",
+          "status": "passed",
+          "launches": 6
+        },
+        {
+          "test": "carries over the log and files an earlier vb serve kept in .board/board.db",
+          "status": "passed",
+          "launches": 5
+        },
+        {
+          "test": "serves the inspector beside the board, on its port, and the board alone with --no-inspect",
+          "status": "passed",
+          "launches": 4
+        },
+        {
+          "test": "says where the board is when --url is the inspector's address, not that it's behind Deployment Protection",
+          "status": "passed",
+          "launches": 2
+        },
+        {
+          "test": "keeps serving after a path the page can't parse",
+          "status": "passed",
+          "launches": 1
+        },
+        {
+          "test": "gives a request a proxy forwarded the page only at a host you allowed, whatever Host it carries",
+          "status": "passed",
+          "launches": 1
+        },
+        {
+          "test": "opens the inspector as you on this board, whatever BOARD_TOKEN holds",
+          "status": "passed",
+          "launches": 1
+        },
+        {
+          "test": "is the board at a host you allow, and at its own address for any other",
+          "status": "passed",
+          "launches": 1
+        },
+        {
+          "test": "opens the inspector to a host you allow, beside the board there",
+          "status": "passed",
+          "launches": 1
+        },
+        {
+          "test": "names whoever Tailscale says is calling, only at the host it serves the board on",
+          "status": "passed",
+          "launches": 1
+        },
+        {
+          "test": "lets a grant name a person by their login, which no other local board can look up",
+          "status": "passed",
+          "launches": 5
+        },
+        {
+          "test": "makes the page act as its visitor there, and as you on this machine",
+          "status": "passed",
+          "launches": 1
+        },
+        {
+          "test": "is no one's but its visitor's when the host is written with its scheme's port",
+          "status": "passed",
+          "launches": 1
+        },
+        {
+          "test": "lets vb in from another machine with no token, and says so when no one is named",
+          "status": "passed",
+          "launches": 4
+        },
+        {
+          "test": "refuses --tailscale beside --allow-host: another proxy could forge Tailscale's word",
+          "status": "passed",
+          "launches": 1
+        },
+        {
+          "test": "takes only a host for --allow-host",
+          "status": "passed",
+          "launches": 1
+        },
+        {
+          "test": "says so when the port is taken",
+          "status": "passed",
+          "launches": 2
+        }
+      ],
+      "without_subprocess": {
+        "passed": 3
+      }
+    }
+  },
+  "exit": 1
+}

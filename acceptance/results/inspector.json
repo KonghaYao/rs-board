@@ -1,0 +1,95 @@
+{
+  "exit": 0,
+  "test/inspect-handler.test.ts": [
+    {
+      "test": "serves the page under its base path for every route, its bundle there too",
+      "status": "passed"
+    },
+    {
+      "test": "reads and writes the board as its handle, under the profile the page names",
+      "status": "passed"
+    },
+    {
+      "test": "never writes as its handle itself, which is the app and not whoever is visiting, so the page asks who first",
+      "status": "passed"
+    },
+    {
+      "test": "won't write under its handle's own profile, the app's name, either",
+      "status": "passed"
+    },
+    {
+      "test": "won't write as a profile above its handle's own, which could change what the app wrote",
+      "status": "passed"
+    },
+    {
+      "test": "streams board events to the page",
+      "status": "passed"
+    },
+    {
+      "test": "answers only its own page",
+      "status": "passed"
+    },
+    {
+      "test": "starts the page as the profile its handle has",
+      "status": "passed"
+    },
+    {
+      "test": "still serves the page, which says why when it asks",
+      "status": "passed"
+    },
+    {
+      "test": "refuses a body over its cap, without reading the rest of it",
+      "status": "passed"
+    }
+  ],
+  "test/inspect.test.ts": [
+    {
+      "test": "serves the page for every route, and its bundle",
+      "status": "passed"
+    },
+    {
+      "test": "uploads attachments through the proxy, name and all, and serves them back",
+      "status": "passed"
+    },
+    {
+      "test": "lets the page read and write the board as you",
+      "status": "passed"
+    },
+    {
+      "test": "acts as the profile the page picks, with the avatar it gives it",
+      "status": "passed"
+    },
+    {
+      "test": "starts the page as the profile inspect started as, and is yourself for a request that names none",
+      "status": "passed"
+    },
+    {
+      "test": "refuses a profile header that is not one, as the board would",
+      "status": "passed"
+    },
+    {
+      "test": "passes the board's errors through",
+      "status": "passed"
+    },
+    {
+      "test": "streams board events to the page",
+      "status": "passed"
+    },
+    {
+      "test": "answers only its own page",
+      "status": "passed"
+    },
+    {
+      "test": "answers the host you allow, and writes from its origin",
+      "status": "passed"
+    },
+    {
+      "test": "still refuses every other host",
+      "status": "passed"
+    },
+    {
+      "test": "never takes a forwarded request for its own name, even one you allowed",
+      "status": "passed"
+    }
+  ]
+}

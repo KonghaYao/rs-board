@@ -1,0 +1,64 @@
+{
+  "scope": "Unmodified upstream TypeScript only. No Rust coverage.",
+  "repository": "https://github.com/vercel/board",
+  "commit": "5563ddc49268c58dbf550dcdd6ab8f14f083ab32",
+  "package": "@vercel/board@0.86.0",
+  "node": "24.24.0",
+  "pnpm": "11.23.0",
+  "vitest": "5.0.3",
+  "commands": [
+    {
+      "directory": ".",
+      "command": "pnpm install --frozen-lockfile",
+      "exit": 0
+    },
+    {
+      "directory": ".",
+      "command": "CI=1 RAYON_NUM_THREADS=3 VITEST_MAX_WORKERS=3 pnpm check",
+      "exit": 1,
+      "build": "passed",
+      "typecheck": "passed",
+      "test_files": {"passed": 151, "failed": 1},
+      "tests": {"passed": 2547, "failed": 1, "skipped": 2},
+      "failure": "test/slack-files.test.ts:30 – downloads a file with the bot token in a single-workspace app, though Slack says which team it came from. Test timed out in 5000ms.",
+      "duration_seconds": 488.89
+    },
+    {
+      "directory": "packages/board",
+      "command": "CI=1 RAYON_NUM_THREADS=2 pnpm exec vitest run --testTimeout=30000 test/slack-files.test.ts",
+      "exit": 0,
+      "test_files": {"passed": 1, "failed": 0},
+      "tests": {"passed": 19, "failed": 0, "skipped": 0},
+      "duration_seconds": 12.25
+    },
+    {
+      "directory": "packages/board",
+      "command": "CI=1 RAYON_NUM_THREADS=3 pnpm exec vitest run --maxWorkers=3 --testTimeout=30000",
+      "exit": 0,
+      "test_files": {"passed": 152, "failed": 0},
+      "tests": {"passed": 2548, "failed": 0, "skipped": 2},
+      "duration_seconds": 496.37,
+      "skips": [
+        "test/postgres.test.ts:405 – migrates a database the board can't open yet, while calls to it keep failing",
+        "test/postgres.test.ts:446 – makes a pool from its connection string, and ends it when it closes"
+      ]
+    },
+    {
+      "directory": "packages/board",
+      "command": "TEST_DATABASE_URL=<disposable-local-postgres> CI=1 RAYON_NUM_THREADS=3 pnpm exec vitest run --maxWorkers=3 --testTimeout=30000 test/postgres.test.ts test/tables.test.ts",
+      "exit": 0,
+      "test_files": {"passed": 2, "failed": 0},
+      "tests": {"passed": 85, "failed": 0, "skipped": 1},
+      "duration_seconds": 34.42,
+      "skips": [
+        "test/postgres.test.ts:384 – tells a role that didn't apply schema.sql what to grant it, not to apply the file again"
+      ],
+      "note": "The previous two PostgreSQL-only tests ran here. This PGlite-only test ran in the preceding full run."
+    },
+    {
+      "directory": ".",
+      "command": "CI=1 RAYON_NUM_THREADS=2 pnpm -r --filter '!@vercel/board' test",
+      "exit": 0
+    }
+  ]
+}

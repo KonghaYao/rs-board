@@ -1,0 +1,18 @@
+[package]
+name = "board-client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+async-stream="0.3"
+board-core = { path = "../board-core" }
+serde_json.workspace = true
+sha2.workspace = true
+hex.workspace = true
+url.workspace = true
+tokio.workspace = true
+reqwest.workspace = true
+anyhow.workspace = true
+percent-encoding.workspace = true
+futures-util.workspace = true

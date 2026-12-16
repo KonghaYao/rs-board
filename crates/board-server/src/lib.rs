@@ -1,0 +1,628 @@
+//! Standalone Board protocol server and in-process Rust handle.
+use anyhow::Context;
+use axum::{
+    Json, Router,
+    body::{Body, Bytes},
+    extract::{DefaultBodyLimit, State as App},
+    http::{HeaderMap, Method, StatusCode, Uri, header},
+    response::{IntoResponse, Response},
+    routing::any,
+};
+use board_core::{Error, Request, Result, State, VERSION};
+use board_store::Store;
+use identity::Identity;
+use serde_json::{Value, json};
+use std::{
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tokio::{net::TcpListener, sync::Notify, task::spawn_blocking};
+mod files;
+mod identity;
+mod watch;
+
+#[derive(Debug, Clone)]
+pub struct Options {
+    pub port: u16,
+    pub dir: PathBuf,
+    pub inspect: bool,
+    pub open: bool,
+    pub hosts: Vec<String>,
+    pub tailscale: Vec<String>,
+    pub bind: String,
+    pub database_url: Option<String>,
+    pub memory: bool,
+}
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            port: 4100,
+            dir: ".board".into(),
+            inspect: cfg!(feature = "inspector"),
+            open: true,
+            hosts: vec![],
+            tailscale: vec![],
+            bind: "127.0.0.1".into(),
+            database_url: None,
+            memory: false,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct Board {
+    store: Store,
+    changed: Arc<Notify>,
+    url: String,
+    expires: String,
+}
+fn internal(e: impl std::fmt::Display) -> Error {
+    Error::new(500, "internal_error", e.to_string())
+}
+fn bad(msg: &str) -> Error {
+    Error::new(400, "bad_request", msg)
+}
+impl Board {
+    pub fn new(store: Store) -> Self {
+        Self {
+            store,
+            changed: Arc::new(Notify::new()),
+            url: "http://in-process.board".into(),
+            expires: String::new(),
+        }
+    }
+    pub fn memory() -> Self {
+        Self::new(Store::memory())
+    }
+    pub fn sqlite(dir: impl AsRef<std::path::Path>) -> Result<Self> {
+        Ok(Self::new(Store::sqlite(dir)?))
+    }
+    fn route(&self, s: &mut State, r: &Request) -> Result<Value> {
+        let path = r.path.as_str();
+        if path == "/" && r.method == "GET" {
+            return Ok(
+                json!({"version":VERSION,"url":self.url,"audience":self.url,"team_id":null,"project_id":null,"sync":board_sync::entries(s)}),
+            );
+        }
+        if path == "/me" && r.method == "GET" {
+            return Ok(identity::me(s, r, &self.expires));
+        }
+        if r.method == "POST"
+            && !path.ends_with("/typing")
+            && (path == "/messages"
+                || path.starts_with("/messages/")
+                || path == "/tasks"
+                || path == "/tasks/batch"
+                || path == "/channels"
+                || path == "/schedules")
+        {
+            s.seen(r);
+        }
+        match path.split('/').nth(1).unwrap_or("") {
+            "tasks" => board_tasks::handle(s, r),
+            "grants" | "me" | "schemas" => board_access::handle(s, r),
+            "watchers" => watch::handle(s, r),
+            "sync" | "webhooks" | "sources" | "inbox" | "links" => board_sync::handle(s, r),
+            "messages" if path.ends_with("/sync") => board_sync::handle(s, r),
+            "attachments" => files::metadata(s, r),
+            _ => board_messages::handle(s, r),
+        }
+    }
+    pub fn execute(&self, r: &Request) -> Result<Value> {
+        // Read the installation and thread references first. Binary transfers
+        // and provider API calls must not hold a database transaction open.
+        let webhook = if r.method == "POST"
+            && let Some(key) = r.path.strip_prefix("/webhooks/")
+        {
+            let mut incoming = self
+                .store
+                .transaction(|s| board_sync::Webhook::read(s, r, key))?;
+            incoming.prepare(|id, bytes| self.store.put(id, bytes))?;
+            Some(incoming)
+        } else {
+            None
+        };
+        let (result, changed, typing, provider_read) = self.store.transaction(|s| {
+            let start = s.seq;
+            board_tasks::tick(s);
+            board_messages::tick(s);
+            let provider_read = board_sync::prepare_read(s, r)?;
+            let mut out = match webhook {
+                Some(incoming) => incoming.apply(s)?,
+                None if provider_read.is_some() => Value::Null,
+                None => self.route(s, r)?,
+            };
+            let typing = (r.method == "POST"
+                && r.path.starts_with("/messages/")
+                && r.path.ends_with("/typing"))
+            .then(|| board_sync::Typing::new(s, r));
+            board_messages::project(s, r, &mut out);
+            if s.seq > start {
+                board_sync::observe(s, r, start)?;
+                watch::observe(s, start);
+            }
+            Ok((
+                out,
+                s.seq != start || r.method == "POST" && r.path != "/tasks/claim",
+                typing,
+                provider_read,
+            ))
+        })?;
+        if changed {
+            self.changed.notify_waiters()
+        }
+        if let Some(read) = provider_read {
+            return read.execute(r, |resolved| {
+                self.store.transaction(|s| board_sync::handle(s, resolved))
+            });
+        }
+        Ok(typing.map_or(result, board_sync::Typing::send))
+    }
+    async fn call(&self, r: &Request) -> Result<Value> {
+        let me = self.clone();
+        let req = r.clone();
+        spawn_blocking(move || me.execute(&req))
+            .await
+            .map_err(internal)?
+    }
+    pub async fn request(&self, mut r: Request) -> Result<Value> {
+        let wait = if r.path == "/tasks/claim" {
+            r.body["wait"].as_f64()
+        } else {
+            r.q("wait").and_then(|q| q.parse::<f64>().ok())
+        }
+        .unwrap_or(0.);
+        if !(0.0..=300.).contains(&wait) {
+            return Err(bad("wait must be between 0 and 300 seconds"));
+        }
+        let deadline = Instant::now() + Duration::from_secs_f64(wait);
+        loop {
+            let notify = self.changed.notified();
+            tokio::pin!(notify);
+            notify.as_mut().enable();
+            let out = self.call(&r).await?;
+            let empty = match r.path.as_str() {
+                "/events" | "/me/inbox/events" => {
+                    out["events"].as_array().is_some_and(|a| a.is_empty())
+                }
+                "/tasks/claim" => out["task"].is_null(),
+                "/watchers/matches" => out["matches"].as_array().is_some_and(|a| a.is_empty()),
+                "/typing" => r.q("after").is_some_and(|a| out["cursor"] == a),
+                _ => false,
+            };
+            if !empty || Instant::now() >= deadline {
+                return Ok(out);
+            }
+            if out["cursor"].is_string() {
+                r.query["after"] = out["cursor"].clone()
+            }
+            let pause = deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(250));
+            let _ = tokio::time::timeout(pause, notify).await;
+        }
+    }
+    pub async fn post(&self, channel: &str, text: &str) -> Result<Value> {
+        let r = Request::new("POST", "/messages")
+            .as_user("board:client", None)
+            .with_body(json!({"channel":channel,"text":text}));
+        Ok(self.request(r).await?["message"].take())
+    }
+    pub async fn reply(&self, id: &str, text: &str) -> Result<Value> {
+        let r = Request::new("POST", "/messages")
+            .as_user("board:client", None)
+            .with_body(json!({"re":id,"text":text}));
+        Ok(self.request(r).await?["message"].take())
+    }
+    pub async fn thread(&self, id: &str) -> Result<Value> {
+        self.request(Request::new("GET", &format!("/messages/{id}")).as_user("board:client", None))
+            .await
+    }
+    pub async fn run_background(&self) {
+        loop {
+            let db = self.store.clone();
+            let changed = self.changed.clone();
+            let task = spawn_blocking(move || -> Result<()> {
+                let job = db.transaction(|s| {
+                    let start = s.seq;
+                    board_tasks::tick(s);
+                    board_messages::tick(s);
+                    if start != s.seq {
+                        board_sync::observe(s, &Request::default(), start)?;
+                        watch::observe(s, start);
+                        changed.notify_waiters();
+                    }
+                    Ok(board_sync::lease(s))
+                })?;
+                if let Some(job) = job {
+                    let outcome = board_sync::deliver_with_files(&job, |id| db.get(id));
+                    db.transaction(|s| board_sync::settle(s, &job, outcome))?;
+                    changed.notify_waiters();
+                }
+                Ok(())
+            })
+            .await;
+            match task {
+                Ok(Ok(())) => (),
+                Ok(Err(e)) => eprintln!("board: {e}"),
+                Err(e) => eprintln!("board: {e}"),
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }
+}
+#[derive(Clone)]
+struct Service {
+    board: Board,
+    identity: Arc<Identity>,
+    hosts: Vec<String>,
+    tailnet: Vec<String>,
+}
+
+async fn api(
+    App(app): App<Service>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    match respond(app, method, uri, headers, body).await {
+        Ok(answer) => answer,
+        Err(e) => (
+            StatusCode::from_u16(e.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+            Json(e.json()),
+        )
+            .into_response(),
+    }
+}
+async fn respond(
+    app: Service,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    raw: Bytes,
+) -> Result<Response> {
+    let raw_path = uri
+        .path()
+        .strip_prefix("/api/board")
+        .unwrap_or_else(|| uri.path())
+        .trim_end_matches('/');
+    let path =
+        percent_encoding::percent_decode_str(if raw_path.is_empty() { "/" } else { raw_path })
+            .decode_utf8()
+            .map_err(|_| bad("invalid path"))?;
+    if method == Method::GET {
+        if path == "/openapi.json" {
+            return Ok((
+                [(header::CONTENT_TYPE, "application/json")],
+                include_str!("../assets/openapi.json"),
+            )
+                .into_response());
+        }
+        if let Some(name) = path.strip_prefix("/avatars/") {
+            return files::avatar(name);
+        }
+    }
+    let mut r = Request::new(
+        method.as_str(),
+        &format!("{}?{}", path, uri.query().unwrap_or("")),
+    );
+    for (k, v) in &headers {
+        if let Ok(v) = v.to_str() {
+            r.headers[k.as_str()] = json!(v)
+        }
+    }
+    let host = r.headers["host"]
+        .as_str()
+        .unwrap_or_default()
+        .to_lowercase();
+    let scheme = if r.headers["x-forwarded-proto"]
+        .as_str()
+        .and_then(|v| v.split(',').next())
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("https"))
+    {
+        "https"
+    } else {
+        "http"
+    };
+    let normalized = |name: &str| {
+        url::Url::parse(&format!("{scheme}://{name}"))
+            .ok()
+            .map(|u| u.origin().ascii_serialization())
+    };
+    let origin = normalized(&host);
+    let tailnet = origin.is_some() && app.tailnet.iter().any(|h| normalized(h) == origin);
+    let served = tailnet || app.hosts.iter().any(|h| h.eq_ignore_ascii_case(&host));
+    let audience = if served {
+        format!(
+            "{}/api/board",
+            origin.unwrap_or_else(|| format!("{scheme}://{host}"))
+        )
+    } else {
+        app.board.url.clone()
+    };
+    if path == "/" && method == Method::GET {
+        let mut d = app.board.call(&r).await?;
+        d["url"] = json!(audience);
+        d["audience"] = json!(audience);
+        return Ok(Json(d).into_response());
+    }
+    if !path.starts_with("/webhooks/") {
+        r.logins = !app.tailnet.is_empty();
+        r = app.identity.authenticate(r, tailnet, &audience)?;
+    }
+    if path == "/attachments" && method == Method::POST {
+        return files::upload(app.board, r, raw).await;
+    }
+    if method == Method::GET && path.starts_with("/attachments/") {
+        return files::download(app.board, r).await;
+    }
+    if !raw.is_empty() {
+        if path.starts_with("/webhooks/") {
+            r.raw = raw.to_vec();
+            r.body = serde_json::from_slice(&raw).unwrap_or(Value::Null)
+        } else {
+            r.body = serde_json::from_slice(&raw).map_err(|_| bad("expected a JSON body"))?
+        }
+    }
+    if (path == "/events" || path == "/me/inbox/events") && method == Method::GET {
+        if r.q("after").is_none()
+            && let Some(last) = r.headers["last-event-id"].as_str()
+        {
+            r.query["after"] = json!(last)
+        }
+        if r.headers["accept"]
+            .as_str()
+            .is_some_and(|s| s.contains("text/event-stream"))
+        {
+            return sse(app.board, r).await;
+        }
+    }
+    let data = app.board.request(r).await?;
+    let created = method == Method::POST
+        && (matches!(
+            path.as_ref(),
+            "/messages" | "/tasks" | "/tasks/batch" | "/schedules"
+        ) || (path == "/channels" && data["created"] == true));
+    Ok((
+        if created {
+            StatusCode::CREATED
+        } else {
+            StatusCode::OK
+        },
+        Json(data),
+    )
+        .into_response())
+}
+async fn sse(board: Board, mut r: Request) -> Result<Response> {
+    let kind = if r.path == "/events" {
+        "board"
+    } else {
+        "inbox"
+    };
+    if let Some(obj) = r.query.as_object_mut() {
+        obj.remove("wait");
+    }
+    let first = board.request(r.clone()).await?;
+    let events = async_stream::stream! {
+    let mut page=first;
+    yield Ok::<_,std::convert::Infallible>(Bytes::from_static(b": connected\n\n"));
+    loop{
+    let mut last=r.q("after").unwrap_or_default().to_owned();
+    for e in page["events"].as_array().into_iter().flatten(){
+    last=e["cursor"].as_str().unwrap_or_default().into();
+    yield Ok(Bytes::from(format!("id: {last}\nevent: {kind}\ndata: {e}\n\n")));
+    }
+    if let Some(cursor)=page["cursor"].as_str(){
+    if cursor!=last{yield Ok(Bytes::from(format!("id: {cursor}\n\n")))}
+    r.query["after"]=json!(cursor);
+    }
+    r.query.as_object_mut().unwrap().remove("last");r.query["wait"]=json!("15");
+    match board.request(r.clone()).await{Ok(next)=>page=next,Err(_)=>break}
+    if page["events"].as_array().is_none_or(|v|v.is_empty()){yield Ok(Bytes::from_static(b": ping\n\n"));}
+    }
+    };
+    Ok((
+        [
+            (header::CONTENT_TYPE, "text/event-stream"),
+            (header::CACHE_CONTROL, "no-cache"),
+        ],
+        Body::from_stream(events),
+    )
+        .into_response())
+}
+
+async fn stop() {
+    #[cfg(unix)]
+    {
+        let Ok(mut term) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        else {
+            let _ = tokio::signal::ctrl_c().await;
+            return;
+        };
+        tokio::select! {_=tokio::signal::ctrl_c()=>{},_=term.recv()=>{}}
+    }
+    #[cfg(windows)]
+    {
+        if let Ok(mut interrupt) = tokio::signal::windows::ctrl_break() {
+            tokio::select! {_=tokio::signal::ctrl_c()=>{},_=interrupt.recv()=>{}}
+        } else {
+            let _ = tokio::signal::ctrl_c().await;
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    let _ = tokio::signal::ctrl_c().await;
+}
+#[cfg(feature = "inspector")]
+fn launch(url: &str) {
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("open").arg(url).spawn();
+    #[cfg(target_os = "linux")]
+    let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    #[cfg(windows)]
+    let _ = std::process::Command::new("explorer").arg(url).spawn();
+}
+pub async fn serve(options: Options) -> anyhow::Result<()> {
+    let listener = TcpListener::bind((options.bind.as_str(), options.port))
+        .await
+        .with_context(|| {
+            format!(
+                "Port {} is taken. Is a board already running there?",
+                options.port
+            )
+        })?;
+    let addr = listener.local_addr()?;
+    let port = addr.port();
+    let host = if addr.ip().is_unspecified() {
+        format!("127.0.0.1:{port}")
+    } else {
+        addr.to_string()
+    };
+    let origin = format!("http://{host}");
+    let url = format!("{origin}/api/board");
+    let memory = options.memory;
+    let database = options.database_url.clone();
+    let dir = options.dir.clone();
+    let store = spawn_blocking(move || {
+        if memory {
+            Ok(Store::memory())
+        } else if let Some(pg) = database {
+            Store::postgres(&pg)
+        } else {
+            Store::sqlite(dir)
+        }
+    })
+    .await??;
+    let mut board = Board::new(store);
+    let identity = Arc::new(Identity::issue(&url, &identity::local_handle()));
+    let _saved = identity.save()?;
+    board.url = url.clone();
+    board.expires = identity.expires.clone();
+    let router = mount(
+        &board,
+        identity.clone(),
+        options.hosts.clone(),
+        options.tailscale.clone(),
+    );
+    #[cfg(feature = "inspector")]
+    let router = if options.inspect {
+        let frontend = board_inspector::router_with_tailnet(
+            url.clone(),
+            Some(identity.token.clone()),
+            options.hosts.clone(),
+            options.tailscale.clone(),
+        );
+        router.fallback_service(frontend.layer(axum::Extension(board_inspector::Port(port))))
+    } else {
+        router
+    };
+    let worker = tokio::spawn(async move { board.run_background().await });
+    println!(
+        "serving a local board at {url} as local:user:{}, its log in {}  (Ctrl-C to stop)",
+        identity.handle,
+        options.dir.display()
+    );
+    println!("reach it with --url {url}, or BOARD_URL={url}");
+    for host in &options.tailscale {
+        println!(
+            "on your tailnet, behind tailscale serve --bg {port}: BOARD_URL=https://{host}/api/board"
+        );
+    }
+    #[cfg(feature = "inspector")]
+    if options.inspect {
+        println!("inspector at {origin}");
+        if options.open {
+            launch(&origin)
+        }
+    }
+    tokio::select! {result=axum::serve(listener,router).into_future()=>result?,_=stop()=>{}}
+    worker.abort();
+    let _ = worker.await;
+    Ok(())
+}
+#[cfg(feature = "inspector")]
+pub async fn inspect(
+    url: String,
+    token: Option<String>,
+    port: u16,
+    open: bool,
+    hosts: Vec<String>,
+) -> anyhow::Result<()> {
+    inspect_as(url, token, port, open, hosts, None).await
+}
+#[cfg(feature = "inspector")]
+pub async fn inspect_as(
+    url: String,
+    token: Option<String>,
+    port: u16,
+    open: bool,
+    hosts: Vec<String>,
+    profile: Option<String>,
+) -> anyhow::Result<()> {
+    let listener = TcpListener::bind(("127.0.0.1", port)).await?;
+    let origin = format!("http://{}", listener.local_addr()?);
+    let client = board_client::Board::new(&url, token.clone())?;
+    let client = profile
+        .as_deref()
+        .map(|name| client.as_profile(name))
+        .unwrap_or(client);
+    let me = client.whoami().await?;
+    let mut who = me["name"]
+        .as_str()
+        .or(me["handle"].as_str())
+        .or(me["actor"].as_str())
+        .unwrap_or_default()
+        .to_owned();
+    if let Some(name) = me["via"]["name"].as_str() {
+        who.push_str(" via ");
+        who.push_str(name);
+    }
+    let router = board_inspector::router(url.clone(), token, hosts).layer(axum::Extension(
+        board_inspector::Port(listener.local_addr()?.port()),
+    ));
+    let router = if let Some(profile) = profile {
+        router.layer(axum::Extension(board_inspector::StartProfile(profile)))
+    } else {
+        router
+    };
+    println!("inspecting {url} as {who} at {origin}  (Ctrl-C to stop)");
+    if open {
+        launch(&origin)
+    }
+    tokio::select! {result=axum::serve(listener,router).into_future()=>result?,_=stop()=>{}}
+    Ok(())
+}
+
+/// Mount a board in an existing Axum application. The returned credential belongs
+/// to this instance and URL. The owner controls the background worker's lifetime.
+pub fn local_router(mut board: Board, url: &str, handle: &str) -> (Router, String) {
+    let identity = Arc::new(Identity::issue(url, handle));
+    board.url = url.to_string();
+    board.expires = identity.expires.clone();
+    (
+        mount(&board, identity.clone(), vec![], vec![]),
+        identity.token.clone(),
+    )
+}
+fn mount(
+    board: &Board,
+    identity: Arc<Identity>,
+    hosts: Vec<String>,
+    tailnet: Vec<String>,
+) -> Router {
+    let app = Service {
+        board: board.clone(),
+        identity: identity.clone(),
+        hosts,
+        tailnet,
+    };
+    Router::new()
+        .route("/webhooks/{key}", any(api))
+        .route("/api/board", any(api))
+        .route("/api/board/{*path}", any(api))
+        .route("/api/board/", any(api))
+        .layer(DefaultBodyLimit::max(8 * 1024 * 1024))
+        .with_state(app)
+}

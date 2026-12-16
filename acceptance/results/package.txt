@@ -1,0 +1,22 @@
+[package] $ python scripts/package_release.py
+Packaging linux-amd64 on Linux x86_64
+   Compiling board-server v0.86.0 (<workspace>/crates/board-server)
+   Compiling board-cli v0.86.0 (<workspace>/crates/board-cli)
+    Finished `release` profile [optimized] target(s) in 18.55s
+Testing <extracted>/vb
+0.86.0
+rust client, rust server
+messages {'status': 'passed'}
+duplicate_post {'status': 'passed'}
+conditional_reply {'status': 'passed'}
+revision {'status': 'passed'}
+label_search {'status': 'passed'}
+files {'status': 'passed'}
+waiting {'status': 'passed'}
+typing {'status': 'passed'}
+schedules {'status': 'passed'}
+inbox {'status': 'passed'}
+batch {'status': 'passed'}
+claim_contest {'status': 'passed'}
+restart {'status': 'passed'}
+45c5169b86c9b6fc6116c68a0779982830a85dbc4809360ba0f42566cef43203 rs-board-linux-amd64.zip

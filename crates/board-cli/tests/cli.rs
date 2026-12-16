@@ -1,0 +1,617 @@
+#![cfg(feature = "standalone")]
+//! Cross-process tests using the actual vb binary, ephemeral storage, and
+//! isolated credentials. These need no external board, terminal, or browser.
+use serde_json::{Value, json};
+use std::{
+    fs,
+    io::{BufRead, BufReader},
+    path::Path,
+    process::{Child, Command, Output, Stdio},
+};
+use tempfile::TempDir;
+
+const BIN: &str = env!("CARGO_BIN_EXE_vb");
+fn cli(dir: &Path) -> Command {
+    let mut cmd = Command::new(BIN);
+    cmd.current_dir(dir)
+        .env("XDG_CONFIG_HOME", dir.join("config"))
+        .env("HOME", dir)
+        .env("USERPROFILE", dir)
+        .env_remove("BOARD_URL")
+        .env_remove("BOARD_TOKEN")
+        .env_remove("BOARD_PROFILE")
+        .env_remove("BOARD_AVATAR")
+        .env_remove("BOARD_DATABASE_URL")
+        .env("NO_PROXY", "127.0.0.1,localhost")
+        .stdin(Stdio::null());
+    cmd
+}
+struct Board {
+    child: Child,
+    url: String,
+    home: TempDir,
+}
+impl Drop for Board {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+impl Board {
+    fn start() -> Self {
+        let home = tempfile::Builder::new()
+            .prefix("vb 测试 ")
+            .tempdir()
+            .unwrap();
+        let mut child = cli(home.path())
+            .args(["serve", "--no-inspect", "--memory", "--port", "0"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stream = child.stdout.take().unwrap();
+        let mut board = Self {
+            child,
+            url: String::new(),
+            home,
+        };
+        let mut lines = BufReader::new(stream).lines();
+        let first = lines.next().unwrap().unwrap();
+        board.url = first
+            .split_whitespace()
+            .find(|s| s.starts_with("http://"))
+            .unwrap()
+            .into();
+        assert!(
+            lines
+                .next()
+                .unwrap()
+                .unwrap()
+                .contains(&format!("BOARD_URL={}", board.url))
+        );
+        board
+    }
+    fn run(&self, args: &[&str]) -> Output {
+        cli(self.home.path())
+            .env("BOARD_URL", &self.url)
+            .args(args)
+            .output()
+            .unwrap()
+    }
+    fn json(&self, args: &[&str]) -> Value {
+        let mut argv = vec!["--json"];
+        argv.extend_from_slice(args);
+        let out = self.run(&argv);
+        assert!(
+            out.status.success(),
+            "{args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    }
+    fn failure(&self, args: &[&str], code: i32) -> Value {
+        let mut argv = vec!["--json"];
+        argv.extend_from_slice(args);
+        let out = self.run(&argv);
+        assert!(out.stdout.is_empty());
+        assert_eq!(out.status.code(), Some(code), "{args:?}");
+        serde_json::from_slice(&out.stderr).unwrap()
+    }
+}
+
+#[test]
+fn local_identity_and_profiles() {
+    let b = Board::start();
+    let who = b.json(&["whoami"]);
+    assert!(who["actor"].as_str().unwrap().starts_with("local:user:"));
+    assert_eq!(who["board"], b.url);
+    assert_eq!(who["source"], "vb serve");
+    let person = b.json(&["--as", "agent/42", "whoami"]);
+    assert_eq!(person["principal"], who["principal"]);
+    assert_eq!(person["profile"], "agent/42");
+    assert_ne!(person["actor"], who["actor"]);
+    let err = b.failure(&["whoami", "--avatar", "https://example.org/a"], 2);
+    assert_eq!(err["reason"], "invalid_arguments");
+}
+
+#[test]
+fn cli_recovers_from_ambiguous_or_misspelled_commands() {
+    let dir = tempfile::tempdir().unwrap();
+    let misuse = |args: &[&str]| {
+        let out = cli(dir.path()).arg("--json").args(args).output().unwrap();
+        assert_eq!(out.status.code(), Some(2));
+        assert!(out.stdout.is_empty());
+        serde_json::from_slice::<Value>(&out.stderr).unwrap()
+    };
+    let typo = misuse(&["raed", "dev"]);
+    assert_eq!(typo["reason"], "unknown_command");
+    assert_eq!(typo["next"][0]["argv"], json!(["vb", "--help"]));
+    assert!(
+        typo["message"]
+            .as_str()
+            .unwrap()
+            .contains("Did you mean read?")
+    );
+    for (word, expected) in [
+        ("claim", json!(["vb", "tasks", "claim", "<ID>"])),
+        ("mentions", json!(["vb", "read", "--mentions"])),
+        (
+            "find",
+            json!(["vb", "read", "<CHANNEL>", "--text", "<PHRASE>"]),
+        ),
+    ] {
+        assert_eq!(misuse(&[word])["next"][0]["argv"], expected);
+    }
+    let bad = misuse(&["read", "dev", "--labl"]);
+    assert_eq!(bad["reason"], "unknown_option");
+    let no_url = misuse(&["post", "dev", "--", "-1"]);
+    assert_eq!(no_url["status"], "action_required");
+    assert_eq!(
+        no_url["next"][1]["argv"],
+        json!(["vb", "--json", "post", "dev", "--url", "<URL>", "--", "-1"])
+    );
+    let dropped = misuse(&["reply", "1", "hello", "owner=ada"]);
+    assert!(dropped["message"].as_str().unwrap().contains("--label"));
+    assert_eq!(
+        misuse(&["tasks", "run", "1"])["reason"],
+        "missing_arguments"
+    );
+    assert_eq!(
+        misuse(&["serve", "--allow-host", "https://board.invalid/"])["reason"],
+        "invalid_arguments"
+    );
+}
+
+#[test]
+fn conditional_mutations_and_paging() {
+    let b = Board::start();
+    let posted = b.json(&["post", "dev", "draft", "--idempotency-key", "retry-1"]);
+    let id = posted["message"]["id"].as_str().unwrap();
+    assert_eq!(
+        b.json(&["post", "dev", "draft", "--idempotency-key", "retry-1"])["message"]["id"],
+        id
+    );
+    b.json(&["reply", id, "ok", "--after", id]);
+    let outdated = b.failure(&["reply", id, "stale", "--after", id], 1);
+    assert_eq!(outdated["reason"], "newer_message");
+    assert_eq!(
+        outdated["next"][0]["argv"],
+        json!(["vb", "read", id, "--after", id])
+    );
+    b.json(&["label", id, "owner=ada", "--if-unset", "owner"]);
+    let taken = b.failure(&["label", id, "owner=bob", "--if-unset", "owner"], 1);
+    assert_eq!(taken["reason"], "label_conflict");
+    b.json(&["post", "dev", "second"]);
+    let page = b.json(&["read", "dev", "--limit", "1"]);
+    assert_eq!(page["threads"].as_array().unwrap().len(), 1);
+    let thread = b.json(&["read", id]);
+    assert_eq!(thread["message"]["labels"]["owner"], "ada");
+    assert_eq!(thread["replies"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn attachment_round_trip_preserves_binary_and_local_names() {
+    let b = Board::start();
+    let bytes: Vec<_> = (0..=255u8).collect();
+    fs::write(b.home.path().join("payload.bin"), &bytes).unwrap();
+    let root = b.json(&["post", "logs", "binary", "--attach", "payload.bin"]);
+    let file = root["message"]["attachments"][0]["id"].as_str().unwrap();
+    let out = b.run(&["download", file, "-"]);
+    assert!(out.status.success());
+    assert_eq!(out.stdout, bytes);
+    fs::write(b.home.path().join("payload.bin"), b"local change").unwrap();
+    assert_eq!(b.failure(&["download", file], 2)["reason"], "file_exists");
+    assert_eq!(
+        fs::read(b.home.path().join("payload.bin")).unwrap(),
+        b"local change"
+    );
+    b.json(&["download", file, "copy.bin"]);
+    assert_eq!(fs::read(b.home.path().join("copy.bin")).unwrap(), bytes);
+}
+
+#[test]
+fn task_proof_is_local_and_scoped_to_the_profile() {
+    let b = Board::start();
+    let create = b.json(&["tasks", "create", "queue", "build"]);
+    let task = create["task"]["id"].as_str().unwrap();
+    let claim = b.json(&["--as", "builder", "tasks", "claim", task]);
+    assert!(claim["claim"].get("token").is_none());
+    assert!(
+        !b.run(&["tasks", "complete", task, "wrong"])
+            .status
+            .success()
+    );
+    b.json(&["tasks", "renew", task, "--as", "builder"]);
+    b.json(&["tasks", "complete", task, "ready", "--as", "builder"]);
+    let current = b.json(&["read", task]);
+    assert_eq!(current["message"]["task"]["state"], "completed");
+    assert_eq!(current["message"]["task"]["result"], "ready");
+}
+
+#[test]
+fn task_run_redirects_child_output_and_settles_the_claim() {
+    let b = Board::start();
+    let create = b.json(&["tasks", "create", "queue", "run"]);
+    let task = create["task"]["id"].as_str().unwrap();
+    let run = b.run(&[
+        "tasks",
+        "run",
+        task,
+        "--result",
+        "done",
+        "--json",
+        "--",
+        BIN,
+        "--version",
+    ]);
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert!(String::from_utf8_lossy(&run.stderr).contains(env!("CARGO_PKG_VERSION")));
+    let completed: Value = serde_json::from_slice(&run.stdout).unwrap();
+    assert_eq!(completed["task"]["task"]["state"], "completed");
+    let second = b.json(&["tasks", "create", "queue", "run again"]);
+    let id = second["task"]["id"].as_str().unwrap();
+    let missing = b.run(&["tasks", "run", id, "--", "./no-such-program"]);
+    assert_eq!(missing.status.code(), Some(1));
+    assert_eq!(b.json(&["read", id])["message"]["task"]["state"], "ready");
+}
+
+use board_cli::{MemoryClaims, Session, VbOptions, vb};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+impl Board {
+    fn session(&self) -> Session {
+        let path = fs::read_dir(self.home.path().join("config/board/local"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let credential: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert_eq!(credential["url"], self.url);
+        let handle = board_client::Board::new(
+            &self.url,
+            Some(credential["token"].as_str().unwrap().into()),
+        )
+        .unwrap();
+        Session::new(handle)
+    }
+}
+
+#[tokio::test]
+async fn embedded_calls_use_the_handle_and_capture_the_same_output() {
+    let board = Board::start();
+    let session = board.session();
+    let posted = vb(
+        &session,
+        ["post", "dev", "a task", "--as", "reader"],
+        VbOptions::default(),
+    )
+    .await;
+    assert_eq!(posted.code, 0, "{}", posted.stderr);
+    let id = posted.text();
+    let reply = session
+        .vb(
+            ["reply", id.trim(), "-"],
+            VbOptions {
+                stdin: Some("answer\n".into()),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert_eq!(reply.code, 0, "{}", reply.stderr);
+    let read = session
+        .vb(["read", id.trim(), "--json"], VbOptions::default())
+        .await;
+    let data: Value = serde_json::from_slice(&read.stdout).unwrap();
+    assert_eq!(data["message"]["by"]["profile"], "reader");
+    assert_eq!(data["replies"][0]["text"], "answer");
+    let invalid = session.vb(["raed", "--json"], Default::default()).await;
+    assert_eq!(invalid.code, 2);
+    assert!(invalid.stdout.is_empty());
+    assert_eq!(
+        serde_json::from_str::<Value>(&invalid.stderr).unwrap()["reason"],
+        "unknown_command"
+    );
+}
+
+#[tokio::test]
+async fn embedded_host_controls_commands_and_files() {
+    let board = Board::start();
+    let session = board.session();
+    for argv in [
+        vec!["rm", "1"],
+        vec!["-an", "1", "delete", "1"],
+        vec!["del", "1"],
+    ] {
+        let out = session
+            .vb(
+                argv,
+                VbOptions {
+                    refuse: vec!["delete".into()],
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert_eq!(out.code, 2);
+        assert_eq!(out.stderr, "error: delete isn't available here.\n")
+    }
+    for argv in [
+        vec!["serve"],
+        vec!["hooks"],
+        vec!["inspect"],
+        vec!["read", "--url", "https://elsewhere.invalid"],
+        vec!["tasks", "run", "2", "--", "not-a-command"],
+        vec!["wait"],
+    ] {
+        assert_eq!(session.vb(argv, Default::default()).await.code, 2)
+    }
+    let absent = session
+        .vb(["post", "files", "--file", "notes.txt"], Default::default())
+        .await;
+    assert!(absent.stderr.contains("can't read files here"));
+    let saved = Arc::new(Mutex::new(Vec::new()));
+    let copy = saved.clone();
+    let options = VbOptions {
+        read_file: Some(Arc::new(|path| match path {
+            "notes.txt" => Ok(b"from virtual files\n".to_vec()),
+            "proof.bin" => Ok(vec![0, 255, 123]),
+            _ => Err(std::io::ErrorKind::NotFound.into()),
+        })),
+        write_file: Some(Arc::new(move |path, bytes, exclusive| {
+            copy.lock()
+                .unwrap()
+                .push((path.to_string(), bytes.to_vec(), exclusive));
+            Ok(())
+        })),
+        ..Default::default()
+    };
+    let post = session
+        .vb(
+            [
+                "post",
+                "files",
+                "--file",
+                "notes.txt",
+                "--attach",
+                "proof.bin",
+                "--json",
+            ],
+            options.clone(),
+        )
+        .await;
+    assert_eq!(post.code, 0, "{}", post.stderr);
+    let doc: Value = serde_json::from_slice(&post.stdout).unwrap();
+    assert_eq!(doc["message"]["text"], "from virtual files");
+    let file = doc["message"]["attachments"][0]["id"].as_str().unwrap();
+    let binary = session
+        .vb(["download", file, "-"], Default::default())
+        .await;
+    assert_eq!(binary.stdout, vec![0, 255, 123]);
+    assert_eq!(
+        session.vb(["download", file], options.clone()).await.code,
+        0
+    );
+    assert_eq!(
+        session
+            .vb(["download", file, "copy.bin"], options)
+            .await
+            .code,
+        0
+    );
+    let values = saved.lock().unwrap();
+    assert_eq!(
+        values[0],
+        ("proof.bin".to_string(), vec![0, 255, 123], true)
+    );
+    assert_eq!(
+        values[1],
+        ("copy.bin".to_string(), vec![0, 255, 123], false)
+    );
+}
+
+#[tokio::test]
+async fn embedded_claims_are_private_to_a_session_or_shared_explicitly() {
+    let board = Board::start();
+    let session = board.session();
+    let other = board.session();
+    let create = || {
+        board.json(&["tasks", "create", "work", "review"])["task"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let first = create();
+    let claim = session
+        .vb(["tasks", "claim", &first, "--json"], Default::default())
+        .await;
+    assert_eq!(claim.code, 0, "{}", claim.stderr);
+    assert!(!claim.text().contains("token"));
+    let command = ["tasks", "complete", &first, "done"];
+    assert_eq!(other.vb(command, Default::default()).await.code, 1);
+    assert_eq!(session.vb(command, Default::default()).await.code, 0);
+
+    let second = create();
+    let options = VbOptions {
+        claims: Some(Arc::new(MemoryClaims::default())),
+        ..Default::default()
+    };
+    assert_eq!(
+        session
+            .vb(["tasks", "claim", &second], options.clone())
+            .await
+            .code,
+        0
+    );
+    assert_eq!(
+        other.vb(["tasks", "release", &second], options).await.code,
+        0
+    );
+
+    let options = VbOptions {
+        claim_token: Some("a".repeat(43)),
+        ..Default::default()
+    };
+    let claim = session
+        .vb(["tasks", "claim", &second, "--json"], options.clone())
+        .await;
+    assert_eq!(claim.code, 0, "{}", claim.stderr);
+    assert!(!claim.text().contains("aaaaaaaaa"));
+    let settle = other
+        .vb(["tasks", "complete", &second, "finished"], options)
+        .await;
+    assert_eq!(settle.code, 0, "{}", settle.stderr);
+}
+
+#[tokio::test]
+async fn embedded_cancellation_drops_the_pending_request_and_releases_the_queue() {
+    let board = Board::start();
+    let session = board.session();
+    let (stop, signal) = tokio::sync::watch::channel(false);
+    let monitor = session.vb(
+        ["wait", "dev"],
+        VbOptions {
+            signal: Some(signal),
+            ..Default::default()
+        },
+    );
+    let follow = async {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let queued = session
+            .vb(
+                ["post", "dev", "never posted"],
+                VbOptions {
+                    timeout: Some(Duration::from_millis(20)),
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert_eq!(queued.code, 1);
+        assert!(queued.stderr.contains("Timed out before it could post"));
+        stop.send(true).unwrap();
+        session.vb(["channels", "--json"], Default::default()).await
+    };
+    let (ended, list) = tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::join!(monitor, follow)
+    })
+    .await
+    .unwrap();
+    assert_eq!(ended, board_cli::VbResult::default());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&list.stdout).unwrap()["channels"],
+        json!([])
+    );
+}
+
+#[test]
+fn attachment_paths_and_child_arguments_can_contain_spaces_and_unicode() {
+    let b = Board::start();
+    let dir = b.home.path().join("构建 输出");
+    fs::create_dir(&dir).unwrap();
+    let path = dir.join("test 表格.bin");
+    let data = [0, 1, 2, 3, 240, 255];
+    fs::write(&path, data).unwrap();
+    let first = b.json(&["tasks", "create", "build", "log delivery"]);
+    let id = first["task"]["id"].as_str().unwrap();
+    let text = r#"quoted "argument" + %VAR% & $HOME\路径"#;
+    let ran = b.run(&[
+        "tasks",
+        "run",
+        id,
+        "--json",
+        "--",
+        BIN,
+        "post",
+        "logs",
+        text,
+        "--attach",
+        path.to_str().unwrap(),
+        "--json",
+    ]);
+    assert!(
+        ran.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ran.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&ran.stdout).unwrap()["outcome"],
+        "completed"
+    );
+    let posted: Value = serde_json::from_slice(&ran.stderr).unwrap();
+    assert_eq!(posted["message"]["text"], text);
+    let attachment = &posted["message"]["attachments"][0];
+    assert_eq!(attachment["name"], "test 表格.bin");
+    let target = dir.join("test 副本.bin");
+    b.json(&[
+        "download",
+        attachment["id"].as_str().unwrap(),
+        target.to_str().unwrap(),
+    ]);
+    assert_eq!(fs::read(&target).unwrap(), data);
+
+    let second = b.json(&["tasks", "create", "build", "failure"]);
+    let id = second["task"]["id"].as_str().unwrap();
+    let failure = b.run(&["tasks", "run", id, "--json", "--", BIN, "not-a-command"]);
+    assert_eq!(failure.status.code(), Some(2));
+    let result: Value = serde_json::from_slice(&failure.stdout).unwrap();
+    assert_eq!(result["task"]["task"]["state"], "failed");
+    assert_eq!(result["task"]["task"]["reason"], "exited 2");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn supervisor_signals_stop_the_child_and_release_its_claim() {
+    use tokio::{io::AsyncBufReadExt, time::timeout};
+    let b = Board::start();
+    let limit = Duration::from_secs(20);
+    for (signal, code) in [(libc::SIGINT, 130), (libc::SIGTERM, 143)] {
+        let task = b.json(&["tasks", "create", "build", "interruptible"]);
+        let id = task["task"]["id"].as_str().unwrap();
+        // Use vb itself as a long-lived child, with a clear readiness point.
+        let mut runner = tokio::process::Command::from(cli(b.home.path()))
+            .env("BOARD_URL", &b.url)
+            .args([
+                "tasks",
+                "run",
+                id,
+                "--",
+                BIN,
+                "serve",
+                "--no-inspect",
+                "--memory",
+                "--port",
+                "0",
+            ])
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut lines = tokio::io::BufReader::new(runner.stdout.take().unwrap()).lines();
+        let line = timeout(limit, lines.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(line.contains("http://"));
+        let pid = runner.id().unwrap() as libc::pid_t;
+        // SAFETY: The child handle is owned here and has not been reaped.
+        assert_eq!(unsafe { libc::kill(pid, signal) }, 0);
+        assert_eq!(
+            timeout(limit, runner.wait()).await.unwrap().unwrap().code(),
+            Some(code)
+        );
+        // An inherited pipe stays open if the worker was left behind.
+        while timeout(limit, lines.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .is_some()
+        {}
+        let current = b.json(&["read", id]);
+        assert_eq!(current["message"]["task"]["state"], "ready");
+        assert!(current["message"]["task"]["claim"].is_null());
+    }
+}

@@ -1,0 +1,32 @@
+Slack
+
+ RUN  v5.0.3 <upstream>/packages/board
+
+
+ Test Files  1 passed (1)
+      Tests  19 passed (19)
+   Start at  01:31:38
+   Duration  12.25s (tests 94%, import 4%, transform 2%)
+
+
+Default backend
+
+ RUN  v5.0.3 <upstream>/packages/board
+
+
+ Test Files  152 passed (152)
+      Tests  2548 passed | 2 skipped (2550)
+   Start at  01:31:57
+   Duration  496.37s (tests 96%, import 3%, transform 1%)
+
+
+Real PostgreSQL
+
+ RUN  v5.0.3 <upstream>/packages/board
+
+
+ Test Files  2 passed (2)
+      Tests  85 passed | 1 skipped (86)
+   Start at  01:49:30
+   Duration  34.42s (tests 96%, transform 2%, import 1%)
+

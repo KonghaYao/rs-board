@@ -1,0 +1,18 @@
+{
+  "status": "passed",
+  "passed": [
+    "create channel",
+    "multipart message, escaped markup, labels and download",
+    "thread reply with Enter",
+    "reaction and edit",
+    "task claim, renew and complete",
+    "typing presence and live reply leave the draft intact",
+    "schedule and cancel",
+    "profile switch and post",
+    "add to inbox and remove",
+    "mobile dark mode and sidebar navigation",
+    "post and open thread with JavaScript disabled",
+    "shared inspector profile selection and posting under /board"
+  ],
+  "chromium": "141.0.7390.0"
+}
