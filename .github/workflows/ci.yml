@@ -42,6 +42,25 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
+      - name: Ensure unzip is available for mise-action
+        if: runner.os == 'Windows' && !cancelled()
+        shell: pwsh
+        run: |
+          if (Get-Command unzip -ErrorAction SilentlyContinue) { exit 0 }
+          foreach ($dir in @(
+            "${env:ProgramFiles}\Git\usr\bin",
+            "${env:ProgramFiles}\Git\mingw64\bin",
+            "C:\msys64\usr\bin"
+          )) {
+            if (Test-Path (Join-Path $dir 'unzip.exe')) {
+              $dir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+              exit 0
+            }
+          }
+          choco install unzip -y --no-progress
+          if (-not (Get-Command unzip -ErrorAction SilentlyContinue)) {
+            throw "unzip.exe is not available after installation"
+          }
       - uses: jdx/mise-action@5228313ee0372e111a38da051671ca30fc5a96db # v3.6.3
         with:
           version: 2026.12.9
@@ -53,6 +72,14 @@ jobs:
           sudo apt-get install -y musl-tools
           echo "CC_${VB_TARGET//-/_}=musl-gcc" >> "$GITHUB_ENV"
           mise exec -- rustup target add "$VB_TARGET"
+      - name: Provide python alias for packaging
+        if: runner.os != 'Windows'
+        run: |
+          if ! command -v python >/dev/null 2>&1; then
+            mkdir -p "$RUNNER_TEMP/python-bin"
+            ln -sf "$(command -v python3)" "$RUNNER_TEMP/python-bin/python"
+            echo "$RUNNER_TEMP/python-bin" >> "$GITHUB_PATH"
+          fi
       - run: mise run ci
       - run: mise run package
       - name: Upload tested release files
