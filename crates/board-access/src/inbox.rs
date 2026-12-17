@@ -5,7 +5,7 @@ use crate::{
     grants::{channel, covers},
     invalid, items, missing,
 };
-use board_core::{Error, Request, Result, State, millis, now};
+use board_core::{Error, EventKind, Message, Request, Result, State, millis, now};
 use chrono::{DateTime, SecondsFormat};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -60,17 +60,11 @@ fn order(id: &str) -> u64 {
 fn number(v: &Value) -> u64 {
     v.as_str().map_or_else(|| v.as_u64().unwrap_or(0), order)
 }
-fn thread(m: &Value) -> &str {
-    m["re"]
-        .as_str()
-        .or_else(|| m["id"].as_str())
-        .unwrap_or_default()
-}
-fn last<'a>(s: &'a State, root: &str) -> Option<&'a Value> {
+fn last<'a>(s: &'a State, root: &str) -> Option<&'a Message> {
     s.messages
         .values()
-        .filter(|m| m["re"] == root && m["deleted"] != true)
-        .max_by_key(|m| number(&m["id"]))
+        .filter(|m| m.re.as_deref() == Some(root) && !m.deleted)
+        .max_by_key(|m| order(&m.id))
         .or_else(|| s.messages.get(root))
 }
 fn not_found(id: &str) -> Error {
@@ -80,14 +74,10 @@ fn not_found(id: &str) -> Error {
         format!("message not found: #{id}"),
     )
 }
-fn readable<'a>(s: &'a State, r: &Request, id: &str) -> Result<&'a Value> {
+fn readable<'a>(s: &'a State, r: &Request, id: &str) -> Result<&'a Message> {
     s.messages
         .get(id)
-        .filter(|m| {
-            m["channel"]
-                .as_str()
-                .is_some_and(|c| allowed(s, r, c, "read"))
-        })
+        .filter(|m| allowed(s, r, &m.channel, "read"))
         .ok_or_else(|| not_found(id))
 }
 fn cursor(value: Option<&str>, default: u64) -> Result<u64> {
@@ -146,7 +136,7 @@ impl Item {
     fn view(&self, s: &State, r: &Request) -> Option<Value> {
         let first = readable(s, r, &self.thread).ok()?;
         let last = match &self.message {
-            Some(id) => s.messages.get(id).filter(|m| m["deleted"] != true)?,
+            Some(id) => s.messages.get(id).filter(|m| !m.deleted)?,
             None => last(s, &self.thread)?,
         };
         Some(
@@ -252,7 +242,7 @@ impl Reader {
             let id = r.body["thread"]
                 .as_str()
                 .ok_or_else(|| invalid("name a channel or a thread"))?;
-            let root = thread(readable(s, r, id)?);
+            let root = readable(s, r, id)?.root_id();
             if !on {
                 self.threads.remove(root);
                 return Ok(json!({"unfollowed":self.left.insert(root.into())}));
@@ -265,12 +255,12 @@ impl Reader {
     }
 }
 pub(super) fn handle(s: &mut State, r: &Request) -> Result<Value> {
-    if r.headers["x-board-can"].is_string() && r.by["profile"].is_null() {
+    if r.headers["x-board-can"].is_string() && r.by.profile.is_none() {
         return Err(forbidden(
             "a caller narrowed with `can` has the inbox of the profile it writes as, and this one names none: its principal's inbox isn't its to read",
         ));
     }
-    let mut reader: Reader = match s.extra["access"]["readers"].get(r.actor()) {
+    let mut reader: Reader = match s.extra.access["readers"].get(r.actor()) {
         Some(value) => serde_json::from_value(value.clone())
             .map_err(|e| Error::new(500, "inbox_error", e.to_string()))?,
         None => Reader::default(),
@@ -293,7 +283,7 @@ pub(super) fn handle(s: &mut State, r: &Request) -> Result<Value> {
         ("POST", "/me/inbox/unfollow") => reader.follow(s, r, false),
         _ => Err(missing()),
     }?;
-    s.extra["access"]["readers"][r.actor()] = json!(reader);
+    s.extra.access["readers"][r.actor()] = json!(reader);
     Ok(answer)
 }
 
@@ -305,9 +295,8 @@ impl Reader {
         reader.headers = json!({});
         let me = r.actor();
         for (index, event) in s.events.iter().enumerate().skip(self.taken) {
-            let p = &event["payload"];
-            let kind = event["type"].as_str().unwrap_or_default();
-            if kind == "channel.renamed" {
+            let p = &event.payload;
+            if event.kind == EventKind::ChannelRenamed {
                 let mut moved = false;
                 for item in self.entries.values_mut() {
                     if p["from"] == item.channel {
@@ -320,27 +309,27 @@ impl Reader {
                 }
                 continue;
             }
-            if !matches!(
-                kind,
-                "message.posted" | "task.created" | "task.assigned" | "task.ready"
-            ) {
-                continue;
-            }
-            let msg = &event["message"];
-            let root = if kind == "message.posted" {
-                thread(msg)
-            } else {
-                p["id"].as_str().unwrap_or_default()
+            let root = match event.kind {
+                EventKind::MessagePosted => {
+                    let Some(msg) = event.message.as_ref() else {
+                        continue;
+                    };
+                    msg.root_id()
+                }
+                EventKind::TaskCreated | EventKind::TaskAssigned | EventKind::TaskReady => {
+                    p["id"].as_str().unwrap_or_default()
+                }
+                _ => continue,
             };
             let Some(current) = s.messages.get(root) else {
                 continue;
             };
-            let at = event["at"].as_str().unwrap_or_default();
-            let seq = number(&event["id"]);
-            let mine = event["by"]["actor"] == me || p["by"]["actor"] == me;
+            let at = event.at.as_str();
+            let seq = order(&event.id);
+            let mine = event.by.as_ref().is_some_and(|by| by.actor == me) || p["by"]["actor"] == me;
             let mut reasons = vec![];
-            let task = match kind {
-                "message.posted" => {
+            let task = match event.kind {
+                EventKind::MessagePosted => {
                     if mine {
                         self.join(root, "posted", at);
                         self.read(root, seq);
@@ -355,24 +344,27 @@ impl Reader {
                     }
                     None
                 }
-                "task.created" | "task.assigned" => {
-                    if mine || p["for"] != me || current["task"].is_null() {
+                EventKind::TaskCreated | EventKind::TaskAssigned => {
+                    if mine || p["for"] != me || current.task.is_none() {
                         continue;
                     }
                     reasons.push("task");
                     Some("assigned")
                 }
-                "task.ready" => {
-                    if current["task"].is_null() {
+                EventKind::TaskReady => {
+                    if current.task.is_none() {
                         continue;
                     }
                     if index > 0 {
                         let prev = &s.events[index - 1];
                         if matches!(
-                            prev["type"].as_str(),
-                            Some("task.created" | "task.needs_changed" | "task.unblocked")
-                        ) && prev["payload"]["id"] == root
-                            && (prev["by"]["actor"] == me || prev["payload"]["by"]["actor"] == me)
+                            prev.kind,
+                            EventKind::TaskCreated
+                                | EventKind::TaskNeedsChanged
+                                | EventKind::TaskUnblocked
+                        ) && prev.payload["id"] == root
+                            && (prev.by.as_ref().is_some_and(|by| by.actor == me)
+                                || prev.payload["by"]["actor"] == me)
                         {
                             continue;
                         }
@@ -384,8 +376,10 @@ impl Reader {
                 }
                 _ => continue,
             };
-            let path = msg["channel"]
-                .as_str()
+            let path = event
+                .message
+                .as_ref()
+                .map(|msg| msg.channel.as_str())
                 .or_else(|| p["channel"].as_str())
                 .unwrap_or_default();
             if task != Some("assigned") {
@@ -396,11 +390,7 @@ impl Reader {
                     reasons.push("channel")
                 }
             }
-            if reasons.is_empty()
-                || !current["channel"]
-                    .as_str()
-                    .is_some_and(|c| allowed(s, &reader, c, "read"))
-            {
+            if reasons.is_empty() || !allowed(s, &reader, &current.channel, "read") {
                 continue;
             }
             self.arrive(root, path, seq, at, &reasons, task);
@@ -521,20 +511,23 @@ impl Reader {
                 break;
             }
             reached = item.order;
-            let Some(view) = item.view(s, r) else {
+            let Some(root) = s.messages.get(&item.thread) else {
                 continue;
             };
-            let labels = &view["first"]["labels"];
+            let labels = &root.labels;
             if items(&r.query["label"])
                 .iter()
                 .filter_map(Value::as_str)
                 .all(|filter| {
                     if let Some((key, values)) = filter.split_once('=') {
-                        values.split('|').any(|v| labels[key] == v)
+                        labels
+                            .get(key)
+                            .is_some_and(|actual| values.split('|').any(|v| actual == v))
                     } else {
-                        labels.get(filter).is_some()
+                        labels.contains_key(filter)
                     }
                 })
+                && let Some(view) = item.view(s, r)
             {
                 list.push(view)
             }
@@ -603,7 +596,7 @@ impl Reader {
             .filter(|s| (1..=128).contains(&s.encode_utf16().count()))
             .ok_or_else(|| invalid("name a message by its id"))?;
         let m = readable(s, r, id)?;
-        let root = thread(m);
+        let root = m.root_id();
         let add = r.path == "/me/inbox";
         let key = if add || self.entries.contains_key(id) {
             id
@@ -613,18 +606,18 @@ impl Reader {
         let absent = || Error::new(404, "not_in_inbox", format!("#{id} isn't in this inbox"));
         match r.path.as_str() {
             "/me/inbox" => {
-                if root != id && m["deleted"] == true {
+                if root != id && m.deleted {
                     return Err(not_found(id));
                 }
                 let last_id = if root == id {
-                    number(&last(s, root).unwrap_or(m)["id"])
+                    order(&last(s, root).unwrap_or(m).id)
                 } else {
                     order(id)
                 };
                 let item = self.entries.entry(id.to_owned()).or_insert_with(|| Item {
                     thread: root.to_owned(),
                     message: (root != id).then(|| id.to_owned()),
-                    channel: m["channel"].as_str().unwrap_or_default().to_owned(),
+                    channel: m.channel.clone(),
                     read: last_id.saturating_sub(1),
                     unread: vec![last_id],
                     at: now(),
@@ -654,11 +647,9 @@ impl Reader {
                             s.messages
                                 .values()
                                 .filter(|v| {
-                                    thread(v) == root
-                                        && v["deleted"] != true
-                                        && v["by"]["actor"] != r.actor()
+                                    v.root_id() == root && !v.deleted && v.by.actor != r.actor()
                                 })
-                                .map(|v| number(&v["id"]))
+                                .map(|v| order(&v.id))
                                 .filter(|n| *n >= num),
                         );
                         unread.sort_unstable();
@@ -711,7 +702,7 @@ pub(super) fn replay(s: &mut State, key: &str, kind: &str, idx: u64, p: &Value, 
     let Some((session, actor)) = key.split_once(':') else {
         return;
     };
-    let slot = &mut s.extra["access"]["readers"][actor];
+    let slot = &mut s.extra.access["readers"][actor];
     let mut reader: Reader = serde_json::from_value(slot.take()).unwrap_or_default();
     let root = number(&p["thread"]).to_string();
     let channel = p["channel"].as_str().unwrap_or_default();
@@ -755,7 +746,7 @@ pub(super) fn replay(s: &mut State, key: &str, kind: &str, idx: u64, p: &Value, 
                 let through = number(&p["through"]);
                 reader.taken = reader
                     .taken
-                    .max(s.events.partition_point(|ev| number(&ev["id"]) <= through))
+                    .max(s.events.partition_point(|ev| order(&ev.id) <= through))
             }
             _ => {}
         }

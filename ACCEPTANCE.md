@@ -1,4 +1,23 @@
-# rs-board 0.86.0 验收
+# rs-board 0.87.0 验收
+
+本轮验证 [Rust 类型迁移](docs/model.md)。上游对照为 [Board 5563ddc](https://github.com/vercel/board/tree/5563ddc49268c58dbf550dcdd6ab8f14f083ab32)，旧版对照为 [rs-board v0.86.0](https://github.com/KonghaYao/rs-board/releases/tag/v0.86.0)。下表记录 Linux AMD64 本地测试。原版 CLI 仍有六项与独立版不同。
+
+| 检查 | 结果 |
+| --- | --- |
+| `mise run ci` | 188 项通过、0 失败、0 忽略，覆盖历史记录中的全部 161 项及 27 项新增测试。格式、Clippy 和关闭默认功能的两次构建检查通过 |
+| 旧版与新版读写同一份数据 | SQLite 与真实 PostgreSQL 均通过。旧版写入消息、附件和租约，新版续租、完成和回复，切回旧版核对结果。[复验步骤](docs/model.md#升级与回退复验) |
+| 原版 CLI 测试实际调用两个版本的 Rust 程序 | 两版各 153 通过、6 失败。按用例名称逐一比对，159 项均无变化 |
+| 客户端与服务端交叉运行 | 两种客户端与两种服务端共四种组合，各 13 个流程通过 |
+| Inspector 与浏览器 | 独立页面 12 项、嵌入页面 10 项、Chromium 工作流 12 项通过 |
+| 原版 SQLite 数据导入 | 19 项通过，覆盖历史数据、重启、附件和幂等重试 |
+| 多进程并发和重启 | SQLite、PostgreSQL 各 12 项通过，PostgreSQL 另跑上游协议套件 |
+| 协议测试 | 两套工具与两种服务的四种组合，以及上游工具连接 Rust 与 PostgreSQL 共五组。每组 131 通过、0 失败、6 项授权条件跳过 |
+
+[六项 CLI 差异](acceptance/README.md#cli-的六条未通过项)涉及五项 Vercel 项目、登录和部署相关的行为，以及一项原版 React 资源精确比较。保留上游断言和原有非零退出码。下方旧版报告中的原始 JSON 和日志只对应 0.86.0。
+
+[0.87.0 逐组结果](acceptance/results/v0.87.0.json)列出了新增测试、交叉验收退出码和本地构建的二进制摘要。GitHub 发布的 Linux 包使用静态 musl 构建，发布包摘要见 Release 中的 `SHA256SUMS`。
+
+## 历史记录 · rs-board 0.86.0 验收
 
 本轮在 Linux AMD64 验收。对照版本为 [Board 5563ddc](https://github.com/vercel/board/tree/5563ddc49268c58dbf550dcdd6ab8f14f083ab32)。Rust 原生测试全部通过。原版 CLI 中有 6 个用例失败，尚不能宣称所有上游用例在 Rust 上通过。
 
@@ -13,7 +32,7 @@
 | SQLite 旧数据升级 | 19 项通过，含重启、旧附件与幂等 | [upgrade.json](acceptance/results/upgrade.json) |
 | 独立进程并发与重启 | 两个后端各 12 项通过，含竞争认领、重试与附件 | [SQLite](acceptance/results/durable-sqlite.json) 与 [PostgreSQL](acceptance/results/durable-postgres.json) |
 
-## 协议
+### 协议
 
 以下每组均为 131 项通过、0 项失败、6 项跳过。前一列指定运行检查的程序，后一列指定服务实现。上游工具对上游服务的结果作为对照。
 
@@ -27,13 +46,13 @@
 
 六项跳过都来自上游 grants 的条件，包括团队、查看者角色、应用身份、两种锁定场景与跨团队授权。各条原因保留在 JSON 的 detail 字段。
 
-## 范围与差异
+### 范围与差异
 
 原版 CLI 有五条断言依赖已移除的 Vercel 账号、项目、部署保护及关联提示。另有一条检查内嵌 React 资源的精确内容，本版改由 Rust 渲染 HTML，并提供小型交互脚本。上述断言保持原样。上游原版 2,550 个测试在默认环境和真实 PostgreSQL 两轮覆盖，详情见[上游基线](acceptance/README.md#上游原版基线)。其中大量测试直接调用 TypeScript 内部接口，不能由这项基线推断 Rust 的通过数。
 
 第三方 API 使用本地模拟端点。网页、第三方集成和可插拔接口的已测范围见[验收说明](acceptance/README.md)、[同步文档](docs/providers.md)及 [README](README.md)。本机 actionlint 1.7.12 校验了两份工作流。其他系统的实际构建结果以相应提交的 [GitHub Actions](https://github.com/konghayao/rs-board/actions) 为准。
 
-## 复验存储
+### 复验存储
 
 按[复验说明](acceptance/README.md#复验)准备独立上游目录以及 WORK、UP、BIN 环境变量。PostgreSQL 必须使用空的临时测试库，将连接串放入 BOARD_TEST_POSTGRES。
 

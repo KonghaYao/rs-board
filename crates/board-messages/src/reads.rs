@@ -55,30 +55,23 @@ pub(crate) fn channels(s: &State, r: &Request) -> Result<Value> {
         .map(|(_, v)| v)
         .take(n + 1)
         .collect::<Vec<_>>();
-    let next = (list.len() > n).then(|| &list[n - 1]["path"]).cloned();
+    let next = (list.len() > n).then(|| &list[n - 1].path).cloned();
     list.truncate(n);
     Ok(json!({"channels":list,"cursor":s.seq.to_string(),"next":next}))
 }
 
-pub(crate) fn directory(s: &State, r: &Request) -> Vec<Value> {
+pub(crate) fn directory<'a>(s: &'a State, r: &Request) -> Vec<(&'a str, &'a Actor)> {
     let all = views::reads_all(s, r);
     let mut visible = HashSet::from([r.actor()]);
     if !all {
         for message in s
             .messages
             .values()
-            .filter(|m| allowed(s, r, string(&m["channel"]), "read"))
+            .filter(|m| allowed(s, r, m.channel.as_str(), "read"))
         {
-            visible.insert(string(&message["by"]["actor"]));
-            for a in message["reactions"]
-                .as_object()
-                .into_iter()
-                .flat_map(|obj| obj.values())
-                .flat_map(|v| v.as_array().into_iter().flatten())
-            {
-                visible.insert(string(a));
-            }
-            for t in mentions::tokens(string(&message["text"]))
+            visible.insert(message.by.actor.as_str());
+            visible.extend(message.reactions.values().flatten().map(String::as_str));
+            for t in mentions::tokens(&message.text)
                 .into_iter()
                 .filter(|t| t.exact)
             {
@@ -86,18 +79,11 @@ pub(crate) fn directory(s: &State, r: &Request) -> Vec<Value> {
             }
         }
     }
-    let mut actors = Vec::new();
-    for (id, view) in &s.actors {
-        if all || visible.contains(id.as_str()) {
-            let mut v = view.clone();
-            v["id"] = json!(id);
-            if let Some(obj) = v.as_object_mut() {
-                obj.remove("host");
-            }
-            actors.push(v);
-        }
-    }
-    actors
+    s.actors
+        .iter()
+        .filter(|(id, _)| all || visible.contains(id.as_str()))
+        .map(|(id, actor)| (id.as_str(), actor))
+        .collect()
 }
 pub(crate) fn actors(s: &State, r: &Request) -> Result<Value> {
     keys(
@@ -126,22 +112,23 @@ pub(crate) fn actors(s: &State, r: &Request) -> Result<Value> {
     let named = !(ids.is_empty() && handles.is_empty() && bare.is_empty());
     let mut list = directory(s, r);
     if named {
-        list.retain(|a| {
-            let handle = string(&a["handle"]);
-            ids.contains(&string(&a["id"]))
+        list.retain(|(id, actor)| {
+            let handle = actor.handle.as_str();
+            ids.contains(id)
                 || handles.iter().any(|h| handle.eq_ignore_ascii_case(h))
                 || handle.split_once('/').is_some_and(|(_, leaf)| {
                     !leaf.contains('/') && bare.iter().any(|b| leaf.eq_ignore_ascii_case(b))
                 })
         });
     }
-    list.sort_by_cached_key(|v| {
+    list.sort_by_cached_key(|(id, actor)| {
         (
-            string(&v["handle"])
+            actor
+                .handle
                 .to_lowercase()
                 .encode_utf16()
                 .collect::<Vec<_>>(),
-            string(&v["id"]).encode_utf16().collect::<Vec<_>>(),
+            id.encode_utf16().collect::<Vec<_>>(),
         )
     });
     // Cursors encode the last visible actor's ID as big-endian UTF-16.
@@ -158,7 +145,7 @@ pub(crate) fn actors(s: &State, r: &Request) -> Result<Value> {
         });
         let skip = list
             .iter()
-            .position(|v| v["id"].as_str() == id.as_deref())
+            .position(|(found, _)| Some(*found) == id.as_deref())
             .ok_or_else(|| {
                 Error::new(
                     400,
@@ -171,8 +158,8 @@ pub(crate) fn actors(s: &State, r: &Request) -> Result<Value> {
             + 1;
         list.drain(..skip);
     }
-    list.retain(|a| {
-        let handle = string(&a["handle"]).to_lowercase();
+    list.retain(|(_, actor)| {
+        let handle = actor.handle.to_lowercase();
         handle.starts_with(&prefix)
             && (named
                 || handle.matches('/').count() <= 1
@@ -182,14 +169,26 @@ pub(crate) fn actors(s: &State, r: &Request) -> Result<Value> {
     });
     let next = (list.len() > n).then(|| {
         B64.encode(
-            string(&list[n - 1]["id"])
+            list[n - 1]
+                .0
                 .encode_utf16()
                 .flat_map(u16::to_be_bytes)
                 .collect::<Vec<_>>(),
         )
     });
     list.truncate(n);
-    Ok(json!({"actors":list,"cursor":s.seq.to_string(),"next":next}))
+    let actors = list
+        .into_iter()
+        .map(|(id, actor)| {
+            let mut view = json!(actor);
+            if let Some(object) = view.as_object_mut() {
+                object.remove("host");
+            }
+            view["id"] = json!(id);
+            view
+        })
+        .collect::<Vec<_>>();
+    Ok(json!({"actors":actors,"cursor":s.seq.to_string(),"next":next}))
 }
 
 pub(crate) fn messages(s: &State, r: &Request) -> Result<Value> {
@@ -202,13 +201,13 @@ pub(crate) fn messages(s: &State, r: &Request) -> Result<Value> {
         list = s
             .messages
             .values()
-            .filter(|m| m["channel"] == ch && after.is_none_or(|a| seq(&m["id"]) > a))
+            .filter(|m| m.channel == ch && after.is_none_or(|a| seq(&m.id) > a))
             .collect();
-        list.sort_by_key(|v| seq(&v["id"]));
+        list.sort_by_key(|v| seq(&v.id));
         take_page(&mut list, after, n);
     }
     let stopped = if after.is_some() && list.len() == n {
-        seq(&list[n - 1]["id"])
+        seq(&list[n - 1].id)
     } else {
         s.seq
     };
@@ -217,25 +216,25 @@ pub(crate) fn messages(s: &State, r: &Request) -> Result<Value> {
 
 pub(crate) fn thread(s: &State, r: &Request, id: &str) -> Result<Value> {
     keys(&r.query, &["after", "limit"])?;
-    let root = root_id(read(s, r, id)?);
+    let root = read(s, r, id)?.root_id();
     let after = r
         .q("after")
         .map(|id| {
             let message = lookup(s, id).ok_or_else(|| hidden(id))?;
-            if root_id(message) != root {
+            if message.root_id() != root {
                 return Err(invalid(format!(
                     "after: {id} isn't a message of this thread"
                 )));
             }
-            cursor(string(&message["id"]))
+            cursor(&message.id)
         })
         .transpose()?;
     let mut replies = s
         .messages
         .values()
-        .filter(|m| m["re"] == root && after.is_none_or(|a| seq(&m["id"]) > a))
+        .filter(|m| m.re.as_deref() == Some(root) && after.is_none_or(|a| seq(&m.id) > a))
         .collect::<Vec<_>>();
-    replies.sort_by_key(|m| seq(&m["id"]));
+    replies.sort_by_key(|m| seq(&m.id));
     take_page(&mut replies, after, limit(r, usize::MAX)?);
     let schedules = schedules::for_thread(s, root);
     Ok(
@@ -286,13 +285,13 @@ fn mention_terms(s: &State, r: &Request, wanted: &str) -> Vec<String> {
             .get(r.actor())
             .cloned()
             .unwrap_or_else(|| r.actor_view());
-        return vec![r.actor().into(), string(&me["handle"]).into()];
+        return vec![r.actor().into(), me.handle];
     }
     let name = wanted.trim_end_matches('/').trim_start_matches('@');
     let mut out = vec![name.to_string()];
     if views::reads_all(s, r) {
         for (id, a) in &s.actors {
-            let handle = string(&a["handle"]);
+            let handle = a.handle.as_str();
             if id == name || handle.eq_ignore_ascii_case(name) {
                 out.push(id.clone());
                 out.push(handle.to_owned())
@@ -358,14 +357,20 @@ impl<'a> Filter<'a> {
             .iter()
             .any(|k| self.req.query.get(k).is_some())
     }
-    pub fn watches(&self, before: Option<&Value>, after: &Value, root: Option<&Value>) -> bool {
-        let ch = string(&after["channel"]);
+    pub fn watches(
+        &self,
+        before: Option<&Message>,
+        after: &Message,
+        root: Option<&Message>,
+    ) -> bool {
+        let ch = after.channel.as_str();
         self.matches(after, root, ch) || before.is_some_and(|m| self.matches(m, root, ch))
     }
-    fn matches(&self, m: &Value, root: Option<&Value>, ch: &str) -> bool {
+    fn matches(&self, m: &Message, root: Option<&Message>, ch: &str) -> bool {
         let r = self.req;
         if !in_channel(r.q("channel"), ch)
-            || r.q("re").is_some_and(|id| m["id"] != id && m["re"] != id)
+            || r.q("re")
+                .is_some_and(|id| m.id != id && m.re.as_deref() != Some(id))
         {
             return false;
         }
@@ -373,18 +378,18 @@ impl<'a> Filter<'a> {
             !by(
                 r,
                 name,
-                string(&m["by"]["actor"]),
-                string(&m["author"]["handle"]),
+                &m.by.actor,
+                m.author.as_ref().map_or("", |a| a.handle.as_str()),
             )
         }) {
             return false;
         }
         if r.q("from")
-            .is_some_and(|v| m["from"].as_str().unwrap_or("board") != v)
+            .is_some_and(|v| m.from.as_deref().unwrap_or("board") != v)
         {
             return false;
         }
-        let text = string(&m["text"]);
+        let text = m.text.as_str();
         if self
             .text
             .as_ref()
@@ -400,9 +405,9 @@ impl<'a> Filter<'a> {
             return false;
         }
         self.labels.iter().all(|(key, test)| {
-            let check = |v: &Value| {
-                v["labels"][*key]
-                    .as_str()
+            let check = |v: &Message| {
+                v.labels
+                    .get(*key)
                     .is_some_and(|value| test.is_none_or(|set| set.split('|').any(|q| q == value)))
             };
             check(m) || root.is_some_and(check)
@@ -413,24 +418,24 @@ impl<'a> Filter<'a> {
 #[derive(Default)]
 struct Activity<'a> {
     count: usize,
-    last: Option<&'a Value>,
+    last: Option<&'a Message>,
     matched: bool,
     at: u64,
 }
 impl<'a> Activity<'a> {
-    fn update(&mut self, m: &'a Value) {
-        let id = seq(&m["id"]);
-        if m["re"].is_null() || m["deleted"] != true {
+    fn update(&mut self, m: &'a Message) {
+        let id = seq(&m.id);
+        if m.is_root() || !m.deleted {
             self.at = self.at.max(id);
         }
-        if !m["re"].is_null() && m["deleted"] != true {
+        if !m.is_root() && !m.deleted {
             self.count += 1;
-            if self.last.is_none_or(|last| seq(&last["id"]) < id) {
+            if self.last.is_none_or(|last| seq(&last.id) < id) {
                 self.last = Some(m)
             }
         }
     }
-    fn view(&self, root: &Value) -> Value {
+    fn view(&self, root: &Message) -> Value {
         json!({"message":root,"replies":self.count,"last":self.last})
     }
 }
@@ -439,10 +444,10 @@ pub fn summaries(s: &State, ids: &[&str]) -> Vec<Value> {
     let mut data: HashMap<&str, Activity> = ids
         .iter()
         .filter_map(|id| s.messages.get(*id))
-        .map(|m| (root_id(m), Activity::default()))
+        .map(|m| (m.root_id(), Activity::default()))
         .collect();
     for m in s.messages.values() {
-        if let Some(entry) = m["re"].as_str().and_then(|id| data.get_mut(id)) {
+        if let Some(entry) = m.re.as_deref().and_then(|id| data.get_mut(id)) {
             entry.update(m)
         }
     }
@@ -451,7 +456,7 @@ pub fn summaries(s: &State, ids: &[&str]) -> Vec<Value> {
             let Some(m) = s.messages.get(*id) else {
                 return Value::Null;
             };
-            let root = root_id(m);
+            let root = m.root_id();
             data[root].view(&s.messages[root])
         })
         .collect()
@@ -460,9 +465,13 @@ pub fn summary(s: &State, id: &str) -> Value {
     let Some(m) = s.messages.get(id) else {
         return Value::Null;
     };
-    let root = root_id(m);
+    let root = m.root_id();
     let mut entry = Activity::default();
-    for reply in s.messages.values().filter(|v| v["re"] == root) {
+    for reply in s
+        .messages
+        .values()
+        .filter(|v| v.re.as_deref() == Some(root))
+    {
         entry.update(reply)
     }
     entry.view(&s.messages[root])
@@ -483,11 +492,11 @@ pub(crate) fn threads(s: &State, r: &Request) -> Result<Value> {
     }
     let mut activity = HashMap::<&str, Activity>::new();
     for m in s.messages.values() {
-        let ch = string(&m["channel"]);
+        let ch = m.channel.as_str();
         if !in_channel(r.q("channel"), ch) || !allowed(s, r, ch, "read") {
             continue;
         }
-        let id = root_id(m);
+        let id = m.root_id();
         let entry = activity.entry(id).or_default();
         entry.update(m);
         if !entry.matched {
@@ -498,7 +507,7 @@ pub(crate) fn threads(s: &State, r: &Request) -> Result<Value> {
         .into_iter()
         .filter_map(|(id, a)| {
             let m = s.messages.get(id)?;
-            let position = (a.at, seq(&m["id"]));
+            let position = (a.at, seq(&m.id));
             (a.matched && after.is_none_or(|v| a.at > v) && before.is_none_or(|v| position < v))
                 .then_some((position, m, a))
         })
@@ -522,71 +531,125 @@ pub(crate) fn threads(s: &State, r: &Request) -> Result<Value> {
 }
 
 /// Build a watcher payload with the same public event shape as the feed.
-pub fn watcher_event(event: &Value, message: &Value) -> Value {
+pub fn watcher_event(event: &Event, message: &Message) -> Value {
     visible_event(event, Some(message), false, false)
         .expect("only a historical read filters events")
 }
 
-fn visible_event(event: &Value, current: Option<&Value>, last: bool, words: bool) -> Option<Value> {
-    let mut out = json!({"cursor":event["cursor"],"type":event["type"],"createdAt":event["createdAt"],"payload":event["payload"]});
+// Retrospective reads only show data a message still carries. Do the checks
+// against the typed message before making the response payload.
+fn current_payload(
+    event: &Event,
+    message: &Message,
+    words: bool,
+    payload: &mut Value,
+) -> Option<()> {
+    if words
+        && (message.deleted
+            || event
+                .message
+                .as_ref()
+                .is_none_or(|then| then.text != message.text))
+    {
+        return None;
+    }
+    match event.kind {
+        EventKind::LabelsChanged => {
+            if let Some(set) = payload["set"].as_object_mut() {
+                set.retain(|key, value| {
+                    message
+                        .labels
+                        .get(key)
+                        .is_some_and(|s| Some(s.as_str()) == value.as_str())
+                });
+            }
+        }
+        EventKind::ReactionAdded | EventKind::ReactionRemoved => {
+            if !message
+                .reactions
+                .get(string(&payload["emoji"]))
+                .is_some_and(|ids| ids.iter().any(|id| id == string(&payload["by"]["actor"])))
+            {
+                return None;
+            }
+        }
+        EventKind::MessageSynced | EventKind::MessageFilesSynced if message.deleted => return None,
+        EventKind::MessageSyncFailed
+            if message
+                .undelivered
+                .get(string(&payload["target"]))
+                .map(String::as_str)
+                != payload["error"].as_str() =>
+        {
+            return None;
+        }
+        EventKind::TaskFailed
+            if message
+                .task
+                .as_ref()
+                .and_then(|task| task.reason.as_deref())
+                != payload["reason"].as_str() =>
+        {
+            return None;
+        }
+        EventKind::TaskBlocked
+            if message
+                .task
+                .as_ref()
+                .and_then(|task| task.blocked.as_ref())
+                .map(|hold| hold.reason.as_str())
+                != payload["reason"].as_str() =>
+        {
+            return None;
+        }
+        _ => {}
+    }
+    if payload.get("text").is_some() {
+        payload["text"] = json!(message.text)
+    }
+    if payload.get("blocks").is_some() {
+        payload["blocks"] = json!(message.blocks)
+    }
+    if payload.get("attachments").is_some() {
+        payload["attachments"] = json!(message.attachments)
+    }
+    if payload.get("links").is_some() {
+        payload["links"] = json!(message.links)
+    }
+    if payload.get("labels").is_some() {
+        payload["labels"] = json!(message.labels)
+    }
+    Some(())
+}
+
+fn visible_event(
+    event: &Event,
+    current: Option<&Message>,
+    last: bool,
+    words: bool,
+) -> Option<Value> {
+    let mut out = json!({"cursor":event.cursor,"type":event.kind,"createdAt":event.created_at,"payload":event.payload});
     if let Some(payload) = out["payload"].as_object_mut() {
         payload.remove("token");
         payload.remove("along");
         payload.remove("mentions");
     }
-    if !event["actor"].is_null() {
-        out["actor"] = event["actor"].clone()
+    if let Some(actor) = &event.actor {
+        out["actor"] = json!(actor)
     }
     if let Some(now) = current {
-        if event["type"] == "message.posted" {
-            out["payload"]["channel"] = now["channel"].clone();
+        if event.kind == EventKind::MessagePosted {
+            out["payload"]["channel"] = json!(now.channel)
         }
         if last {
-            // A retrospective read must not recover a label, reaction, or
-            // task reason the current message no longer carries.
-            let payload = &mut out["payload"];
-            match string(&event["type"]) {
-                "labels.changed" => {
-                    if let Some(set) = payload["set"].as_object_mut() {
-                        set.retain(|key, value| now["labels"][key] == *value);
-                    }
-                }
-                "reaction.added" | "reaction.removed" => {
-                    if !now["reactions"][string(&payload["emoji"])]
-                        .as_array()
-                        .is_some_and(|ids| ids.contains(&payload["by"]["actor"]))
-                    {
-                        return None;
-                    }
-                }
-                "message.synced" | "message.files_synced" if now["deleted"] == true => return None,
-                "message.sync_failed"
-                    if now["undelivered"][string(&payload["target"])] != payload["error"] =>
-                {
-                    return None;
-                }
-                "task.failed" if now["task"]["reason"] != payload["reason"] => return None,
-                "task.blocked" if now["task"]["blocked"]["reason"] != payload["reason"] => {
-                    return None;
-                }
-                _ => {}
-            }
-            if words && (now["deleted"] == true || now["text"] != event["message"]["text"]) {
-                return None;
-            }
-            for key in ["text", "blocks", "attachments", "links", "labels"] {
-                if out["payload"].get(key).is_some() {
-                    out["payload"][key] = now[key].clone()
-                }
-            }
-            out["message"] = now.clone();
+            current_payload(event, now, words, &mut out["payload"])?;
+            out["message"] = json!(now);
         } else {
-            out["message"] = if event["message"].is_object() {
-                event["message"].clone()
-            } else {
-                now.clone()
-            };
-            out["message"]["channel"] = now["channel"].clone();
+            let snapshot = event.message.as_ref().unwrap_or(now);
+            out["message"] = json!(snapshot);
+            if snapshot.channel != now.channel {
+                out["message"]["channel"] = json!(now.channel)
+            }
         }
     }
     Some(out)
@@ -632,38 +695,40 @@ pub(crate) fn events(s: &State, r: &Request) -> Result<Value> {
     let words = filter.text.is_some() || filter.mentions.is_some();
     let from = if filtered { 0 } else { start as usize };
     for e in s.events.iter().take(end as usize).skip(from) {
-        let m = &e["message"];
-        let before = m["id"]
-            .as_str()
+        let snapshot = e.message.as_ref();
+        let before = snapshot
             .filter(|_| filtered)
-            .and_then(|id| history.insert(id, m));
-        if seq(&e["cursor"]) <= start {
+            .and_then(|m| history.insert(m.id.as_str(), m));
+        if seq(&e.cursor) <= start {
             continue;
         }
         if !all
             && matches!(
-                string(&e["type"]),
-                "actor.seen" | "message.synced" | "message.files_synced" | "task.renewed"
+                e.kind,
+                EventKind::ActorSeen
+                    | EventKind::MessageSynced
+                    | EventKind::MessageFilesSynced
+                    | EventKind::TaskRenewed
             )
         {
             continue;
         }
-        let current = s.messages.get(string(&m["id"]));
-        if let Some(now) = current {
-            let ch = string(&now["channel"]);
-            if !allowed(s, r, ch, "read") {
+        let current = snapshot.and_then(|m| s.messages.get(&m.id));
+        if let (Some(now), Some(m)) = (current, snapshot) {
+            if !allowed(s, r, &now.channel, "read") {
                 continue;
             }
-            let root = m["re"].as_str().and_then(|id| history.get(id).copied());
-            if !filter.matches(m, root, ch) && !before.is_some_and(|v| filter.matches(v, root, ch))
+            let root = m.re.as_deref().and_then(|id| history.get(id).copied());
+            if !filter.matches(m, root, &now.channel)
+                && !before.is_some_and(|v| filter.matches(v, root, &now.channel))
             {
                 continue;
             }
         } else {
-            let moved = e["type"] == "channel.renamed"
+            let moved = e.kind == EventKind::ChannelRenamed
                 && ["from", "to"]
                     .iter()
-                    .all(|k| allowed(s, r, string(&e["payload"][*k]), "read"));
+                    .all(|k| allowed(s, r, string(&e.payload[*k]), "read"));
             if !all || filtered || (!moved && !reads_all) {
                 continue;
             }

@@ -1,0 +1,414 @@
+{
+  "seq": 4,
+  "messages": {
+    "2": {
+      "channel": "build",
+      "text": "Prepare archive",
+      "re": null,
+      "replyTo": null,
+      "thread": "c5b96ae9-159e-493c-9ed3-57c9d57ab922",
+      "labels": {
+        "phase": "release",
+        "board.task": "claimed"
+      },
+      "reactions": {},
+      "by": {
+        "actor": "local:user:ada+builder",
+        "principal": "local:user:ada",
+        "profile": "builder"
+      },
+      "noSync": false,
+      "origin": null,
+      "from": null,
+      "createdAt": "2026-12-17T02:08:08.425Z",
+      "editedAt": null,
+      "deleted": false,
+      "undelivered": {},
+      "attachments": [],
+      "links": [],
+      "blocks": [],
+      "id": "2",
+      "version": 4,
+      "revision": 2,
+      "author": {
+        "kind": "agent",
+        "handle": "ada/builder",
+        "name": "builder",
+        "avatar": null,
+        "via": {
+          "name": "ada",
+          "environment": null
+        },
+        "verified": true
+      },
+      "task": {
+        "state": "claimed",
+        "owner": "local:user:ada",
+        "by": "local:user:ada+builder",
+        "for": "local:user:ada+builder",
+        "assignedBy": {
+          "actor": "local:user:ada+builder",
+          "principal": "local:user:ada",
+          "profile": "builder"
+        },
+        "needs": [],
+        "needsBy": null,
+        "epoch": 1,
+        "claim": {
+          "actor": "local:user:ada+builder",
+          "until": "2026-12-17T02:23:08.425Z"
+        },
+        "blocked": null,
+        "result": null,
+        "reason": null
+      }
+    }
+  },
+  "actors": {
+    "local:user:ada+builder": {
+      "kind": "agent",
+      "handle": "ada/builder",
+      "name": "builder",
+      "avatar": null,
+      "via": {
+        "name": "ada",
+        "environment": null
+      },
+      "verified": true
+    }
+  },
+  "channels": {
+    "build": {
+      "path": "build",
+      "lastIndex": 2,
+      "messages": 1,
+      "threads": 1
+    }
+  },
+  "attachments": {},
+  "events": [
+    {
+      "id": "1",
+      "cursor": "1",
+      "at": "2026-12-17T02:08:08.425Z",
+      "createdAt": "2026-12-17T02:08:08.425Z",
+      "type": "actor.seen",
+      "payload": {
+        "id": "local:user:ada+builder",
+        "actor": {
+          "kind": "agent",
+          "handle": "ada/builder",
+          "name": "builder",
+          "avatar": null,
+          "via": {
+            "name": "ada",
+            "environment": null
+          },
+          "verified": true
+        }
+      },
+      "by": {
+        "actor": "local:user:ada+builder",
+        "principal": "local:user:ada",
+        "profile": "builder"
+      },
+      "actor": {
+        "kind": "agent",
+        "handle": "ada/builder",
+        "name": "builder",
+        "avatar": null,
+        "via": {
+          "name": "ada",
+          "environment": null
+        },
+        "verified": true,
+        "id": "local:user:ada+builder"
+      },
+      "message": null
+    },
+    {
+      "id": "2",
+      "cursor": "2",
+      "at": "2026-12-17T02:08:08.425Z",
+      "createdAt": "2026-12-17T02:08:08.425Z",
+      "type": "message.posted",
+      "payload": {
+        "from": null,
+        "channel": "build",
+        "text": "Prepare archive",
+        "re": null,
+        "replyTo": null,
+        "thread": "c5b96ae9-159e-493c-9ed3-57c9d57ab922",
+        "labels": {
+          "phase": "release"
+        },
+        "noSync": false,
+        "by": {
+          "actor": "local:user:ada+builder",
+          "principal": "local:user:ada",
+          "profile": "builder"
+        },
+        "origin": null
+      },
+      "by": {
+        "actor": "local:user:ada+builder",
+        "principal": "local:user:ada",
+        "profile": "builder"
+      },
+      "actor": {
+        "kind": "agent",
+        "handle": "ada/builder",
+        "name": "builder",
+        "avatar": null,
+        "via": {
+          "name": "ada",
+          "environment": null
+        },
+        "verified": true,
+        "id": "local:user:ada+builder"
+      },
+      "message": {
+        "channel": "build",
+        "text": "Prepare archive",
+        "re": null,
+        "replyTo": null,
+        "thread": "c5b96ae9-159e-493c-9ed3-57c9d57ab922",
+        "labels": {
+          "phase": "release"
+        },
+        "reactions": {},
+        "by": {
+          "actor": "local:user:ada+builder",
+          "principal": "local:user:ada",
+          "profile": "builder"
+        },
+        "noSync": false,
+        "origin": null,
+        "from": null,
+        "createdAt": "2026-12-17T02:08:08.425Z",
+        "editedAt": null,
+        "deleted": false,
+        "undelivered": {},
+        "attachments": [],
+        "links": [],
+        "blocks": [],
+        "id": "2",
+        "version": 2,
+        "revision": 2,
+        "author": {
+          "kind": "agent",
+          "handle": "ada/builder",
+          "name": "builder",
+          "avatar": null,
+          "via": {
+            "name": "ada",
+            "environment": null
+          },
+          "verified": true
+        }
+      }
+    },
+    {
+      "id": "3",
+      "cursor": "3",
+      "at": "2026-12-17T02:08:08.425Z",
+      "createdAt": "2026-12-17T02:08:08.425Z",
+      "type": "task.created",
+      "payload": {
+        "needs": [],
+        "for": "local:user:ada+builder",
+        "id": "2",
+        "thread": "c5b96ae9-159e-493c-9ed3-57c9d57ab922",
+        "by": {
+          "actor": "local:user:ada+builder",
+          "principal": "local:user:ada",
+          "profile": "builder"
+        }
+      },
+      "by": {
+        "actor": "local:user:ada+builder",
+        "principal": "local:user:ada",
+        "profile": "builder"
+      },
+      "actor": {
+        "kind": "agent",
+        "handle": "ada/builder",
+        "name": "builder",
+        "avatar": null,
+        "via": {
+          "name": "ada",
+          "environment": null
+        },
+        "verified": true,
+        "id": "local:user:ada+builder"
+      },
+      "message": {
+        "channel": "build",
+        "text": "Prepare archive",
+        "re": null,
+        "replyTo": null,
+        "thread": "c5b96ae9-159e-493c-9ed3-57c9d57ab922",
+        "labels": {
+          "phase": "release",
+          "board.task": "ready"
+        },
+        "reactions": {},
+        "by": {
+          "actor": "local:user:ada+builder",
+          "principal": "local:user:ada",
+          "profile": "builder"
+        },
+        "noSync": false,
+        "origin": null,
+        "from": null,
+        "createdAt": "2026-12-17T02:08:08.425Z",
+        "editedAt": null,
+        "deleted": false,
+        "undelivered": {},
+        "attachments": [],
+        "links": [],
+        "blocks": [],
+        "id": "2",
+        "version": 3,
+        "revision": 2,
+        "author": {
+          "kind": "agent",
+          "handle": "ada/builder",
+          "name": "builder",
+          "avatar": null,
+          "via": {
+            "name": "ada",
+            "environment": null
+          },
+          "verified": true
+        },
+        "task": {
+          "state": "ready",
+          "owner": "local:user:ada",
+          "by": "local:user:ada+builder",
+          "for": "local:user:ada+builder",
+          "assignedBy": {
+            "actor": "local:user:ada+builder",
+            "principal": "local:user:ada",
+            "profile": "builder"
+          },
+          "needs": [],
+          "needsBy": null,
+          "epoch": 0,
+          "claim": null,
+          "blocked": null,
+          "result": null,
+          "reason": null
+        }
+      }
+    },
+    {
+      "id": "4",
+      "cursor": "4",
+      "at": "2026-12-17T02:08:08.425Z",
+      "createdAt": "2026-12-17T02:08:08.425Z",
+      "type": "task.claimed",
+      "payload": {
+        "epoch": 1,
+        "until": "2026-12-17T02:23:08.425Z",
+        "id": "2",
+        "thread": "c5b96ae9-159e-493c-9ed3-57c9d57ab922",
+        "by": {
+          "actor": "local:user:ada+builder",
+          "principal": "local:user:ada",
+          "profile": "builder"
+        }
+      },
+      "by": {
+        "actor": "local:user:ada+builder",
+        "principal": "local:user:ada",
+        "profile": "builder"
+      },
+      "actor": {
+        "kind": "agent",
+        "handle": "ada/builder",
+        "name": "builder",
+        "avatar": null,
+        "via": {
+          "name": "ada",
+          "environment": null
+        },
+        "verified": true,
+        "id": "local:user:ada+builder"
+      },
+      "message": {
+        "channel": "build",
+        "text": "Prepare archive",
+        "re": null,
+        "replyTo": null,
+        "thread": "c5b96ae9-159e-493c-9ed3-57c9d57ab922",
+        "labels": {
+          "phase": "release",
+          "board.task": "claimed"
+        },
+        "reactions": {},
+        "by": {
+          "actor": "local:user:ada+builder",
+          "principal": "local:user:ada",
+          "profile": "builder"
+        },
+        "noSync": false,
+        "origin": null,
+        "from": null,
+        "createdAt": "2026-12-17T02:08:08.425Z",
+        "editedAt": null,
+        "deleted": false,
+        "undelivered": {},
+        "attachments": [],
+        "links": [],
+        "blocks": [],
+        "id": "2",
+        "version": 4,
+        "revision": 2,
+        "author": {
+          "kind": "agent",
+          "handle": "ada/builder",
+          "name": "builder",
+          "avatar": null,
+          "via": {
+            "name": "ada",
+            "environment": null
+          },
+          "verified": true
+        },
+        "task": {
+          "state": "claimed",
+          "owner": "local:user:ada",
+          "by": "local:user:ada+builder",
+          "for": "local:user:ada+builder",
+          "assignedBy": {
+            "actor": "local:user:ada+builder",
+            "principal": "local:user:ada",
+            "profile": "builder"
+          },
+          "needs": [],
+          "needsBy": null,
+          "epoch": 1,
+          "claim": {
+            "actor": "local:user:ada+builder",
+            "until": "2026-12-17T02:23:08.425Z"
+          },
+          "blocked": null,
+          "result": null,
+          "reason": null
+        }
+      }
+    }
+  ],
+  "extra": {
+    "tasks": {
+      "leases": {
+        "2": {
+          "epoch": 1,
+          "until": 1797474188425,
+          "digest": "0f007385b6f9d4b7eeb2748605afe1a984a0a3bfa3f014d09e2a784ce9e5cd1a"
+        }
+      }
+    }
+  }
+}

@@ -1,8 +1,8 @@
 //! A transaction locks one board, then commits its materialized view and new events together.
 //! The event log is append-only. Values handed to a failed transaction never become visible.
 mod legacy;
-use board_core::{Error, Result, State};
-use postgres::{Client, NoTls};
+use board_core::{Error, Event, Result, State};
+use postgres::{Client, NoTls, types::Json};
 use rusqlite::{Connection, TransactionBehavior, params};
 use serde_json::Value;
 use std::{
@@ -59,17 +59,19 @@ CREATE TABLE IF NOT EXISTS board_files (id TEXT PRIMARY KEY, body BYTEA NOT NULL
 INSERT INTO board_state VALUES (1,0,'{}') ON CONFLICT DO NOTHING;
 "#;
 
-fn encode(state: &mut State) -> Result<Vec<u8>> {
-    let typing = state
-        .extra
-        .get_mut("messages")
-        .and_then(|m| m.get_mut("typing"))
-        .map(Value::take);
-    let bytes = serde_json::to_vec(state).map_err(io);
+// A typing lease is local to the running process. Serialize the same
+// snapshot directly to SQLite bytes or a PostgreSQL JSONB parameter.
+fn persistent<T>(state: &mut State, write: impl FnOnce(&State) -> Result<T>) -> Result<T> {
+    let typing = state.extra.messages.get_mut("typing").map(Value::take);
+    let output = write(state);
     if let Some(value) = typing {
-        state.extra["messages"]["typing"] = value;
+        state.extra.messages["typing"] = value;
     }
-    bytes
+    output
+}
+
+fn encode(state: &mut State) -> Result<Vec<u8>> {
+    persistent(state, |snapshot| serde_json::to_vec(snapshot).map_err(io))
 }
 // The prefix of the log is immutable. Transfer it to the candidate while
 // applying the command. A failed command or commit only drops its appended
@@ -77,7 +79,7 @@ fn encode(state: &mut State) -> Result<Vec<u8>> {
 fn update<T>(
     state: &mut State,
     apply: impl FnOnce(&mut State) -> Result<T>,
-    commit: impl FnOnce(&mut State, &[Value]) -> Result<()>,
+    commit: impl FnOnce(&mut State, &[Event]) -> Result<()>,
 ) -> Result<T> {
     let mut log = std::mem::take(&mut state.events);
     let old_len = log.len();
@@ -100,22 +102,14 @@ fn update<T>(
 }
 
 fn refresh(state: &mut State, mut current: State) {
-    if let Some(typing) = state
-        .extra
-        .get_mut("messages")
-        .and_then(|m| m.get_mut("typing"))
-    {
-        current.extra["messages"]["typing"] = typing.take();
+    if let Some(typing) = state.extra.messages.get_mut("typing") {
+        current.extra.messages["typing"] = typing.take();
     }
     *state = current;
 }
 
-fn sequence(event: &Value) -> Result<i64> {
-    event["cursor"]
-        .as_str()
-        .unwrap_or_default()
-        .parse()
-        .map_err(io)
+fn sequence(event: &Event) -> Result<i64> {
+    event.cursor.parse().map_err(io)
 }
 
 fn sqlite_load(db: &Connection) -> Result<State> {
@@ -226,31 +220,33 @@ impl Store {
                     .map_err(io)?
                     .get(0);
                 if *revision != current {
-                    let doc: Value = tx
+                    let Json(mut loaded): Json<State> = tx
                         .query_one("SELECT body FROM board_state WHERE id=1", &[])
                         .map_err(io)?
-                        .get(0);
-                    let mut loaded: State = serde_json::from_value(doc).map_err(io)?;
-                    loaded.events = tx
+                        .try_get(0)
+                        .map_err(io)?;
+                    for row in tx
                         .query("SELECT body FROM board_events ORDER BY seq", &[])
                         .map_err(io)?
-                        .iter()
-                        .map(|row| row.get(0))
-                        .collect();
+                    {
+                        let Json(event): Json<Event> = row.try_get(0).map_err(io)?;
+                        loaded.events.push(event);
+                    }
                     refresh(state, loaded);
                     *revision = current;
                 }
                 update(state, apply, |next, events| {
-                    let doc: Value = serde_json::from_slice(&encode(next)?).map_err(io)?;
-                    tx.execute(
-                        "UPDATE board_state SET revision=revision+1,body=$1 WHERE id=1",
-                        &[&doc],
-                    )
-                    .map_err(io)?;
+                    persistent(next, |snapshot| {
+                        tx.execute(
+                            "UPDATE board_state SET revision=revision+1,body=$1 WHERE id=1",
+                            &[&Json(snapshot)],
+                        )
+                        .map_err(io)
+                    })?;
                     for e in events {
                         tx.execute(
                             "INSERT INTO board_events VALUES ($1,$2)",
-                            &[&sequence(e)?, e],
+                            &[&sequence(e)?, &Json(e)],
                         )
                         .map_err(io)?;
                     }
@@ -301,14 +297,14 @@ mod tests {
     use serde_json::json;
     fn exercise(store: Store) {
         let failed: Result<()> = store.transaction(|s| {
-            s.emit("message.posted", json!({}), &Value::Null);
+            s.emit("message.posted", json!({}), None);
             Err(Error::new(409, "conflict", "abort"))
         });
         assert!(failed.is_err());
         store
             .transaction(|s| {
                 assert_eq!(s.seq, 0);
-                s.emit("message.posted", json!({}), &Value::Null);
+                s.emit("message.posted", json!({}), None);
                 Ok(())
             })
             .unwrap();
@@ -341,19 +337,19 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let a = Store::sqlite(d.path()).unwrap();
         a.transaction(|s| {
-            s.extra["messages"]["typing"] = json!([1]);
+            s.extra.messages["typing"] = json!([1]);
             Ok(())
         })
         .unwrap();
         let b = Store::sqlite(d.path()).unwrap();
         b.transaction(|s| {
-            assert!(s.extra["messages"]["typing"].is_null());
-            s.emit("write", json!({}), &Value::Null);
+            assert!(s.extra.messages["typing"].is_null());
+            s.emit("write", json!({}), None);
             Ok(())
         })
         .unwrap();
         a.transaction(|s| {
-            assert_eq!(s.extra["messages"]["typing"], json!([1]));
+            assert_eq!(s.extra.messages["typing"], json!([1]));
             assert_eq!(s.events.len(), 1);
             Ok(())
         })
@@ -364,7 +360,7 @@ mod tests {
         let a = Store::memory();
         exercise(a.clone());
         let f: Result<()> = a.transaction(|s| {
-            s.emit("write", json!({}), &Value::Null);
+            s.emit("write", json!({}), None);
             Err(io("rollback"))
         });
         assert!(f.is_err());
@@ -384,7 +380,7 @@ mod tests {
             std::thread::spawn(move || {
                 for _ in 0..15 {
                     db.transaction(|s| {
-                        s.emit("write", json!({}), &Value::Null);
+                        s.emit("write", json!({}), None);
                         Ok(())
                     })
                     .unwrap()

@@ -1,5 +1,5 @@
 use board_access::handle;
-use board_core::{Request, State};
+use board_core::{Labels, Message, Request, State, Task, TaskState};
 use serde_json::{Value, json};
 
 const READER: &str = "local:user:agent+dev";
@@ -19,7 +19,18 @@ fn write(s: &mut State, root: Option<&str>, text: &str, mine: bool) -> String {
     } else {
         Request::default().by
     };
-    s.messages.insert(id.clone(),json!({"id":id,"channel":"dev/rust","by":by,"text":text,"re":root,"labels":{"tag":"new"},"deleted":false}));
+    s.messages.insert(
+        id.clone(),
+        Message {
+            id: id.clone(),
+            channel: "dev/rust".into(),
+            by: by.clone(),
+            text: text.into(),
+            re: root.map(str::to_owned),
+            labels: Labels::from([("tag".into(), "new".into())]),
+            ..Message::default()
+        },
+    );
     s.emit("message.posted", json!({"id":id}), &by)
 }
 fn mention(s: &mut State) -> String {
@@ -157,7 +168,11 @@ fn snooze_and_coalesced_events_keep_latest_version() {
 fn task_news_and_scoped_reads() {
     let mut s = State::default();
     let id = write(&mut s, None, "task", false);
-    s.messages.get_mut(&id).unwrap()["task"] = json!({"for":READER,"state":"waiting"});
+    s.messages.get_mut(&id).unwrap().task = Some(Task {
+        assignee: Some(READER.into()),
+        state: TaskState::Waiting,
+        ..Task::default()
+    });
     s.emit(
         "task.created",
         json!({"id":id,"for":READER}),
@@ -171,7 +186,7 @@ fn task_news_and_scoped_reads() {
     assert_eq!(page["items"][0]["unread"], 0);
     assert_eq!(page["items"][0]["unreadTask"], "assigned");
     post(&mut s, "/read", json!({"id":id}));
-    s.emit("task.ready", json!({"id":id,"for":READER}), &Value::Null);
+    s.emit("task.ready", json!({"id":id,"for":READER}), None);
     assert_eq!(get(&mut s, "")["items"][0]["unreadTask"], "ready");
     let mut r = Request::new("GET", "/me/inbox");
     r.headers = json!({"x-board-can":"*=read"});
@@ -183,7 +198,11 @@ fn sparse_pages_have_an_older_cursor_even_when_empty() {
     let s = &mut State::default();
     post(s, "/follow", json!({"channel":"dev/"}));
     let first = mention(s);
-    s.messages.get_mut(&first).unwrap()["labels"] = json!({"tag":"rare"});
+    s.messages
+        .get_mut(&first)
+        .unwrap()
+        .labels
+        .insert("tag".into(), "rare".into());
     for _ in 0..500 {
         mention(s);
     }
@@ -195,7 +214,7 @@ fn sparse_pages_have_an_older_cursor_even_when_empty() {
     assert_eq!(result["items"][0]["thread"], first);
     assert!(result["older"].is_null());
 
-    s.messages.get_mut(&first).unwrap()["channel"] = json!("visible");
+    s.messages.get_mut(&first).unwrap().channel = "visible".into();
     let mut r = request("GET", "/follows");
     r.headers = json!({"x-board-can":"visible=read"});
     let first_page = handle(s, &r).unwrap();
@@ -277,7 +296,7 @@ fn expired_snoozes_go_to_the_top_but_manual_wakes_keep_order() {
     post(s, "/snooze", json!({"id":root,"until":future}));
     let before = get(s, "")["cursor"].as_str().unwrap().to_owned();
     // Restore an expired snooze, as if the server had restarted after it ran out.
-    s.extra["access"]["readers"][READER]["entries"][&root]["snoozed"] =
+    s.extra.access["readers"][READER]["entries"][&root]["snoozed"] =
         json!("2000-01-01T00:00:00.000Z");
     let page = get(s, "");
     assert_eq!(page["unread"], 2);
@@ -295,7 +314,7 @@ fn a_moved_thread_tracks_its_channel_but_follows_stay_at_the_old_path() {
     let s = &mut State::default();
     post(s, "/follow", json!({"channel":"dev/rust"}));
     let root = write(s, None, "before", false);
-    s.messages.get_mut(&root).unwrap()["channel"] = json!("ops");
+    s.messages.get_mut(&root).unwrap().channel = "ops".into();
     s.emit(
         "channel.renamed",
         json!({"from":"dev/rust","to":"ops"}),

@@ -20,7 +20,7 @@ VB_TARGET=x86_64-unknown-linux-musl mise run package
 ## 发版步骤
 
 1. 在主分支核对工作区版本和锁文件。等待待发布提交的四平台 CI 全部成功。
-2. 在该提交创建并推送 `v*` 标签。例如，版本为 0.86.0 时运行 `git tag -a v0.86.0 -m "rs-board 0.86.0"` 和 `git push origin v0.86.0`。
+2. 在该提交创建并推送 `v*` 标签。例如，版本为 0.87.0 时运行 `git tag -a v0.87.0 -m "rs-board 0.87.0"` 和 `git push origin v0.87.0`。
 3. [Release](../.github/workflows/release.yml) 对标签指向的提交再次调用完整 CI。四个构建均通过后，发布作业下载各自已测试的 ZIP，使用 GitHub Actions 自带的仓库令牌创建 Release，同时上传四个 ZIP 和 `SHA256SUMS`。构建作业只有读取仓库内容的权限。
 4. 在 Release 页面核对提交与标签，下载文件后运行 `sha256sum -c SHA256SUMS`，或使用 PowerShell 的 `Get-FileHash -Algorithm SHA256` 校验对应包。
 

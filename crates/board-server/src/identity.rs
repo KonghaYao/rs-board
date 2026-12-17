@@ -166,10 +166,20 @@ pub fn local_handle() -> String {
     }
 }
 pub fn me(s: &board_core::State, r: &Request, expires: &str) -> Value {
-    let a = r.actor_view();
-    let mut out = json!({"actor":r.actor(),"principal":r.principal(),"kind":a["kind"],"handle":a["handle"],"name":a["name"],"avatar":a["avatar"],"profile":r.by["profile"],"expiresAt":expires,"can":board_access::summary(s,r)});
-    if a.get("via").is_some() {
-        out["via"] = a["via"].clone();
+    let actor = r.actor_view();
+    let mut out = json!({
+        "actor": r.actor(),
+        "principal": r.principal(),
+        "kind": actor.kind,
+        "handle": actor.handle,
+        "name": actor.name,
+        "avatar": actor.avatar,
+        "profile": r.by.profile,
+        "expiresAt": expires,
+        "can": board_access::summary(s, r)
+    });
+    if let Some(via) = actor.via {
+        out["via"] = json!(via);
     }
     out
 }

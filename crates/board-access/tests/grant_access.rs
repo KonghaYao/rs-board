@@ -201,7 +201,7 @@ fn lockout_is_judged_on_the_entire_batch_in_either_order() {
     let err = handle(&mut s, &r).unwrap_err();
     assert_eq!(err.code, "grant_lockout");
     assert!(err.message.contains("factory/memory/"));
-    assert!(s.extra["access"].is_null());
+    assert!(s.extra.access.is_null());
 }
 
 #[test]

@@ -4,9 +4,14 @@ mod batch;
 mod create;
 mod leases;
 mod query;
+mod transition;
+use transition::{Transition, change};
 
 use board_access::allowed;
-use board_core::{Error, Request, Result, State};
+use board_core::{
+    Claim, Error, Hold, Lease, Message, Request, Result, State, Task, TaskBatch, TaskPost,
+    TaskState,
+};
 pub use leases::tick;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -49,10 +54,6 @@ fn index(value: &str) -> Option<u64> {
     value.parse().ok()
 }
 
-fn channel_of(msg: &Value) -> &str {
-    str_of(&msg["channel"])
-}
-
 fn require(s: &State, r: &Request, channel: &str, action: &str) -> Result<()> {
     if allowed(s, r, channel, action) {
         return Ok(());
@@ -64,10 +65,10 @@ fn require(s: &State, r: &Request, channel: &str, action: &str) -> Result<()> {
     ))
 }
 
-fn readable<'a>(s: &'a State, r: &Request, id: &str) -> Result<&'a Value> {
+fn readable<'a>(s: &'a State, r: &Request, id: &str) -> Result<&'a Message> {
     s.messages
         .get(id)
-        .filter(|m| allowed(s, r, channel_of(m), "read"))
+        .filter(|m| allowed(s, r, &m.channel, "read"))
         .ok_or_else(|| {
             Error::new(
                 404,
@@ -77,22 +78,23 @@ fn readable<'a>(s: &'a State, r: &Request, id: &str) -> Result<&'a Value> {
         })
 }
 
-fn task_root<'a>(s: &'a State, r: &Request, id: &str) -> Result<&'a Value> {
+fn task_root<'a>(s: &'a State, r: &Request, id: &str) -> Result<(&'a Message, &'a Task)> {
     let msg = readable(s, r, id)?;
-    if !msg["task"].is_object() {
-        return Err(Error::new(404, "not_a_task", format!("#{id} isn't a task")));
-    }
-    Ok(msg)
+    let task = msg
+        .task
+        .as_ref()
+        .ok_or_else(|| Error::new(404, "not_a_task", format!("#{id} isn't a task")))?;
+    Ok((msg, task))
 }
 
-fn owns(s: &State, r: &Request, root: &Value) -> Result<()> {
-    let channel = channel_of(root);
-    let task = &root["task"];
+fn owns(s: &State, r: &Request, root: &Message, task: &Task) -> Result<()> {
+    let channel = &root.channel;
     if allowed(s, r, channel, "manage")
-        || (task["owner"] == r.principal()
+        || (task.owner == r.principal()
             && (r.principal() == r.actor()
-                || task["by"] == r.actor()
-                || str_of(&task["by"])
+                || task.by == r.actor()
+                || task
+                    .by
                     .strip_prefix(r.actor())
                     .is_some_and(|rest| rest.starts_with('/') && !rest.contains(':')))
             && (allowed(s, r, channel, "post") || allowed(s, r, channel, "label")))
@@ -104,14 +106,14 @@ fn owns(s: &State, r: &Request, root: &Value) -> Result<()> {
         "task_not_owned",
         format!(
             "#{} is someone else's task: its owner as itself, the profile that made it, or manage in {channel}, changes it",
-            str_of(&root["id"])
+            root.id
         ),
     ))
 }
 
-fn assignee(owner: &str, value: &Value) -> Result<()> {
+fn assignee(owner: &str, value: &Value) -> Result<Option<String>> {
     if value.is_null() {
-        return Ok(());
+        return Ok(None);
     }
     let actor = str_of(value);
     if actor.encode_utf16().count() > 256 {
@@ -135,7 +137,7 @@ fn assignee(owner: &str, value: &Value) -> Result<()> {
             }
         })
     {
-        return Ok(());
+        return Ok(Some(actor.to_owned()));
     }
     Err(bad(format!(
         "for: a task is assigned to one of its owner's profiles, {owner}+<profile>, got {actor}"
@@ -151,10 +153,7 @@ fn valid_kind(kind: &str) -> bool {
         })
 }
 
-fn note(body: &Value, field: &str) -> Result<()> {
-    if field == "result" && body.get(field).is_none() {
-        return Ok(());
-    }
+fn note(body: &Value, field: &str) -> Result<String> {
     let value = str_of(&body[field]);
     if value.trim().is_empty() || value.contains('\0') {
         return Err(bad(format!("{field}: it is empty or invalid")));
@@ -164,24 +163,16 @@ fn note(body: &Value, field: &str) -> Result<()> {
             "{field}: a task's {field} is at most 1,000 characters"
         )));
     }
-    Ok(())
+    Ok(value.to_owned())
 }
 
 fn completed(s: &State, ids: &[String]) -> bool {
     ids.iter().all(|id| {
         s.messages
             .get(id)
-            .is_some_and(|m| m["task"]["state"] == "completed")
+            .and_then(|m| m.task.as_ref())
+            .is_some_and(|t| t.state == TaskState::Completed)
     })
-}
-
-fn prerequisites(task: &Value) -> Vec<String> {
-    task["needs"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(|id| str_of(id).to_owned())
-        .collect()
 }
 
 /// Parse the outside edges, revealing nothing about unreadable tasks.
@@ -234,8 +225,8 @@ fn needs(
         if index(id).unwrap_or(0) == 0 {
             return Err(missing());
         }
-        let task = task_root(s, r, id).map_err(|_| missing())?;
-        if task["task"]["state"] == "canceled" {
+        let (_, task) = task_root(s, r, id).map_err(|_| missing())?;
+        if task.state == TaskState::Canceled {
             return Err(invalid_needs(format!(
                 "#{id} was canceled: it can never complete"
             )));
@@ -247,26 +238,27 @@ fn needs(
 /// Only newly added edges can close a cycle. A completed readable subtree cannot
 /// depend on an unfinished root. Never use hidden completion to shorten the walk.
 fn acyclic(s: &State, r: &Request, id: &str, added: &[String]) -> Result<()> {
-    let mut from: HashMap<_, _> = added.iter().map(|i| (i.clone(), i)).collect();
-    let mut level = added.to_vec();
+    let mut from: HashMap<_, _> = added.iter().map(|i| (i, i)).collect();
+    let mut level: Vec<_> = added.iter().collect();
     while !level.is_empty() {
         let mut next = Vec::new();
         for at in level {
-            let Some(m) = s.messages.get(&at) else {
+            let Some(m) = s.messages.get(at) else {
                 continue;
             };
-            if m["task"]["state"] == "completed" && allowed(s, r, channel_of(m), "read") {
+            let Some(task) = &m.task else { continue };
+            if task.state == TaskState::Completed && allowed(s, r, &m.channel, "read") {
                 continue;
             }
-            let first = from[&at];
-            for dep in prerequisites(&m["task"]) {
+            let first = from[at];
+            for dep in &task.needs {
                 if dep == id {
                     return Err(invalid_needs(format!(
                         "#{first} waits for #{id} already: they would wait for each other"
                     )));
                 }
-                if !from.contains_key(&dep) {
-                    from.insert(dep.clone(), first);
+                if let std::collections::hash_map::Entry::Vacant(entry) = from.entry(dep) {
+                    entry.insert(first);
                     next.push(dep);
                 }
             }
@@ -282,147 +274,111 @@ fn acyclic(s: &State, r: &Request, id: &str, added: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// Apply one event to the root before taking its event snapshot. Only the version
-/// changes, so editing text still uses the original message revision.
-fn change(
-    s: &mut State,
-    id: &str,
-    kind: &str,
-    patch: Value,
-    mut payload: Value,
-    actor: Option<&Request>,
-) {
-    // Record the writer only if an event is committed. An idempotent no-op
-    // must leave the log untouched, even for a previously unseen profile.
-    let by = match actor {
-        Some(request) => {
-            s.seen(request);
-            &request.by
-        }
-        None => &Value::Null,
-    };
-    let m = s
-        .messages
-        .get_mut(id)
-        .expect("task change must have a root");
-    for (key, value) in patch.as_object().expect("task patch is an object") {
-        m["task"][key] = value.clone();
-    }
-    if m["deleted"] != true {
-        m["labels"]["board.task"] = m["task"]["state"].clone();
-    }
-    m["version"] = json!(s.seq + 1);
-    payload["id"] = json!(id);
-    payload["thread"] = m["thread"].clone();
-    if !by.is_null() {
-        payload["by"] = by.clone();
-    }
-    if m["task"]["state"] != "claimed"
-        && let Some(leases) = s.extra["tasks"]["leases"].as_object_mut()
-    {
-        leases.remove(id);
-    }
-    s.emit(kind, payload, by);
-}
-
-fn ready(s: &mut State, id: &str) {
-    let who = s.messages[id]["task"]["for"].clone();
-    change(
-        s,
-        id,
-        "task.ready",
-        json!({"state":"ready"}),
-        json!({"for":who}),
-        None,
-    );
-}
-
 fn ready_dependents(s: &mut State, id: &str) {
     let mut pending = Vec::new();
     for (key, m) in &s.messages {
-        if m["task"]["state"] != "waiting" || m["deleted"] == true {
-            continue;
-        }
-        let deps = prerequisites(&m["task"]);
-        if deps.iter().any(|d| d == id) && completed(s, &deps) {
+        let Some(task) = &m.task else { continue };
+        if task.state == TaskState::Waiting
+            && !m.deleted
+            && task.needs.iter().any(|d| d == id)
+            && completed(s, &task.needs)
+        {
             pending.push(key.clone());
         }
     }
     pending.sort_unstable_by_key(|k| index(k));
     for waiting in pending {
-        ready(s, &waiting);
+        change(s, &waiting, Transition::Ready, None);
     }
 }
 
-fn finished(id: &str, state: &str) -> Error {
+fn finished(id: &str, state: TaskState) -> Error {
     conflict("task_finished", format!("#{id} is {state}"))
 }
 
-fn update(s: &mut State, r: &Request, id: &str, action: &str) -> Result<Value> {
-    let b = &r.body;
-    let root = task_root(s, r, id)?;
-    let t = &root["task"];
-    let state = str_of(&t["state"]);
-    let by = &r.by;
-    if action == "claim" {
-        require(s, r, channel_of(root), "label")?;
-        return leases::claim(s, r, id);
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Action {
+    Claim,
+    Renew,
+    Release,
+    Complete,
+    Fail,
+    Block,
+    Unblock,
+    Reopen,
+    Assign,
+    Needs,
+    Cancel,
+}
+
+impl Action {
+    fn parse(raw: &str) -> Result<Self> {
+        Ok(match raw {
+            "claim" => Self::Claim,
+            "renew" => Self::Renew,
+            "release" => Self::Release,
+            "complete" => Self::Complete,
+            "fail" => Self::Fail,
+            "block" => Self::Block,
+            "unblock" => Self::Unblock,
+            "reopen" => Self::Reopen,
+            "assign" => Self::Assign,
+            "needs" => Self::Needs,
+            "cancel" => Self::Cancel,
+            _ => return Err(unknown()),
+        })
     }
+}
+
+fn update(s: &mut State, r: &Request, id: &str, action: Action) -> Result<Value> {
+    let b = &r.body;
+    let (root, t) = task_root(s, r, id)?;
+    let state = t.state;
     let proof = b.get("token").is_some();
-    if action == "block" && (proof != b.get("epoch").is_some()) {
+    if action == Action::Block && proof != b.get("epoch").is_some() {
         return Err(bad(
             "a claim is its `epoch` and its `token`: pass both, or neither",
         ));
     }
-    if matches!(action, "complete" | "release" | "renew" | "fail") || (action == "block" && proof) {
-        leases::fenced(s, id, b)?;
-    } else {
-        owns(s, r, root)?;
-        if matches!(state, "completed" | "canceled")
-            || (state == "failed" && !matches!(action, "reopen" | "cancel"))
-        {
-            return Err(finished(id, state));
+    match action {
+        Action::Claim => require(s, r, &root.channel, "label")?,
+        Action::Renew | Action::Release | Action::Complete | Action::Fail => {
+            leases::fenced(s, id, t, b)?
+        }
+        Action::Block if proof => leases::fenced(s, id, t, b)?,
+        Action::Block
+        | Action::Unblock
+        | Action::Reopen
+        | Action::Assign
+        | Action::Needs
+        | Action::Cancel => {
+            owns(s, r, root, t)?;
+            match state {
+                TaskState::Completed | TaskState::Canceled => return Err(finished(id, state)),
+                TaskState::Failed if !matches!(action, Action::Reopen | Action::Cancel) => {
+                    return Err(finished(id, state));
+                }
+                TaskState::Failed
+                | TaskState::Claimed
+                | TaskState::Blocked
+                | TaskState::Ready
+                | TaskState::Waiting => {}
+            }
         }
     }
-    let epoch = &t["epoch"];
-    let settle = json!({"epoch":epoch});
-    match action {
-        "renew" => return leases::renew(s, r, id),
-        "release" => change(
-            s,
-            id,
-            "task.released",
-            json!({"state":"ready","claim":null}),
-            settle,
-            Some(r),
-        ),
-        "complete" => {
-            note(b, "result")?;
-            change(
-                s,
-                id,
-                "task.completed",
-                json!({"state":"completed","claim":null,"result":b["result"]}),
-                json!({"epoch":epoch,"result":b["result"]}),
-                Some(r),
-            );
-            ready_dependents(s, id);
-        }
-        "fail" => {
-            note(b, "reason")?;
-            change(
-                s,
-                id,
-                "task.failed",
-                json!({"state":"failed","claim":null,"reason":b["reason"]}),
-                json!({"epoch":epoch,"reason":b["reason"]}),
-                Some(r),
-            );
-        }
-        "block" => {
-            note(b, "reason")?;
-            if let Some(v) = b.get("kind") {
-                let k = str_of(v);
+    let transition = match action {
+        Action::Claim => return leases::claim(s, r, id),
+        Action::Renew => return leases::renew(s, r, id),
+        Action::Release => Some(Transition::Released),
+        Action::Complete => Some(Transition::Completed(
+            b.get("result").map(|_| note(b, "result")).transpose()?,
+        )),
+        Action::Fail => Some(Transition::Failed(note(b, "reason")?)),
+        Action::Cancel => Some(Transition::Canceled(note(b, "reason")?)),
+        Action::Block => {
+            let reason = note(b, "reason")?;
+            let kind = b.get("kind").map(str_of);
+            if let Some(k) = kind {
                 if k == "edited" {
                     return Err(bad(
                         "`edited` is the board's own kind, for a task whose root someone else edited: name another",
@@ -434,131 +390,82 @@ fn update(s: &mut State, r: &Request, id: &str, action: &str) -> Result<Value> {
                     ));
                 }
             }
-            if !proof && state == "claimed" && !leases::lapsed(s, id) {
+            if !proof && state == TaskState::Claimed && !leases::lapsed(s, id, t) {
                 return Err(conflict(
                     "task_claimed",
                     format!(
                         "#{id} is claimed until {}: only its claim holds it",
-                        str_of(&t["claim"]["until"])
+                        leases::deadline(t)
                     ),
                 ));
             }
-            if state == "blocked" {
+            if state == TaskState::Blocked {
+                let reason = t.blocked.as_ref().map_or("", |h| h.reason.as_str());
                 return Err(conflict(
                     "task_blocked",
-                    format!("#{id} is held already: {}", str_of(&t["blocked"]["reason"])),
+                    format!("#{id} is held already: {reason}"),
                 ));
             }
-            let hold = json!({"kind":b["kind"],"reason":b["reason"]});
-            change(
-                s,
-                id,
-                "task.blocked",
-                json!({"state":"blocked","claim":null,"blocked":hold}),
-                hold,
-                Some(r),
-            );
+            Some(Transition::Blocked(Hold {
+                kind: kind.map(str::to_owned),
+                reason,
+                ..Default::default()
+            }))
         }
-        "unblock" if state == "blocked" => {
-            let deps = prerequisites(t);
-            let next = if deps.is_empty() { "ready" } else { "waiting" };
-            change(
-                s,
-                id,
-                "task.unblocked",
-                json!({"state":next,"blocked":null}),
-                json!({}),
-                Some(r),
-            );
-            if !deps.is_empty() && completed(s, &deps) {
-                ready(s, id);
-            }
-        }
-        "reopen" if state == "failed" => change(
-            s,
-            id,
-            "task.reopened",
-            json!({"state":"ready","reason":null}),
-            json!({}),
-            Some(r),
-        ),
-        "unblock" | "reopen" => {}
-        "assign" => {
+        Action::Unblock => (state == TaskState::Blocked).then_some(Transition::Unblocked),
+        Action::Reopen => (state == TaskState::Failed).then_some(Transition::Reopened),
+        Action::Assign => {
             let actor = b
                 .get("for")
                 .ok_or_else(|| bad("for: expected an actor or null"))?;
-            assignee(str_of(&t["owner"]), actor)?;
-            if t["for"] != *actor {
-                change(
-                    s,
-                    id,
-                    "task.assigned",
-                    json!({"for":actor,"assignedBy":by}),
-                    json!({"for":actor}),
-                    Some(r),
-                );
-            }
+            let assigned = assignee(&t.owner, actor)?;
+            (t.assignee != assigned).then_some(Transition::Assigned(assigned))
         }
-        "needs" => {
+        Action::Needs => {
             if b.get("needs").is_none() {
                 return Err(bad("needs: expected task IDs"));
             }
-            if state == "claimed" && !leases::lapsed(s, id) {
+            if state == TaskState::Claimed && !leases::lapsed(s, id, t) {
                 return Err(conflict(
                     "task_claimed",
                     format!(
                         "#{id} is claimed until {}: what it needs changes once no one holds it",
-                        str_of(&t["claim"]["until"])
+                        leases::deadline(t)
                     ),
                 ));
             }
             let new = needs(s, r, b, Some(id), false)?;
-            let old = prerequisites(t);
             let added: Vec<_> = new
                 .iter()
-                .filter(|dep| !old.contains(dep))
+                .filter(|dep| !t.needs.contains(dep))
                 .cloned()
                 .collect();
-            if !added.is_empty() || old.len() != new.len() {
+            if added.is_empty() && t.needs.len() == new.len() {
+                None
+            } else {
                 acyclic(s, r, id, &added)?;
-                let blocked = state == "blocked";
-                if state == "claimed" {
+                if state == TaskState::Claimed {
                     s.seen(r);
                     leases::expire(s, id);
                 }
-                let next = if blocked {
-                    "blocked"
-                } else if new.is_empty() {
-                    "ready"
-                } else {
-                    "waiting"
-                };
-                let setter = if new.is_empty() { &Value::Null } else { by };
-                change(
-                    s,
-                    id,
-                    "task.needs_changed",
-                    json!({"state":next,"needs":new,"needsBy":setter}),
-                    json!({"needs":new}),
-                    Some(r),
-                );
-                if !blocked && !new.is_empty() && completed(s, &new) {
-                    ready(s, id);
-                }
+                Some(Transition::NeedsChanged(new))
             }
         }
-        "cancel" => {
-            note(b, "reason")?;
-            change(
-                s,
-                id,
-                "task.canceled",
-                json!({"state":"canceled","reason":b["reason"],"claim":null,"blocked":null}),
-                json!({"reason":b["reason"]}),
-                Some(r),
-            );
+    };
+    if let Some(transition) = transition {
+        change(s, id, transition, Some(r));
+        match action {
+            Action::Complete => ready_dependents(s, id),
+            Action::Unblock | Action::Needs => {
+                if let Some(t) = &s.messages[id].task
+                    && t.state == TaskState::Waiting
+                    && completed(s, &t.needs)
+                {
+                    change(s, id, Transition::Ready, None);
+                }
+            }
+            _ => {}
         }
-        _ => return Err(unknown()),
     }
     Ok(json!({"task":s.messages[id]}))
 }
@@ -577,15 +484,7 @@ pub fn handle(s: &mut State, r: &Request) -> Result<Value> {
         ("POST", ["tasks", "batch"]) => create::batch(s, r),
         ("GET", ["tasks", "batch", id]) => create::landed(s, r, id, r.q("request")),
         ("POST", ["tasks", "claim"]) => leases::next(s, r),
-        (
-            "POST",
-            [
-                "tasks",
-                id,
-                op @ ("claim" | "renew" | "release" | "complete" | "fail" | "block" | "unblock"
-                | "reopen" | "assign" | "needs" | "cancel"),
-            ],
-        ) => update(s, r, id, op),
+        ("POST", ["tasks", id, op]) => update(s, r, id, Action::parse(op)?),
         _ => Err(unknown()),
     }
 }

@@ -44,48 +44,47 @@ fn iso(ms: i64) -> String {
         .to_rfc3339_opts(SecondsFormat::Millis, true)
 }
 
-fn matches_secret(s: &State, id: &str, token: &str) -> bool {
-    let lease = &s.extra["tasks"]["leases"][id];
+fn matches_secret(s: &State, id: &str, t: &Task, token: &str) -> bool {
+    let Some(lease) = s.extra.tasks.leases.get(id) else {
+        return false;
+    };
     let digest = hex::encode(Sha256::digest(token));
-    lease["epoch"] == s.messages[id]["task"]["epoch"]
-        && bool::from(str_of(&lease["digest"]).as_bytes().ct_eq(digest.as_bytes()))
+    lease.epoch == t.epoch && bool::from(lease.digest.as_bytes().ct_eq(digest.as_bytes()))
 }
 
-pub(super) fn lapsed(s: &State, id: &str) -> bool {
-    let lease = &s.extra["tasks"]["leases"][id];
-    let task = &s.messages[id]["task"];
-    task["state"] == "claimed"
-        && (lease["epoch"] != task["epoch"] || lease["until"].as_i64().unwrap_or(0) <= millis())
+pub(super) fn deadline(t: &Task) -> &str {
+    t.claim.as_ref().map_or("", |claim| claim.until.as_str())
+}
+
+pub(super) fn lapsed(s: &State, id: &str, t: &Task) -> bool {
+    t.state == TaskState::Claimed
+        && s.extra
+            .tasks
+            .leases
+            .get(id)
+            .is_none_or(|lease| lease.epoch != t.epoch || lease.until <= millis())
 }
 
 pub(super) fn expire(s: &mut State, id: &str) {
-    let epoch = s.messages[id]["task"]["epoch"].clone();
-    change(
-        s,
-        id,
-        "task.expired",
-        json!({"state":"ready","claim":null}),
-        json!({"epoch":epoch}),
-        None,
-    );
+    change(s, id, Transition::Expired, None);
 }
 
 /// Expire current leases in deadline order. A changed epoch or a renewal supersedes
 /// the previous deadline in the same transaction, so stale timers cannot take a task.
 pub fn tick(s: &mut State) {
     let at = millis();
-    let mut due: Vec<_> = s.extra["tasks"]["leases"]
-        .as_object()
-        .into_iter()
-        .flatten()
+    let mut due: Vec<_> = s
+        .extra
+        .tasks
+        .leases
+        .iter()
         .filter_map(|(id, lease)| {
-            let until = lease["until"].as_i64()?;
-            if until > at {
+            if lease.until > at {
                 return None;
             }
-            let root = s.messages.get(id)?;
-            (root["task"]["state"] == "claimed" && root["task"]["epoch"] == lease["epoch"])
-                .then(|| (until, index(id), id.clone()))
+            let t = s.messages.get(id)?.task.as_ref()?;
+            (t.state == TaskState::Claimed && t.epoch == lease.epoch)
+                .then(|| (lease.until, index(id), id.clone()))
         })
         .collect();
     due.sort_unstable();
@@ -95,7 +94,7 @@ pub fn tick(s: &mut State) {
 }
 
 /// The proof, not the actor that presents it, identifies a live claim.
-pub(super) fn fenced(s: &State, id: &str, b: &Value) -> Result<()> {
+pub(super) fn fenced(s: &State, id: &str, task: &Task, b: &Value) -> Result<()> {
     let token = str_of(&b["token"]);
     if token.is_empty()
         || token.encode_utf16().count() > 128
@@ -103,11 +102,10 @@ pub(super) fn fenced(s: &State, id: &str, b: &Value) -> Result<()> {
     {
         return Err(bad("a claim is its positive epoch and its token"));
     }
-    let task = &s.messages[id]["task"];
-    if task["state"] != "claimed"
-        || task["epoch"] != b["epoch"]
-        || lapsed(s, id)
-        || !matches_secret(s, id, token)
+    if task.state != TaskState::Claimed
+        || Some(task.epoch) != b["epoch"].as_u64()
+        || lapsed(s, id, task)
+        || !matches_secret(s, id, task, token)
     {
         return Err(conflict(
             "claim_lost",
@@ -120,34 +118,31 @@ pub(super) fn fenced(s: &State, id: &str, b: &Value) -> Result<()> {
 pub(super) fn renew(s: &mut State, r: &Request, id: &str) -> Result<Value> {
     let ms = millis() + lease_ms(&r.body)?;
     let until = iso(ms);
-    s.extra["tasks"]["leases"][id]["until"] = json!(ms);
-    let mut claim = s.messages[id]["task"]["claim"].clone();
-    claim["until"] = json!(until);
     change(
         s,
         id,
-        "task.renewed",
-        json!({"claim":claim}),
-        json!({"epoch":r.body["epoch"],"until":until}),
+        Transition::Renewed {
+            until: until.clone(),
+            deadline: ms,
+        },
         Some(r),
     );
     Ok(json!({"task":s.messages[id],"until":until}))
 }
 
 pub(super) fn existing(s: &State, id: &str, token: &str) -> Option<Value> {
-    let root = &s.messages[id];
-    let t = &root["task"];
-    if t["state"] != "claimed" || lapsed(s, id) || !matches_secret(s, id, token) {
+    let t = s.messages.get(id)?.task.as_ref()?;
+    if t.state != TaskState::Claimed || lapsed(s, id, t) || !matches_secret(s, id, t, token) {
         return None;
     }
-    Some(json!({"epoch":t["epoch"],"until":t["claim"]["until"],"token":token}))
+    Some(json!({"epoch":t.epoch,"until":t.claim.as_ref()?.until,"token":token}))
 }
 
-fn assigned(r: &Request, t: &Value) -> bool {
-    let Some(target) = t["for"].as_str() else {
+fn assigned(r: &Request, t: &Task) -> bool {
+    let Some(target) = t.assignee.as_deref() else {
         return true;
     };
-    t["owner"] == r.principal()
+    t.owner == r.principal()
         && r.actor() != r.principal()
         && (target == r.actor()
             || target
@@ -162,40 +157,44 @@ pub(super) fn claim(s: &mut State, r: &Request, id: &str) -> Result<Value> {
     if let Some(existing) = secret.and_then(|token| existing(s, id, token)) {
         return Ok(json!({"task":root,"claim":existing}));
     }
-    let t = &root["task"];
-    let state = str_of(&t["state"]);
-    match state {
-        "waiting" => {
-            let waits = prerequisites(t).join(", #");
+    let t = root.task.as_ref().expect("validated task");
+    match t.state {
+        TaskState::Waiting => {
+            let waits = t.needs.join(", #");
             return Err(conflict(
                 "task_waiting",
                 format!("#{id} waits for #{waits}"),
             ));
         }
-        "blocked" => {
+        TaskState::Blocked => {
             return Err(conflict(
                 "task_blocked",
                 format!(
                     "#{id} is held for a person: {}",
-                    str_of(&t["blocked"]["reason"])
+                    t.blocked.as_ref().map_or("", |h| h.reason.as_str())
                 ),
             ));
         }
-        "ready" | "claimed" => {}
-        _ => return Err(finished(id, state)),
+        TaskState::Ready | TaskState::Claimed => {}
+        TaskState::Completed | TaskState::Failed | TaskState::Canceled => {
+            return Err(finished(id, t.state));
+        }
     }
     if !assigned(r, t) {
         return Err(conflict(
             "task_assigned",
-            format!("#{id} is assigned to {}", str_of(&t["for"])),
+            format!(
+                "#{id} is assigned to {}",
+                t.assignee.as_deref().unwrap_or_default()
+            ),
         ));
     }
-    let epoch = t["epoch"].as_u64().unwrap_or(0) + 1;
-    if state == "claimed" {
-        if !lapsed(s, id) {
+    let epoch = t.epoch + 1;
+    if t.state == TaskState::Claimed {
+        if !lapsed(s, id, t) {
             return Err(conflict(
                 "task_claimed",
-                format!("#{id} is claimed until {}", str_of(&t["claim"]["until"])),
+                format!("#{id} is claimed until {}", deadline(t)),
             ));
         }
         s.seen(r);
@@ -205,15 +204,18 @@ pub(super) fn claim(s: &mut State, r: &Request, id: &str) -> Result<Value> {
     let end = millis() + duration;
     let until = iso(end);
     let digest = hex::encode(Sha256::digest(&token));
-    s.extra["tasks"]["leases"][id] = json!({"epoch":epoch,"until":end,"digest":digest});
-    change(
-        s,
-        id,
-        "task.claimed",
-        json!({"state":"claimed","epoch":epoch,"claim":{"actor":r.actor(),"until":until}}),
-        json!({"epoch":epoch,"until":until}),
-        Some(r),
-    );
+    let lease = Lease {
+        epoch,
+        until: end,
+        digest,
+        ..Default::default()
+    };
+    let claim = Claim {
+        actor: r.actor().to_owned(),
+        until: until.clone(),
+        ..Default::default()
+    };
+    change(s, id, Transition::Claimed { claim, lease }, Some(r));
     Ok(json!({"task":s.messages[id],"claim":{"epoch":epoch,"until":until,"token":token}}))
 }
 
@@ -312,17 +314,21 @@ pub(super) fn next(s: &mut State, r: &Request) -> Result<Value> {
         .messages
         .iter()
         .filter_map(|(id, m)| {
-            let t = &m["task"];
-            if !query::in_channel(channel, channel_of(m))
-                || m["deleted"] == true
-                || (t["state"] != "ready" && !lapsed(s, id))
-                || !allowed(s, r, channel_of(m), "label")
-                || labels.is_some_and(|entries| entries.iter().any(|(k, v)| &m["labels"][k] != v))
+            let t = m.task.as_ref()?;
+            if !query::in_channel(channel, &m.channel)
+                || m.deleted
+                || (t.state != TaskState::Ready && !lapsed(s, id, t))
+                || !allowed(s, r, &m.channel, "label")
+                || labels.is_some_and(|entries| {
+                    entries
+                        .iter()
+                        .any(|(k, v)| m.labels.get(k).map(String::as_str) != v.as_str())
+                })
             {
                 return None;
             }
-            let mine = t["for"] == r.actor() && t["owner"] == r.principal();
-            if !mine && (!t["for"].is_null() || !owners.contains(str_of(&t["owner"]))) {
+            let mine = t.assignee.as_deref() == Some(r.actor()) && t.owner == r.principal();
+            if !mine && (t.assignee.is_some() || !owners.contains(t.owner.as_str())) {
                 return None;
             }
             Some((!mine, index(id)?, id))

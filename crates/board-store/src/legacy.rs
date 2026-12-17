@@ -1,6 +1,7 @@
 //! One-way import of a local Board 0.86 SQLite log. Keep the old tables intact.
 //! A transaction records both the materialized view and all imported cursor rows.
 use super::*;
+use board_core::{By, Channel, EventKind, Lease, Message, TaskPost, decode};
 use chrono::{DateTime, SecondsFormat};
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -35,32 +36,42 @@ fn refs(v: &mut Value) {
         }
     }
 }
-fn message(s: &mut State, mut m: Value, live: bool) -> Value {
-    refs(&mut m);
-    let actor = m["by"]["actor"].as_str().unwrap_or_default();
-    m["author"] = s.actors.get(actor).cloned().unwrap_or(Value::Null);
-    m["blocks"] =
-        json!(board_access::blocks(s, m["text"].as_str().unwrap_or_default()).unwrap_or_default());
-    let id = m["id"].as_str().unwrap_or_default().to_owned();
-    if let Some(t) = m.get_mut("task").filter(|t| t.is_object()) {
-        refs(t);
-        t["assignedBy"] = t["assigner"]["author"].clone();
-        t["needsBy"] = t["needsSetter"]["author"].clone();
-        t.as_object_mut().unwrap().remove("assigner");
-        t.as_object_mut().unwrap().remove("needsSetter");
-        if let Some(claim) = t.get_mut("claim").and_then(Value::as_object_mut) {
-            let digest = claim.remove("token");
-            if live
-                && let Some(expires) = t["claim"]["until"]
-                    .as_str()
-                    .and_then(|v| DateTime::parse_from_rfc3339(v).ok())
-            {
-                s.extra["tasks"]["leases"][&id] =
-                    json!({"epoch":t["epoch"],"digest":digest,"until":expires.timestamp_millis()});
+fn message(s: &mut State, mut raw: Value, live: bool) -> Result<Message> {
+    refs(&mut raw);
+    if let Some(task) = raw.get_mut("task").filter(|t| t.is_object()) {
+        refs(task);
+        // A2 stores the author together with the index where it set this field.
+        for (from, to) in [("assigner", "assignedBy"), ("needsSetter", "needsBy")] {
+            if let Some(mut change) = task.as_object_mut().unwrap().remove(from) {
+                task[to] = change["author"].take();
             }
         }
     }
-    m
+    let mut msg: Message = decode(raw).map_err(io)?;
+    msg.author = s.actors.get(&msg.by.actor).cloned();
+    msg.blocks = board_access::blocks(s, &msg.text).unwrap_or_default();
+    if let Some(task) = &mut msg.task
+        && let Some(claim) = &mut task.claim
+    {
+        // The digest only belongs in the private lease index, never on a
+        // message or on an event snapshot, even for a historical claim.
+        let token = claim.rest.remove("token");
+        if live
+            && let Some(Value::String(digest)) = token
+            && let Ok(expires) = DateTime::parse_from_rfc3339(&claim.until)
+        {
+            s.extra.tasks.set_lease(
+                &msg.id,
+                Lease {
+                    epoch: task.epoch,
+                    digest,
+                    until: expires.timestamp_millis(),
+                    ..Lease::default()
+                },
+            );
+        }
+    }
+    Ok(msg)
 }
 fn attachments(s: &mut State, dir: &Path) -> Result<()> {
     if !dir.is_dir() {
@@ -78,8 +89,8 @@ fn attachments(s: &mut State, dir: &Path) -> Result<()> {
         };
         if path.file_stem().and_then(|v| v.to_str()) == Some(&id) {
             let owner = doc.as_object_mut().unwrap().remove("uploadedBy");
-            s.extra["uploadedBy"][&id] = json!(owner);
-            s.attachments.insert(id, doc);
+            s.extra.uploaded_by[&id] = json!(owner);
+            s.attachments.insert(id, decode(doc).map_err(io)?);
         }
     }
     Ok(())
@@ -103,86 +114,100 @@ fn legacy_log(db: &Connection, s: &mut State) -> Result<()> {
     while let Some(row) = rows.next().map_err(io)? {
         let idx: u64 = row.get(0).map_err(io)?;
         let cursor = idx.to_string();
-        let kind: String = row.get(1).map_err(io)?;
+        let kind = EventKind::from(row.get::<_, String>(1).map_err(io)?.as_str());
         let mut payload: Value =
             serde_json::from_str(&row.get::<_, String>(2).map_err(io)?).map_err(io)?;
         let event_id: Option<String> = row.get(3).map_err(io)?;
         let at = stamp(row.get(4).map_err(io)?);
         refs(&mut payload);
-        if kind == "actor.seen" {
-            let id = payload["actor"].as_str().unwrap_or_default().to_owned();
-            let mut actor = payload.clone();
-            actor.as_object_mut().unwrap().remove("actor");
-            s.actors.insert(id, actor);
+        match kind {
+            EventKind::ActorSeen => {
+                let id = payload["actor"].as_str().unwrap_or_default().to_owned();
+                let mut actor = payload.clone();
+                actor.as_object_mut().unwrap().remove("actor");
+                s.actors.insert(id, decode(actor).map_err(io)?);
+            }
+            EventKind::TaskClaimed => {
+                payload.as_object_mut().unwrap().remove("token");
+            }
+            EventKind::ChannelCreated => {
+                let path = payload["channel"].as_str().unwrap_or_default();
+                s.channels.insert(path.to_owned(), Channel::new(path));
+            }
+            EventKind::ChannelRenamed => {
+                let from = payload["from"].as_str().unwrap_or_default();
+                let to = payload["to"].as_str().unwrap_or_default();
+                s.channels.remove(from);
+                s.channels.insert(to.into(), Channel::new(to));
+            }
+            _ => {}
         }
-        if kind == "task.claimed" {
-            payload.as_object_mut().unwrap().remove("token");
-        }
-        if kind == "channel.created" {
-            let path = payload["channel"].as_str().unwrap_or_default();
-            s.channels.insert(
-                path.to_owned(),
-                json!({"path":path,"messages":0,"threads":0,"lastIndex":0}),
-            );
-        }
-        if kind == "channel.renamed" {
-            let from = payload["from"].as_str().unwrap_or_default();
-            let to = payload["to"].as_str().unwrap_or_default();
-            s.channels.remove(from);
-            s.channels.insert(
-                to.into(),
-                json!({"path":to,"messages":0,"threads":0,"lastIndex":0}),
-            );
-        }
-        let m = versions
+        let msg = versions
             .remove(&idx)
-            .map(|v| message(s, v, false))
-            .unwrap_or(Value::Null);
-        let by = payload["by"].clone();
-        let mut actor = s
-            .actors
-            .get(by["actor"].as_str().unwrap_or_default())
-            .cloned()
-            .unwrap_or(Value::Null);
-        if actor.is_object() {
-            actor["id"] = by["actor"].clone()
-        }
-        if kind == "message.posted"
+            .map(|raw| message(s, raw, false))
+            .transpose()?;
+        let by: Option<By> = decode(payload["by"].clone()).map_err(io)?;
+        let actor = by.as_ref().and_then(|author| s.event_actor(author));
+        if kind == EventKind::MessagePosted
             && let Some(key) = event_id
         {
-            let mut prior = json!({"message":cursor,"request":payload,"actor":by["actor"]});
-            if m["blind"] == true {
-                prior["initial"] = m.clone()
+            let mut prior = json!({"message":cursor,"request":payload,"actor":by.as_ref().map(|author| &author.actor)});
+            if let Some(m) = msg.as_ref().filter(|m| m.blind == Some(true)) {
+                prior["initial"] = json!(m)
             }
-            s.extra["messages"]["posts"][&key] = prior;
+            s.extra.messages["posts"][&key] = prior;
         }
-        if kind == "task.created"
-            && let Some(key) = m["thread"].as_str().filter(|k| k.starts_with("key:"))
+        if kind == EventKind::TaskCreated
+            && let Some(m) = msg.as_ref().filter(|m| m.thread.starts_with("key:"))
         {
-            s.extra["tasks"]["posts"][key] = json!({"by":by,"original":m});
+            s.extra.tasks.posts.insert(
+                m.thread.clone(),
+                TaskPost {
+                    by: by.clone().unwrap_or_else(|| m.by.clone()),
+                    original: m.clone(),
+                    ..TaskPost::default()
+                },
+            );
         }
         s.seq = idx;
-        s.events.push(json!({"id":cursor,"cursor":cursor,"at":at,"createdAt":at,"type":kind,"payload":payload,"by":by,"actor":actor,"message":m}));
+        s.events.push(Event {
+            id: cursor.clone(),
+            cursor,
+            created_at: at.clone(),
+            at,
+            kind,
+            payload,
+            by,
+            actor,
+            message: msg,
+            ..Event::default()
+        });
     }
+    // A2 changes the indexed channel on rename but leaves the historical
+    // JSON document untouched. Older stores may lack the indexed column.
     let mut stmt = db
-        .prepare("SELECT data FROM board_messages ORDER BY id")
+        .prepare("SELECT * FROM board_messages ORDER BY id")
         .map_err(io)?;
+    let channel_column = stmt.column_index("channel").ok();
     let mut rows = stmt.query([]).map_err(io)?;
     while let Some(row) = rows.next().map_err(io)? {
-        let v: Value = serde_json::from_str(&row.get::<_, String>(0).map_err(io)?).map_err(io)?;
-        let m = message(s, v, true);
-        let id = m["id"].as_str().unwrap_or_default();
-        let path = m["channel"].as_str().unwrap_or_default();
+        let raw = serde_json::from_str(&row.get::<_, String>("data").map_err(io)?).map_err(io)?;
+        let mut msg = message(s, raw, true)?;
+        if let Some(col) = channel_column
+            && let Some(path) = row.get::<_, Option<String>>(col).map_err(io)?
+        {
+            msg.channel = path;
+        }
         let channel = s
             .channels
-            .entry(path.into())
-            .or_insert_with(|| json!({"path":path,"messages":0,"threads":0,"lastIndex":0}));
-        channel["messages"] = json!(channel["messages"].as_u64().unwrap_or_default() + 1);
-        if m["re"].is_null() {
-            channel["threads"] = json!(channel["threads"].as_u64().unwrap_or_default() + 1)
+            .entry(msg.channel.clone())
+            .or_insert_with(|| Channel::new(&msg.channel));
+        channel.messages += 1;
+        if msg.is_root() {
+            channel.threads += 1;
         }
-        channel["lastIndex"] = json!(id.parse::<u64>().map_err(io)?);
-        s.messages.insert(id.into(), m);
+        channel.last_index = msg.id.parse().map_err(io)?;
+        s.messages.insert(msg.id.clone(), msg);
     }
     Ok(())
 }
@@ -206,8 +231,8 @@ fn auxiliary(db: &Connection, s: &mut State, schemas: bool) -> Result<()> {
         if kind == "watchers.registered" {
             let owner = payload["owner"].as_str().unwrap_or_default().to_owned();
             payload.as_object_mut().unwrap().remove("principal");
-            s.extra["sync"]["registrations"][&owner] = payload["sync"].clone();
-            s.extra["watch"]["registry"][&owner] = payload;
+            s.extra.sync["registrations"][&owner] = payload["sync"].clone();
+            s.extra.watch["registry"][&owner] = payload;
         } else if session.starts_with("board-schedules\x1f") {
             board_messages::replay_schedule(s, &kind, idx, &payload, at);
         } else if session.starts_with("board-readers\x1f")

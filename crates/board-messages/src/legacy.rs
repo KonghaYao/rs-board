@@ -10,12 +10,17 @@ fn reference(v: &Value) -> Value {
         _ => Value::Null,
     }
 }
-fn by(author: &Value) -> Value {
-    json!({"actor":author["actor"],"principal":author["principal"],"profile":author["profile"]})
+fn by(author: &Value) -> By {
+    By {
+        actor: string(&author["actor"]).into(),
+        principal: string(&author["principal"]).into(),
+        profile: author["profile"].as_str().map(str::to_owned),
+        ..Default::default()
+    }
 }
 
 pub fn replay_schedule(s: &mut State, kind: &str, idx: u64, payload: &Value, at: i64) {
-    let data = &mut s.extra["messages"];
+    let data = &mut s.extra.messages;
     let through = data["scheduleSeq"].as_u64().unwrap_or_default();
     if idx <= through {
         return;
@@ -27,9 +32,8 @@ pub fn replay_schedule(s: &mut State, kind: &str, idx: u64, payload: &Value, at:
             let as_by = by(&payload["as"]["author"]);
             let mut actor = s
                 .actors
-                .get(string(&as_by["actor"]))
-                .unwrap_or(&payload["as"]["actor"])
-                .clone();
+                .get(&as_by.actor)
+                .map_or_else(|| payload["as"]["actor"].clone(), |actor| json!(actor));
             if let Some(fields) = actor.as_object_mut() {
                 fields.remove("id");
                 fields.remove("host");
@@ -38,8 +42,8 @@ pub fn replay_schedule(s: &mut State, kind: &str, idx: u64, payload: &Value, at:
             let channel = s
                 .messages
                 .get(string(&re))
-                .map(|m| &m["channel"])
-                .unwrap_or(&payload["channel"]);
+                .map(|m| m.channel.as_str())
+                .unwrap_or_else(|| string(&payload["channel"]));
             let first = stamp(payload["first"].as_i64().unwrap_or(at));
             let view = json!({"id":id,"channel":channel,"re":re,"text":payload["text"],
                  "labels":payload.get("labels").cloned().unwrap_or_else(||json!({})),

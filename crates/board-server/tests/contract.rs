@@ -313,3 +313,68 @@ async fn sdk_actor_batches_and_private_channel_grants() -> anyhow::Result<()> {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn profile_identity_carries_the_avatar_and_principal_on_the_wire() -> anyhow::Result<()> {
+    let cli = start(Board::memory()).await;
+    let base = cli.whoami().await?;
+    assert_eq!(base["kind"], "person");
+    assert!(base.get("via").is_none());
+    assert_eq!(base["profile"], Value::Null);
+    let caller = cli.as_profile("Builder/QA;avatar=\"https://example.org/avatar.svg\"");
+    let actor = caller.whoami().await?;
+    assert_eq!(actor["profile"], "builder/qa");
+    assert_eq!(actor["kind"], "agent");
+    assert_eq!(actor["actor"], "local:user:editor+builder/qa");
+    assert_eq!(actor["principal"], base["principal"]);
+    assert_eq!(actor["name"], "builder");
+    assert_eq!(actor["handle"], "editor/builder/qa");
+    assert_eq!(actor["avatar"], "https://example.org/avatar.svg");
+    assert_eq!(actor["via"], json!({"name":"editor","environment":null}));
+    let msg = caller.post("review", "can you check this?").await?;
+    assert_eq!(msg["by"]["profile"], actor["profile"]);
+    assert_eq!(msg["author"]["avatar"], actor["avatar"]);
+    assert_eq!(msg["author"]["via"], actor["via"]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn binary_download_uses_the_same_access_and_metadata_as_the_record() -> anyhow::Result<()> {
+    let board = Board::memory();
+    let uploader = start(board.clone()).await;
+    let data = vec![0, 1, 255, 128];
+    let file = uploader
+        .upload("data.bin", "application/octet-stream", data.clone())
+        .await?;
+    let id = file["id"].as_str().unwrap();
+    assert_eq!(
+        file,
+        json!({"id":id,"name":"data.bin","type":"application/octet-stream","size":4})
+    );
+    let route = format!("/attachments/{id}");
+    let mut reader = board_core::Request::new("GET", &route).as_user("local:user:reader", None);
+    reader.headers["x-board-can"] = json!("docs=read");
+    assert_eq!(
+        board.execute(&reader).unwrap_err().code,
+        "attachment_not_found"
+    );
+    uploader
+        .post_with(json!({"channel":"docs","text":"document","attachments":[id]}))
+        .await?;
+    assert_eq!(board.execute(&reader)?, file);
+    let response = uploader
+        .request(axum::http::Method::GET, &route)
+        .send()
+        .await?;
+    assert_eq!(response.status(), 200);
+    assert_eq!(
+        response.headers()["content-type"],
+        file["type"].as_str().unwrap()
+    );
+    assert_eq!(
+        response.headers()["content-disposition"],
+        "attachment; filename*=UTF-8''data%2Ebin"
+    );
+    assert_eq!(response.bytes().await?.as_ref(), data);
+    Ok(())
+}

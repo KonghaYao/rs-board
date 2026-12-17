@@ -1,0 +1,159 @@
+{
+  "version": "0.87.0",
+  "host": "x86_64-unknown-linux-gnu",
+  "upstream_commit": "5563ddc49268c58dbf550dcdd6ab8f14f083ab32",
+  "local_sha256": {
+    "vb": "0be0b0e29a39161eab517927c0b9764ef8be722efc4e22fb90cb2af29bc28e63",
+    "mount": "080c17c80f3010d38eee4a5623983a4806377b948e0f5bc8454eadf53d0d3491",
+    "upstream": "cde10091d0cb47b2f240226c9c61dd6300bd811178d0cdbf65f5a3c502824d76"
+  },
+  "cargo_test": {
+    "passed": 188,
+    "failed": 0,
+    "ignored": 0,
+    "retained": 161,
+    "added": [
+      "a2_import_retains_version_paths_and_claims_without_replaying_them_twice",
+      "a2_minimal_message_table_can_be_read_without_channel_column",
+      "a_stale_timer_cannot_expire_a_newer_epoch",
+      "actor_kind_and_host_identity_keep_their_wire_spelling",
+      "an_existing_lease_still_fences_a_task_after_reopen",
+      "binary_download_uses_the_same_access_and_metadata_as_the_record",
+      "blind_retry_uses_the_saved_snapshot_after_reopening",
+      "custom_events_and_private_extensions_survive_a_store_round_trip",
+      "editing_a_claimed_task_holds_it_before_deletion_cancels_it",
+      "event_captures_actor_message_and_revision_at_emit_time",
+      "event_carries_a_frozen_task_snapshot_and_the_message_revision_stays_fixed",
+      "existing_sqlite_rows_survive_a_typed_write_and_restart",
+      "failed_delivery_remains_visible_until_success_and_survives_reload",
+      "github_ci_uses_latest_head_and_clears_only_the_passing_workflow",
+      "observing_a_batch_backfills_each_message_once_for_each_route",
+      "old_view_and_event_records_round_trip_through_sqlite",
+      "own_edit_does_not_lose_a_claim_and_completed_work_stays_complete",
+      "profile_identity_carries_the_avatar_and_principal_on_the_wire",
+      "profile_updates_keep_earlier_event_snapshots_and_link_previews",
+      "replay_recovers_a_remote_profile_even_when_the_version_row_is_absent",
+      "reply_keeps_ordered_maps_and_extension_fields",
+      "stored_reader_tracks_the_original_mention_and_current_message_view",
+      "task::tests::private_tables_preserve_existing_empty_leases_and_unknown_fields",
+      "task::tests::statuses_match_wire_names_and_filters",
+      "task_receipts_and_unknown_fields_survive_a_restart",
+      "task_watchers_match_before_and_after_without_exposing_the_lease",
+      "typed_message_mutations_keep_map_order_and_extension_fields"
+    ]
+  },
+  "cli": {
+    "previous": "0.86.0",
+    "previous_sha256": "22cdd319b3d1b6ef6e1ebdad8f64716d3ef477415c727f0b684b0ab6ea4e9fb1",
+    "previous_counts": {
+      "passed": 153,
+      "failed": 6
+    },
+    "current_counts": {
+      "passed": 153,
+      "failed": 6
+    },
+    "changed_outcomes": [],
+    "failures": [
+      {
+        "file": "cli-embedded.test.ts",
+        "test": "serves the page it's installed with, standalone"
+      },
+      {
+        "file": "cli.test.ts",
+        "test": "says how to point it at a board when nothing does, and that link and use are gone"
+      },
+      {
+        "file": "cli.test.ts",
+        "test": "finds a Vercel project's link up to its checkout's root, where only a real .git (a HEAD, or a gitdir: file) is one"
+      },
+      {
+        "file": "cli.test.ts",
+        "test": "says a board is behind Vercel Deployment Protection, and passes the bypass secret"
+      },
+      {
+        "file": "cli.test.ts",
+        "test": "says a board that redirects to another origin moved there, instead of looking for its bypass"
+      },
+      {
+        "file": "cli.test.ts",
+        "test": "doesn't wait on a signed-out `vercel` CLI's login flow"
+      }
+    ]
+  },
+  "dogfood": {
+    "rust client, rust server": {
+      "passed": 13
+    },
+    "rust client, upstream server": {
+      "passed": 13
+    },
+    "upstream client, rust server": {
+      "passed": 13
+    },
+    "upstream client, upstream server": {
+      "passed": 13
+    }
+  },
+  "inspector": {
+    "test/inspect-handler.test.ts": {
+      "passed": 10
+    },
+    "test/inspect.test.ts": {
+      "passed": 12
+    }
+  },
+  "flows": {
+    "browser": {
+      "passed": 12,
+      "failed": 0
+    },
+    "upgrade": {
+      "passed": 19,
+      "failed": 0
+    },
+    "durable-sqlite": {
+      "passed": 12,
+      "failed": 0
+    },
+    "durable-postgres": {
+      "passed": 13,
+      "failed": 0
+    }
+  },
+  "protocol": {
+    "conformance-upstream-rust": {
+      "passed": 131,
+      "skipped": 6
+    },
+    "durable-postgres-conformance": {
+      "passed": 131,
+      "skipped": 6
+    },
+    "conformance-rust-rust": {
+      "passed": 131,
+      "skipped": 6
+    },
+    "conformance-upstream-upstream": {
+      "passed": 131,
+      "skipped": 6
+    },
+    "conformance-rust-upstream": {
+      "passed": 131,
+      "skipped": 6
+    }
+  },
+  "exit_codes": {
+    "inspector": 0,
+    "browser": 0,
+    "upgrade": 0,
+    "durable-sqlite": 0,
+    "cli": 1,
+    "conformance-upstream-rust": 0,
+    "durable-postgres": 0,
+    "conformance-rust-rust": 0,
+    "dogfood": 0,
+    "conformance-upstream-upstream": 0,
+    "conformance-rust-upstream": 0
+  }
+}
