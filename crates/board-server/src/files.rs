@@ -1,5 +1,6 @@
 use super::*;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
+use board_core::Attachment;
 use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 
 pub fn avatar(name: &str) -> Result<Response> {
@@ -24,7 +25,7 @@ pub fn avatar(name: &str) -> Result<Response> {
 fn missing() -> Error {
     Error::new(404, "attachment_not_found", "attachment not found")
 }
-pub fn metadata(s: &mut State, r: &Request) -> Result<Value> {
+pub fn metadata<'a>(s: &'a State, r: &Request) -> Result<&'a Attachment> {
     if r.method == "POST" && r.path.starts_with("/attachments/uploads") {
         return Err(Error::new(
             501,
@@ -40,7 +41,7 @@ pub fn metadata(s: &mut State, r: &Request) -> Result<Value> {
     if !board_messages::attachment_readable(s, r, id) {
         return Err(missing());
     }
-    Ok(meta.clone())
+    Ok(meta)
 }
 pub async fn upload(board: Board, r: Request, data: Bytes) -> Result<Response> {
     if data.is_empty() {
@@ -84,8 +85,13 @@ pub async fn upload(board: Board, r: Request, data: Bytes) -> Result<Response> {
             break id;
         }
     };
-    let meta =
-        json!({"id":id,"name":if name.is_empty(){"file"}else{&name},"type":kind,"size":data.len()});
+    let meta = Attachment {
+        id,
+        name: if name.is_empty() { "file".into() } else { name },
+        media_type: kind,
+        size: data.len() as u64,
+        ..Default::default()
+    };
     let out = spawn_blocking(move || {
         let ok = board.store.transaction(|s| {
             Ok(board_access::summary(s, &r)
@@ -102,11 +108,12 @@ pub async fn upload(board: Board, r: Request, data: Bytes) -> Result<Response> {
         if !ok {
             return Err(Error::new(403, "forbidden", "cannot upload here"));
         }
-        board.store.put(&id, &data)?;
+        board.store.put(&meta.id, &data)?;
         board.store.transaction(|s| {
-            s.attachments.insert(id.clone(), meta.clone());
-            s.extra["uploadedBy"][&id] = json!(r.principal());
-            Ok(json!({"attachment":meta}))
+            s.extra.uploaded_by[&meta.id] = json!(r.principal());
+            let response = json!({"attachment":meta});
+            s.attachments.insert(meta.id.clone(), meta);
+            Ok(response)
         })
     })
     .await
@@ -115,18 +122,16 @@ pub async fn upload(board: Board, r: Request, data: Bytes) -> Result<Response> {
 }
 pub async fn download(board: Board, r: Request) -> Result<Response> {
     let (data, meta) = spawn_blocking(move || -> Result<_> {
-        let meta = board.execute(&r)?;
-        let bytes = board.store.get(meta["id"].as_str().ok_or_else(missing)?)?;
+        let meta = board.transaction(&r, |s| metadata(s, &r).cloned())?;
+        let bytes = board.store.get(&meta.id)?;
         Ok((bytes, meta))
     })
     .await
     .map_err(internal)??;
-    let name =
-        utf8_percent_encode(meta["name"].as_str().unwrap_or("file"), NON_ALPHANUMERIC).to_string();
-    let content = meta["type"].as_str().unwrap_or("application/octet-stream");
+    let name = utf8_percent_encode(&meta.name, NON_ALPHANUMERIC);
     Ok((
         [
-            (header::CONTENT_TYPE, content),
+            (header::CONTENT_TYPE, meta.media_type.as_str()),
             (
                 header::CONTENT_DISPOSITION,
                 &format!("attachment; filename*=UTF-8''{name}"),

@@ -1,5 +1,5 @@
 use board_access::{allowed, blocks, handle, replay};
-use board_core::{Request, State};
+use board_core::{By, Message, Request, State};
 use serde_json::{Value, json};
 
 fn event(s: &mut State, session: &str, idx: u64, kind: &str, payload: Value) {
@@ -100,10 +100,17 @@ fn reader_cursors_and_follows_survive_import_without_redelivering_the_log() {
     let reader = "board-readers\x1freader:local:user:agent";
     let post = |s: &mut State, root: Option<&str>| {
         let id = (s.seq + 1).to_string();
-        let by = json!({"actor":"local:user:ada","principal":"local:user:ada","profile":null});
+        let by = By::new("local:user:ada", None);
         s.messages.insert(
             id.clone(),
-            json!({"channel":"dev","text":"@[local:user:agent] hi","id":id,"by":by,"re":root}),
+            Message {
+                channel: "dev".into(),
+                text: "@[local:user:agent] hi".into(),
+                id: id.clone(),
+                by: by.clone(),
+                re: root.map(str::to_owned),
+                ..Message::default()
+            },
         );
         s.emit("message.posted", json!({"id":id}), &by)
     };
@@ -174,4 +181,43 @@ fn reader_cursors_and_follows_survive_import_without_redelivering_the_log() {
     assert_eq!(updated["cursor"], "6");
     assert_eq!(updated["items"][0]["unread"], 1);
     assert_eq!(updated["items"][0]["unreadFrom"], "3");
+}
+
+#[test]
+fn stored_reader_tracks_the_original_mention_and_current_message_view() {
+    // The post was edited before the first inbox read. Delivery follows the
+    // post event, while the inbox displays the latest text, labels and path.
+    let by = json!({"actor":"local:user:ada","principal":"local:user:ada","profile":null});
+    let posted =
+        json!({"id":"2","channel":"draft","by":by,"text":"@[local:user:agent] review","re":null});
+    let current = json!({"id":"2","channel":"published","by":by,"text":"revised","re":null,
+        "labels":{"status":"done"},"vendor":{"thread":"abc"}});
+    let mut s:State=serde_json::from_value(json!({
+        "seq":4,
+        "messages":{"2":current},
+        "events":[
+            {"id":"1","type":"custom.audit","payload":{"source":"import"}},
+            {"id":"2","type":"message.posted","by":by,"message":posted,"payload":posted},
+            {"id":"3","type":"channel.renamed","payload":{"from":"draft","to":"published"}},
+            {"id":"4","type":"message.edited","payload":{"id":"2","text":"revised"},"message":current}
+        ],
+        "extra":{"access":{"nextGrant":5}}
+    })).unwrap();
+    let first = get(&mut s, "/me/inbox?label=status=done");
+    assert_eq!(first["unread"], 1);
+    let item = &first["items"][0];
+    assert_eq!(item["reasons"], json!(["mention"]));
+    assert_eq!(item["first"]["text"], "revised");
+    assert_eq!(item["first"]["channel"], "published");
+    assert_eq!(item["last"]["vendor"]["thread"], "abc");
+    assert_eq!(item["unreadFrom"], "2");
+    assert_eq!(s.extra.access["nextGrant"], 5);
+    let mut restored: State = serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap();
+    assert_eq!(get(&mut restored, "/me/inbox"), first);
+    assert_eq!(restored.events[0].kind.as_str(), "custom.audit");
+    let cursor = first["cursor"].as_str().unwrap();
+    assert_eq!(
+        get(&mut restored, &format!("/me/inbox/events?after={cursor}"))["events"],
+        json!([])
+    );
 }

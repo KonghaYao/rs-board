@@ -29,8 +29,8 @@ fn ci(s: &State, key: &str, b: &Value) -> Vec<Value> {
         let Some(root) = receipts::locate(s, &thread, None) else {
             continue;
         };
-        if s.messages[&root]["labels"]["head"].is_string()
-            && s.messages[&root]["labels"]["head"] != run["head_sha"]
+        if let Some(head) = s.messages[&root].labels.get("head")
+            && run["head_sha"].as_str() != Some(head.as_str())
         {
             continue;
         }

@@ -9,3 +9,4 @@ serde.workspace = true
 serde_json.workspace = true
 chrono.workspace = true
 url.workspace = true
+indexmap = { version = "2", features = ["serde"] }

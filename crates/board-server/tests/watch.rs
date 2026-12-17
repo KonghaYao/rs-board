@@ -313,3 +313,59 @@ async fn a_busy_thread_keeps_its_queue_position_until_drained() -> anyhow::Resul
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn task_watchers_match_before_and_after_without_exposing_the_lease() -> anyhow::Result<()> {
+    let c = start(Board::memory()).await?;
+    c.register(json!({"watch":{
+        "normal":{"tail":"build --label board.task=claimed"},
+        "audit":{"tail":"build --label board.task=claimed --all"}
+    }}))
+    .await?;
+    let builder = c.as_profile("builder");
+    let root = builder.create_task("build", "package release").await?;
+    assert_eq!(c.matches(json!({})).await?, json!([]));
+    let claim = builder.claim(id(&root)).await?;
+    claim.renew(90).await?;
+    claim.complete("ready").await?;
+
+    // Read only after completion. Entering and leaving the filter both count.
+    // Renewal receipts go only to the full feed.
+    let mut normal = vec![];
+    let mut audit = vec![];
+    for _ in 0..3 {
+        let page = c.matches(json!({})).await?;
+        for entry in page.as_array().unwrap() {
+            let event = &entry["event"];
+            let task = &event["message"]["task"];
+            assert!(event["payload"].get("token").is_none());
+            assert!(task["claim"].get("token").is_none());
+            assert!(task["claim"].get("digest").is_none());
+            if event["type"] == "task.completed" {
+                assert_eq!(task["state"], "completed");
+                assert!(task["claim"].is_null());
+            } else {
+                assert_eq!(task["state"], "claimed");
+                assert_eq!(task["claim"]["actor"], "local:user:editor+builder");
+            }
+            match entry["watcher"].as_str().unwrap() {
+                "normal" => normal.push(event.clone()),
+                "audit" => audit.push(event.clone()),
+                other => panic!("unexpected watcher {other}"),
+            }
+            done(&c, entry).await?;
+        }
+    }
+    assert_eq!(c.matches(json!({})).await?, json!([]));
+    assert_eq!(normal.len(), 2);
+    assert_eq!(audit.len(), 3);
+    assert_eq!(audit[0]["type"], "task.claimed");
+    assert_eq!(audit[1]["type"], "task.renewed");
+    assert_eq!(audit[2]["type"], "task.completed");
+    assert_eq!(normal, [audit[0].clone(), audit[2].clone()]);
+    let feed = c
+        .get("/events?after=0&channel=build&label=board.task%3Dclaimed&all=1")
+        .await?;
+    assert_eq!(json!(audit), feed["events"]);
+    Ok(())
+}

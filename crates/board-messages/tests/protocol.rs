@@ -1,4 +1,4 @@
-use board_core::{Request, State, millis};
+use board_core::{Attachment, Request, State, millis};
 use board_messages::{handle, import, tick};
 use serde_json::{Value, json};
 
@@ -267,6 +267,8 @@ fn typing_is_a_renewable_lease_until_post_or_expiry() {
     let list = get(s, "/typing?channel=dev/");
     assert_eq!(list["typing"].as_array().unwrap().len(), 1);
     assert!(list["typing"][0].get("status").is_none());
+    assert_eq!(list["typing"][0]["actor"]["id"], "local:user:agent");
+    assert!(s.actors["local:user:agent"].id.is_none());
     assert_ne!(list["cursor"], cursor);
     assert_eq!(s.seq, seq);
     let mut limited = Request::new("POST", &path);
@@ -275,7 +277,7 @@ fn typing_is_a_renewable_lease_until_post_or_expiry() {
     post(s, json!({"re":id,"text":"written"}));
     assert_eq!(get(s, "/typing")["typing"], json!([]));
     send(s, &path, json!({"lease":1}));
-    s.extra["messages"]["typing"][0]["until"] = json!(millis() - 1);
+    s.extra.messages["typing"][0]["until"] = json!(millis() - 1);
     tick(s);
     assert_eq!(get(s, "/typing")["typing"], json!([]));
 }
@@ -380,17 +382,20 @@ fn scoped_links_and_files_respect_the_readers_current_channels() {
     let id = "f-test";
     s.attachments.insert(
         id.into(),
-        json!({"id":id,"name":"a.txt","type":"text/plain","size":4}),
+        Attachment {
+            id: id.into(),
+            name: "a.txt".into(),
+            media_type: "text/plain".into(),
+            size: 4,
+            ..Default::default()
+        },
     );
-    s.extra["uploadedBy"][id] = json!("local:user:uploader");
+    s.extra.uploaded_by[id] = json!("local:user:uploader");
     let hidden = post(
         s,
         json!({"channel":"internal","text":"private","attachments":[id,id]}),
     );
-    assert_eq!(
-        s.messages[&hidden]["attachments"].as_array().unwrap().len(),
-        1
-    );
+    assert_eq!(s.messages[&hidden].attachments.len(), 1);
     let link = json!({"url":"https://example.org/item","message":hidden,"snapshot":{"text":"private"},"unavailable":null});
     let mut page = json!({"threads":[{"message":{"links":[link],"blocks":[{"data":{"links":[link]}}]}}],"events":[{"payload":{"links":[link]},"message":{"links":[link]}}]});
     let mut reader = Request::new("POST", "/messages")
@@ -425,7 +430,7 @@ fn original_schedule_log_resumes_at_its_next_unsent_occurrence() {
     let by = Request::default().by;
     let payload = json!({"channel":"before","re":root.parse::<u64>().unwrap(),"text":"later","labels":{},"noSync":true,
         "first":now-60_000,"every":60_000,"until":null,"times":2,
-        "as":{"author":by,"principal":{"id":by["principal"]},"actor":{"id":by["actor"],"handle":"agent","kind":"person","name":"agent","avatar":null}}});
+        "as":{"author":by,"principal":{"id":by.principal},"actor":{"id":by.actor,"handle":"agent","kind":"person","name":"agent","avatar":null}}});
     replay_schedule(s, "schedule.created", 1, &payload, now);
     let fired = json!({"id":1,"message":17,"n":0,"next":now-1000});
     replay_schedule(s, "schedule.fired", 2, &fired, now);
@@ -609,5 +614,230 @@ fn actors_resume_from_the_last_visible_actor_before_the_requested_prefix() {
             .unwrap_err()
             .code,
         "invalid_cursor"
+    );
+}
+
+#[test]
+fn typed_message_mutations_keep_map_order_and_extension_fields() {
+    use board_core::EventKind;
+    use board_messages::{lookup, post_with_mentions};
+    let s = &mut fixture();
+    let request = Request::new("POST", "/messages").with_body(json!({
+        "channel":"maps","text":"one","labels":{"z":"last","a":"first","k":"kept","b":"beta"}
+    }));
+    let (message, mentions) = post_with_mentions(s, &request).unwrap();
+    assert!(mentions.is_empty());
+    assert!(message.is_root());
+    assert_eq!(message.root_id(), message.id);
+    assert_eq!(lookup(s, &message.thread), Some(&message));
+    let id = &message.id;
+    let labels = format!("/messages/{id}/labels");
+    let reactions = format!("/messages/{id}/reactions");
+    s.messages
+        .get_mut(id)
+        .unwrap()
+        .rest
+        .insert("providerField".into(), json!({"name":"extra"}));
+    send(
+        s,
+        &labels,
+        json!({"if":{"k":"kept","pending":null},"set":{"z":"updated","pending":"ok"},"unset":["a"]}),
+    );
+    fails(
+        s,
+        &labels,
+        json!({"if":{"pending":null},"set":{"z":"bad"}}),
+        "label_conflict",
+    );
+    for name in ["heart", "eyes", "star", "rocket", "heart"] {
+        send(s, &reactions, json!({"emoji":name}));
+    }
+    send(s, &reactions, json!({"emoji":"eyes","remove":true}));
+    let current = &s.messages[id];
+    assert_eq!(
+        current
+            .labels
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        ["z", "k", "b", "pending"]
+    );
+    assert_eq!(
+        current
+            .reactions
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        ["heart", "star", "rocket"]
+    );
+    assert_eq!(current.reactions.get("heart").unwrap().len(), 1);
+    assert_eq!(current.labels.get("z").unwrap(), "updated");
+    assert_eq!(s.events.last().unwrap().kind, EventKind::ReactionRemoved);
+    let event = s.events.last().unwrap();
+    assert_eq!(event.message.as_ref(), Some(current));
+    assert_eq!(event.by.as_ref(), Some(&request.by));
+    assert_eq!(
+        event.actor.as_ref().unwrap().id.as_deref(),
+        Some(request.actor())
+    );
+    assert!(current.author.as_ref().unwrap().id.is_none());
+    let snapshot = json!(s);
+    assert_eq!(snapshot["messages"][id]["providerField"]["name"], "extra");
+    let restored: State = serde_json::from_value(snapshot).unwrap();
+    assert_eq!(restored.messages[id], *current);
+    assert_eq!(restored.events, s.events);
+}
+
+#[test]
+fn editing_a_claimed_task_holds_it_before_deletion_cancels_it() {
+    use board_core::{Claim, EventKind, Lease, Task, TaskState};
+    let s = &mut fixture();
+    let id = post(s, json!({"channel":"ops","text":"first"}));
+    let owner = "local:user:dispatcher";
+    let other = Request::default().as_user(owner, None);
+    let m = s.messages.get_mut(&id).unwrap();
+    m.task = Some(Task {
+        state: TaskState::Claimed,
+        owner: owner.into(),
+        by: owner.into(),
+        assignee: Some("local:user:worker".into()),
+        assigned_by: Some(other.by.clone()),
+        needs: vec!["1".into()],
+        needs_by: Some(other.by.clone()),
+        epoch: 3,
+        claim: Some(Claim {
+            actor: "local:user:worker".into(),
+            until: "2030-01-01T00:00:00Z".into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    m.labels.insert("board.task".into(), "claimed".into());
+    s.extra.tasks.set_lease(
+        &id,
+        Lease {
+            epoch: 3,
+            digest: "private".into(),
+            until: millis() + 60_000,
+            ..Default::default()
+        },
+    );
+    s.emit(EventKind::TaskClaimed, json!({"id":id}), &other.by);
+    let before = s.seq;
+    send(s, &format!("/messages/{id}/edit"), json!({"text":"second"}));
+    assert_eq!(s.events[before as usize].kind, EventKind::MessageEdited);
+    assert_eq!(s.events.last().unwrap().kind, EventKind::TaskBlocked);
+    let edited = &s.messages[&id];
+    assert_eq!(edited.revision, before + 1);
+    assert_eq!(edited.version, before + 2);
+    assert_eq!(edited.labels.get("board.task").unwrap(), "blocked");
+    let task = edited.task.as_ref().unwrap();
+    assert_eq!(task.state, TaskState::Blocked);
+    assert!(task.claim.is_none());
+    assert_eq!(
+        task.blocked.as_ref().unwrap().kind.as_deref(),
+        Some("edited")
+    );
+    assert_eq!(task.assigned_by.as_ref(), Some(&other.by));
+    assert_eq!(task.needs_by.as_ref(), Some(&other.by));
+    assert_eq!(task.epoch, 3);
+    assert!(!s.extra.tasks.leases.contains_key(&id));
+    assert_eq!(json!(s.extra.tasks)["leases"], json!({}));
+    send(s, &format!("/messages/{id}/delete"), json!({}));
+    assert_eq!(s.events[before as usize + 2].kind, EventKind::TaskCanceled);
+    assert_eq!(s.events.last().unwrap().kind, EventKind::MessageDeleted);
+    let deleted = &s.messages[&id];
+    assert!(deleted.deleted && deleted.labels.is_empty());
+    let task = deleted.task.as_ref().unwrap();
+    assert_eq!(task.state, TaskState::Canceled);
+    assert!(task.blocked.is_none());
+    assert_eq!(task.reason.as_deref(), Some("deleted"));
+    let page = get(s, "/events?last=5&all=1");
+    assert!(!page.to_string().contains("its text was edited by someone"));
+}
+
+#[test]
+fn blind_retry_uses_the_saved_snapshot_after_reopening() {
+    use board_messages::post_with_mentions;
+    let s = &mut fixture();
+    let mut request = Request::new("POST", "/messages").with_body(json!({
+        "channel":"incoming","id":"ticket","text":"original"
+    }));
+    request.headers["x-board-can"] = json!("incoming=post");
+    let (first, _) = post_with_mentions(s, &request).unwrap();
+    assert_eq!(first.blind, Some(true));
+    send(
+        s,
+        &format!("/messages/{}/labels", first.id),
+        json!({"set":{"internal":"triaged"}}),
+    );
+    send(
+        s,
+        &format!("/messages/{}/reactions", first.id),
+        json!({"emoji":"eyes"}),
+    );
+    assert!(!s.messages[&first.id].labels.is_empty());
+    let mut fresh: State = serde_json::from_value(json!(s)).unwrap();
+    let prior = fresh.seq;
+    let (replay, _) = post_with_mentions(&mut fresh, &request).unwrap();
+    assert_eq!(replay, first);
+    assert_eq!(fresh.seq, prior);
+    let mut read = Request::new("GET", "/posts/ticket");
+    read.headers = request.headers;
+    assert_eq!(handle(&mut fresh, &read).unwrap()["message"], json!(first));
+}
+
+#[test]
+fn own_edit_does_not_lose_a_claim_and_completed_work_stays_complete() {
+    use board_core::{Claim, EventKind, Lease, Task, TaskState};
+    let s = &mut fixture();
+    let id = post(s, json!({"channel":"ops","text":"working"}));
+    let by = Request::default().by;
+    let task = Task {
+        state: TaskState::Claimed,
+        owner: by.principal.clone(),
+        by: by.actor.clone(),
+        epoch: 2,
+        claim: Some(Claim {
+            actor: by.actor,
+            until: "2030-01-01T00:00:00Z".into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    s.messages.get_mut(&id).unwrap().task = Some(task.clone());
+    s.extra.tasks.set_lease(
+        &id,
+        Lease {
+            epoch: 2,
+            digest: "proof".into(),
+            until: millis() + 60_000,
+            ..Default::default()
+        },
+    );
+    let old = s.seq;
+    send(
+        s,
+        &format!("/messages/{id}/edit"),
+        json!({"text":"clarified"}),
+    );
+    assert_eq!(s.seq, old + 1);
+    assert_eq!(s.messages[&id].task.as_ref(), Some(&task));
+    assert!(s.extra.tasks.leases.contains_key(&id));
+    let task = s.messages.get_mut(&id).unwrap().task.as_mut().unwrap();
+    task.state = TaskState::Completed;
+    task.claim = None;
+    task.result = Some("shipped".into());
+    s.extra.tasks.remove_lease(&id);
+    send(s, &format!("/messages/{id}/delete"), json!({}));
+    assert_eq!(s.seq, old + 2);
+    assert_eq!(s.events.last().unwrap().kind, EventKind::MessageDeleted);
+    assert_eq!(
+        s.messages[&id].task.as_ref().unwrap().state,
+        TaskState::Completed
+    );
+    assert_eq!(
+        s.messages[&id].task.as_ref().unwrap().result.as_deref(),
+        Some("shipped")
     );
 }

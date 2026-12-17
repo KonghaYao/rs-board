@@ -155,30 +155,29 @@ fn lifecycle(
 ) -> Result<()> {
     let ext = string(&event["thread"]);
     let root = if let Some(root) = root {
-        let Some(m) = s.messages.get(&root).filter(|v| v["deleted"] != true) else {
+        let Some(m) = s.messages.get(&root).filter(|v| !v.deleted) else {
             return Ok(());
         };
         let mut set = json!({});
         for (k, v) in event["labels"].as_object().into_iter().flatten() {
-            if m["labels"][k] != *v {
+            if m.labels.get(k).map(String::as_str) != v.as_str() {
                 set[k] = v.clone()
             }
         }
-        let unset: Vec<_> = m["labels"]
-            .as_object()
-            .into_iter()
-            .flatten()
-            .filter_map(|(k, _)| {
+        let unset: Vec<_> = m
+            .labels
+            .keys()
+            .filter_map(|k| {
                 let remove = strings(&event["unset"]).contains(&k.as_str())
                     || strings(&event["owns"]).iter().any(|p| k.starts_with(p));
                 (remove && event["labels"][k].is_null()).then(|| k.to_string())
             })
             .collect();
         let edit = event["retitled"] == true
-            && m["from"] == key
-            && m["origin"]["thread"] == ext
-            && m["text"] != external_text(event);
-        let origin = m["origin"].clone();
+            && m.from.as_deref() == Some(key)
+            && m.origin["thread"] == ext
+            && m.text != external_text(event);
+        let origin = m.origin.clone();
         if set != json!({}) || !unset.is_empty() {
             call(
                 s,
@@ -278,7 +277,7 @@ struct Pending {
     event: Value,
     channel: String,
     following: bool,
-    attachments: Vec<Value>,
+    attachments: Vec<Attachment>,
 }
 
 /// The verified provider payload and its pending events. Only the installation
@@ -361,7 +360,7 @@ impl Webhook {
                 format!("{delivery}:{n}")
             };
             let uid = inbox::event_id(key, &id);
-            if s.extra["sync"]["inboxes"]["board:sync"][key]
+            if s.extra.sync["inboxes"]["board:sync"][key]
                 .as_array()
                 .into_iter()
                 .flatten()
@@ -430,9 +429,8 @@ impl Webhook {
             )?;
             if let Some(row) = rows.first() {
                 for file in attachments {
-                    let id = required(&file, "id")?.to_owned();
-                    s.extra["uploadedBy"][&id] = json!("board:sync");
-                    s.attachments.insert(id, file);
+                    s.extra.uploaded_by[&file.id] = json!("board:sync");
+                    s.attachments.insert(file.id.clone(), file);
                 }
                 mirror(s, &self.key, &event, required(row, "id")?, &channel)?
             }
@@ -447,7 +445,7 @@ pub(crate) fn receive(s: &mut State, r: &Request, key: &str) -> Result<Value> {
 /// Find the platform thread when a reaction only names the individual message.
 fn thread_of<'a>(s: &'a State, channel: &str, message: &str) -> Option<&'a str> {
     let prefix = format!("{channel}:");
-    s.extra["sync"]["byMessage"]
+    s.extra.sync["byMessage"]
         .as_object()?
         .iter()
         .find_map(|(thread, ids)| {

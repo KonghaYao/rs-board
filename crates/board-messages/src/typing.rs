@@ -5,8 +5,8 @@ pub fn expire(s: &mut State) {
     let now = millis();
     if let Some(typing) = s
         .extra
-        .get_mut("messages")
-        .and_then(|m| m.get_mut("typing"))
+        .messages
+        .get_mut("typing")
         .and_then(Value::as_array_mut)
     {
         typing.retain(|e| e["until"].as_i64().is_some_and(|time| time > now));
@@ -16,8 +16,8 @@ pub fn expire(s: &mut State) {
 pub fn stop(s: &mut State, id: &str, actor: &str) {
     if let Some(typing) = s
         .extra
-        .get_mut("messages")
-        .and_then(|m| m.get_mut("typing"))
+        .messages
+        .get_mut("typing")
         .and_then(Value::as_array_mut)
     {
         typing.retain(|e| e["thread"] != id || e["actor"]["id"] != actor);
@@ -26,11 +26,11 @@ pub fn stop(s: &mut State, id: &str, actor: &str) {
 
 pub fn start(s: &mut State, r: &Request, id: &str) -> Result<Value> {
     let target = read(s, r, id)?;
-    if target["deleted"] == true {
+    if target.deleted {
         return Err(hidden(id));
     }
-    require(s, r, string(&target["channel"]), "post")?;
-    let root = root_id(target).to_owned();
+    require(s, r, target.channel.as_str(), "post")?;
+    let root = target.root_id().to_owned();
     let lease = match r.body.get("lease") {
         None => 120,
         Some(v) => v
@@ -43,7 +43,7 @@ pub fn start(s: &mut State, r: &Request, id: &str) -> Result<Value> {
         .get(r.actor())
         .cloned()
         .unwrap_or_else(|| r.actor_view());
-    actor["id"] = json!(r.actor());
+    actor.id = Some(r.actor().to_owned());
     let mut entry = json!({"actor":actor,"thread":root,"until":millis()+lease*1000});
     if let Some(v) = r.body.get("status") {
         let status = v
@@ -54,7 +54,7 @@ pub fn start(s: &mut State, r: &Request, id: &str) -> Result<Value> {
         entry["status"] = json!(status);
     }
     expire(s);
-    let value = &mut s.extra["messages"]["typing"];
+    let value = &mut s.extra.messages["typing"];
     if value.is_null() {
         *value = json!([])
     }
@@ -77,15 +77,11 @@ pub fn list(s: &mut State, r: &Request) -> Result<Value> {
     }
     expire(s);
     let mut result = vec![];
-    for item in s.extra["messages"]["typing"]
-        .as_array()
-        .into_iter()
-        .flatten()
-    {
+    for item in s.extra.messages["typing"].as_array().into_iter().flatten() {
         let Some(target) = s.messages.get(string(&item["thread"])) else {
             continue;
         };
-        let ch = string(&target["channel"]);
+        let ch = target.channel.as_str();
         if !reads::in_channel(r.q("channel"), ch) || !allowed(s, r, ch, "read") {
             continue;
         }

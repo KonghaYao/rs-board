@@ -30,7 +30,7 @@ pub(super) static INITIAL: LazyLock<Vec<Value>> = LazyLock::new(|| {
     ]
 });
 fn grants(s: &State) -> &[Value] {
-    s.extra["access"]["grants"]
+    s.extra.access["grants"]
         .as_array()
         .map_or(&INITIAL, Vec::as_slice)
 }
@@ -470,7 +470,7 @@ pub(super) fn handle(s: &mut State, r: &Request) -> Result<Value> {
         return Err(invalid("lockMeOut is a boolean"));
     }
     let mut after = before.to_vec();
-    let mut next = s.extra["access"]["nextGrant"].as_u64().unwrap_or(4);
+    let mut next = s.extra.access["nextGrant"].as_u64().unwrap_or(4);
     let mut touched = BTreeSet::<String>::new();
     let mut widens = true;
     let mut issuer_added = false;
@@ -583,8 +583,8 @@ pub(super) fn handle(s: &mut State, r: &Request) -> Result<Value> {
             false,
         )?
     }
-    s.extra["access"]["grants"] = Value::Array(after);
-    s.extra["access"]["nextGrant"] = json!(next);
+    s.extra.access["grants"] = Value::Array(after);
+    s.extra.access["nextGrant"] = json!(next);
     Ok(answer)
 }
 
@@ -691,7 +691,7 @@ pub fn rename_by(s: &mut State, r: &Request, from: &str, to: &str) -> Result<()>
         }
     }
     judge(rows, &next, r, &patterns, false, false)?;
-    s.extra["access"]["grants"] = Value::Array(next);
+    s.extra.access["grants"] = Value::Array(next);
     Ok(())
 }
 

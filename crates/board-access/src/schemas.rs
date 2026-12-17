@@ -33,13 +33,13 @@ fn find<'a>(s: &'a State, id: &str) -> Option<&'a Value> {
     BUILT_INS
         .iter()
         .find(|v| v["id"] == id)
-        .or_else(|| s.extra["access"]["schemas"].get(id))
+        .or_else(|| s.extra.access["schemas"].get(id))
 }
 
 pub(super) fn handle(s: &mut State, r: &Request) -> Result<Value> {
     match (r.method.as_str(), r.path.as_str()) {
         ("GET", "/schemas") => {
-            let mut registered: Vec<_> = s.extra["access"]["schemas"]
+            let mut registered: Vec<_> = s.extra.access["schemas"]
                 .as_object()
                 .into_iter()
                 .flat_map(|o| o.values())
@@ -119,7 +119,7 @@ pub(super) fn handle(s: &mut State, r: &Request) -> Result<Value> {
                     ),
                 ));
             }
-            let rows = &mut s.extra["access"]["schemas"];
+            let rows = &mut s.extra.access["schemas"];
             if rows.as_object().is_some_and(|m| m.len() >= 500) {
                 return Err(Error::new(
                     400,

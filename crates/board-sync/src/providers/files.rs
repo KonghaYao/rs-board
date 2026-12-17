@@ -67,7 +67,7 @@ pub(crate) fn prepare_files(
     options: &Value,
     event: &mut Value,
     put: &mut impl FnMut(&str, &[u8]) -> Result<()>,
-) -> Result<Vec<Value>> {
+) -> Result<Vec<Attachment>> {
     if event["kind"] != "message" || rows(&event["files"]).is_empty() {
         return Ok(vec![]);
     }
@@ -92,7 +92,13 @@ pub(crate) fn prepare_files(
                     }
                 };
                 put(&id, &data)?;
-                attachments.push(json!({"id":id,"type":meta,"name":name,"size":data.len()}))
+                attachments.push(Attachment {
+                    id,
+                    media_type: meta.to_owned(),
+                    name,
+                    size: data.len() as u64,
+                    ..Default::default()
+                })
             }
             Err(error) => {
                 let n = file["size"]
@@ -112,7 +118,7 @@ pub(crate) fn prepare_files(
         });
     }
     if !attachments.is_empty() {
-        event["attachments"] = Value::Array(attachments.iter().map(|f| f["id"].clone()).collect())
+        event["attachments"] = Value::Array(attachments.iter().map(|f| json!(f.id)).collect())
     }
     Ok(attachments)
 }

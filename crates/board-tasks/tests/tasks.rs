@@ -1,6 +1,6 @@
 //! Exercise the domain through its public handlers, using the same message roots
 //! and grants as the HTTP service. Time-dependent cases advance stored deadlines.
-use board_core::{Request, Result, State};
+use board_core::{EventKind, Message, Request, Result, State, Task, TaskState};
 use board_tasks::{handle, tick};
 use serde_json::{Value, json};
 
@@ -36,8 +36,9 @@ fn complete(s: &mut State, id: &str) {
 }
 fn state(s: &State, id: &str) -> String {
     let root = &s.messages[id];
-    assert_eq!(root["task"]["state"], root["labels"]["board.task"]);
-    root["task"]["state"].as_str().unwrap().to_owned()
+    let value = root.task.as_ref().unwrap().state;
+    assert_eq!(value.as_str(), root.labels["board.task"]);
+    value.to_string()
 }
 fn error(answer: Result<Value>, expected: &str) {
     let err = answer.unwrap_err();
@@ -171,7 +172,7 @@ fn batch_forward_edges_and_completed_dependencies_occupy_log_positions() {
     assert_eq!(
         s.events[n..]
             .iter()
-            .map(|e| e["type"].as_str().unwrap())
+            .map(|e| e.kind.as_str())
             .collect::<Vec<_>>(),
         [
             "message.posted",
@@ -186,13 +187,13 @@ fn batch_forward_edges_and_completed_dependencies_occupy_log_positions() {
         ]
     );
     for event in &s.events[n..] {
-        if event["type"] == "message.posted" {
-            assert_eq!(event["message"]["id"], event["cursor"]);
+        if event.kind == EventKind::MessagePosted {
+            assert_eq!(event.message.as_ref().unwrap().id, event.cursor);
         }
     }
     complete(&mut s, fix);
-    assert_eq!(s.events[s.events.len() - 2]["payload"]["id"], rows[0]["id"]);
-    assert_eq!(s.events.last().unwrap()["payload"]["id"], rows[3]["id"]);
+    assert_eq!(s.events[s.events.len() - 2].payload["id"], rows[0]["id"]);
+    assert_eq!(s.events.last().unwrap().payload["id"], rows[3]["id"]);
     assert_eq!(
         list(&mut s, "state=ready")["tasks"]
             .as_array()
@@ -284,13 +285,13 @@ fn an_expired_claim_is_ready_before_or_after_timer_delivery() {
     let mut s = State::default();
     let id = task(&mut s, "build");
     let first = claim(&mut s, &id);
-    s.extra["tasks"]["leases"][&id]["until"] = json!(0);
+    s.extra.tasks.leases.get_mut(&id).unwrap().until = 0;
     assert_eq!(list(&mut s, "state=ready")["tasks"][0]["message"]["id"], id);
     error(act(&mut s, &id, "renew", first.clone()), "claim_lost");
     let second = claim(&mut s, &id);
     assert_eq!(second["epoch"], 2);
     assert_ne!(second["token"], first["token"]);
-    assert_eq!(s.events[s.events.len() - 2]["type"], "task.expired");
+    assert_eq!(s.events[s.events.len() - 2].kind.as_str(), "task.expired");
     for verb in ["release", "fail", "complete", "block", "renew"] {
         let mut b = first.clone();
         b["reason"] = json!("no longer mine");
@@ -298,13 +299,13 @@ fn an_expired_claim_is_ready_before_or_after_timer_delivery() {
     }
     tick(&mut s);
     assert_eq!(state(&s, &id), "claimed");
-    s.extra["tasks"]["leases"][&id]["until"] = json!(0);
+    s.extra.tasks.leases.get_mut(&id).unwrap().until = 0;
     tick(&mut s);
     let seq = s.seq;
     tick(&mut s);
     assert_eq!(seq, s.seq);
     assert_eq!(state(&s, &id), "ready");
-    assert_eq!(s.events.last().unwrap()["type"], "task.expired");
+    assert_eq!(s.events.last().unwrap().kind.as_str(), "task.expired");
 }
 
 #[test]
@@ -328,10 +329,17 @@ fn holds_renew_waits_and_respect_fencing() {
     assert_eq!(state(&s, &second), "blocked");
     act(&mut s, &second, "unblock", json!({})).unwrap();
     assert_eq!(
-        s.events[s.events.len() - 2]["message"]["task"]["state"],
-        "waiting"
+        s.events[s.events.len() - 2]
+            .message
+            .as_ref()
+            .unwrap()
+            .task
+            .as_ref()
+            .unwrap()
+            .state,
+        TaskState::Waiting
     );
-    assert_eq!(s.events.last().unwrap()["type"], "task.ready");
+    assert_eq!(s.events.last().unwrap().kind.as_str(), "task.ready");
     let mut held = claim(&mut s, &second);
     error(
         act(&mut s, &second, "block", json!({"reason":"without proof"})),
@@ -342,7 +350,14 @@ fn holds_renew_waits_and_respect_fencing() {
     error(act(&mut s, &second, "release", held), "claim_lost");
     act(&mut s, &second, "needs", json!({"needs":[]})).unwrap();
     assert_eq!(state(&s, &second), "blocked");
-    assert!(s.messages[&second]["task"]["needsBy"].is_null());
+    assert!(
+        s.messages[&second]
+            .task
+            .as_ref()
+            .unwrap()
+            .needs_by
+            .is_none()
+    );
     act(&mut s, &second, "unblock", json!({})).unwrap();
     assert_eq!(state(&s, &second), "ready");
 }
@@ -368,7 +383,7 @@ fn failure_and_cancellation_never_wake_waiters() {
         "task_finished",
     );
     act(&mut s, &a, "reopen", json!({})).unwrap();
-    assert!(s.messages[&a]["task"]["reason"].is_null());
+    assert!(s.messages[&a].task.as_ref().unwrap().reason.is_none());
     complete(&mut s, &a);
     assert_eq!(state(&s, &b), "ready");
     act(&mut s, &b, "cancel", json!({"reason":"withdrawn"})).unwrap();
@@ -531,8 +546,10 @@ fn paging_order_is_numeric_and_latest_follows_replies() {
     )
     .unwrap();
     // Make the timestamp ordering deterministic even if the posts shared a millisecond.
-    s.messages.get_mut(reply["id"].as_str().unwrap()).unwrap()["createdAt"] =
-        json!("2099-12-31T00:00:00.000Z");
+    s.messages
+        .get_mut(reply["id"].as_str().unwrap())
+        .unwrap()
+        .created_at = "2099-12-31T00:00:00.000Z".into();
     let last = list(&mut s, "latest=1&limit=1");
     assert_eq!(last["tasks"][0]["message"]["id"], made[0]);
     assert_eq!(last["tasks"][0]["last"]["id"], reply["id"]);
@@ -568,7 +585,18 @@ fn task_root_edit_and_delete_end_the_previous_claim() {
     )
     .unwrap();
     assert_eq!(state(&s, id), "blocked");
-    assert_eq!(s.messages[id]["task"]["blocked"]["kind"], "edited");
+    assert_eq!(
+        s.messages[id]
+            .task
+            .as_ref()
+            .unwrap()
+            .blocked
+            .as_ref()
+            .unwrap()
+            .kind
+            .as_deref(),
+        Some("edited")
+    );
     error(
         act(&mut s, id, "complete", claimed["claim"].clone()),
         "claim_lost",
@@ -580,12 +608,15 @@ fn task_root_edit_and_delete_end_the_previous_claim() {
         &post(&format!("/messages/{id}/delete"), json!({})).as_user(BO, None),
     )
     .unwrap();
-    assert_eq!(s.events[s.events.len() - 2]["type"], "task.canceled");
-    assert_eq!(s.events.last().unwrap()["type"], "message.deleted");
-    assert_eq!(s.messages[id]["task"]["state"], "canceled");
-    assert_eq!(s.messages[id]["labels"], json!({}));
+    assert_eq!(s.events[s.events.len() - 2].kind.as_str(), "task.canceled");
+    assert_eq!(s.events.last().unwrap().kind.as_str(), "message.deleted");
+    assert_eq!(
+        s.messages[id].task.as_ref().unwrap().state,
+        TaskState::Canceled
+    );
+    assert!(s.messages[id].labels.is_empty());
     assert_eq!(list(&mut s, "state=all")["tasks"], json!([]));
-    assert!(s.extra["tasks"]["leases"][id].is_null());
+    assert!(!s.extra.tasks.leases.contains_key(id));
 }
 
 #[test]
@@ -664,14 +695,19 @@ fn walk_limit_checks_only_added_edges_and_stops_at_readable_done_work() {
     // Store a chain as if recovered from the store, without building 501 historical snapshots.
     for n in 100..601 {
         let id = n.to_string();
-        let deps = if prev.is_empty() {
-            json!([])
-        } else {
-            json!([prev])
-        };
+        let needs = if prev.is_empty() { vec![] } else { vec![prev] };
         s.messages.insert(
             id.clone(),
-            json!({"id":id,"channel":"work","task":{"state":"waiting","needs":deps}}),
+            Message {
+                id: id.clone(),
+                channel: "work".into(),
+                task: Some(Task {
+                    state: TaskState::Waiting,
+                    needs,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
         );
         prev = id;
     }
@@ -679,11 +715,17 @@ fn walk_limit_checks_only_added_edges_and_stops_at_readable_done_work() {
         act(&mut s, &x, "needs", json!({"needs":[prev]})),
         "invalid_needs",
     );
-    s.messages.get_mut("599").unwrap()["task"]["state"] = json!("completed");
+    s.messages
+        .get_mut("599")
+        .unwrap()
+        .task
+        .as_mut()
+        .unwrap()
+        .state = TaskState::Completed;
     act(&mut s, &x, "needs", json!({"needs":[prev]})).unwrap();
     assert_eq!(state(&s, &x), "waiting");
     act(&mut s, &x, "needs", json!({"needs":[]})).unwrap();
-    s.messages.get_mut("599").unwrap()["channel"] = json!("elsewhere");
+    s.messages.get_mut("599").unwrap().channel = "elsewhere".into();
     let mut restricted = post(&format!("/tasks/{x}/needs"), json!({"needs":[prev]}));
     restricted.headers["x-board-can"] = json!("work=read,post,label");
     error(handle(&mut s, &restricted), "invalid_needs");
@@ -754,11 +796,23 @@ fn only_changed_tasks_publish_the_changing_actor() {
     .as_user(BO, None);
     handle(&mut s, &change).unwrap();
     assert_eq!(s.seq, before + 2);
-    assert_eq!(s.events[s.events.len() - 2]["type"], "actor.seen");
+    assert_eq!(s.events[s.events.len() - 2].kind.as_str(), "actor.seen");
     let event = s.events.last().unwrap();
-    assert_eq!(event["type"], "task.assigned");
-    assert_eq!(event["actor"]["id"], BO);
-    assert_eq!(event["message"]["task"]["assignedBy"], change.by);
+    assert_eq!(event.kind.as_str(), "task.assigned");
+    assert_eq!(event.actor.as_ref().unwrap().id.as_deref(), Some(BO));
+    assert_eq!(event.by.as_ref(), Some(&change.by));
+    assert_eq!(
+        event
+            .message
+            .as_ref()
+            .unwrap()
+            .task
+            .as_ref()
+            .unwrap()
+            .assigned_by
+            .as_ref(),
+        Some(&change.by)
+    );
     handle(&mut s, &change).unwrap();
     assert_eq!(s.seq, before + 2);
 }
@@ -873,14 +927,133 @@ fn a_lease_that_lapsed_before_changing_needs_is_fenced_first() {
     let a = task(&mut s, "prepare");
     let b = task(&mut s, "build");
     let old = claim(&mut s, &b);
-    s.extra["tasks"]["leases"][&b]["until"] = json!(0);
+    s.extra.tasks.leases.get_mut(&b).unwrap().until = 0;
     let before = s.events.len();
     let got = act(&mut s, &b, "needs", json!({"needs":[a]})).unwrap();
     assert_eq!(got["task"]["task"]["state"], "waiting");
-    assert_eq!(s.events[before]["type"], "task.expired");
-    assert_eq!(s.events[before + 1]["type"], "task.needs_changed");
+    assert_eq!(s.events[before].kind.as_str(), "task.expired");
+    assert_eq!(s.events[before + 1].kind.as_str(), "task.needs_changed");
     assert_eq!(s.events.len(), before + 2);
     error(act(&mut s, &b, "complete", old), "claim_lost");
     complete(&mut s, &a);
     assert_eq!(state(&s, &b), "ready");
+}
+
+#[test]
+fn event_carries_a_frozen_task_snapshot_and_the_message_revision_stays_fixed() {
+    let mut s = State::default();
+    let id = task(&mut s, "publish");
+    let revision = s.messages[&id].revision;
+    let proof = claim(&mut s, &id);
+    let claimed = s.events.len() - 1;
+    let mut block = proof.clone();
+    block["kind"] = json!("approval");
+    block["reason"] = json!("verify");
+    act(&mut s, &id, "block", block).unwrap();
+    let blocked = s.events.len() - 1;
+    act(&mut s, &id, "unblock", json!({})).unwrap();
+    let unblocked = s.events.len() - 1;
+    let mut second = claim(&mut s, &id);
+    second["result"] = json!("sent");
+    act(&mut s, &id, "complete", second).unwrap();
+    for (at, kind, state, epoch) in [
+        (claimed, EventKind::TaskClaimed, TaskState::Claimed, 1),
+        (blocked, EventKind::TaskBlocked, TaskState::Blocked, 1),
+        (unblocked, EventKind::TaskUnblocked, TaskState::Ready, 1),
+        (
+            s.events.len() - 1,
+            EventKind::TaskCompleted,
+            TaskState::Completed,
+            2,
+        ),
+    ] {
+        let event = &s.events[at];
+        assert_eq!(event.kind, kind);
+        let snapshot = event.message.as_ref().unwrap();
+        let task = snapshot.task.as_ref().unwrap();
+        assert_eq!(snapshot.revision, revision);
+        assert_eq!(snapshot.version.to_string(), event.cursor);
+        assert_eq!(snapshot.labels["board.task"], state.as_str());
+        assert_eq!(task.epoch, epoch);
+        assert_eq!(task.state, state);
+        assert_eq!(task.claim.is_some(), state == TaskState::Claimed);
+        assert_eq!(
+            task.blocked.as_ref().map(|h| h.reason.as_str()),
+            (state == TaskState::Blocked).then_some("verify")
+        );
+        assert_eq!(
+            task.result.as_deref(),
+            (state == TaskState::Completed).then_some("sent")
+        );
+    }
+    assert_eq!(
+        s.events.last().unwrap().message.as_ref(),
+        Some(&s.messages[&id])
+    );
+    assert!(s.extra.tasks.leases.is_empty());
+    assert_eq!(json!(s.extra)["tasks"]["leases"], json!({}));
+}
+
+#[test]
+fn task_receipts_and_unknown_fields_survive_a_restart() {
+    let mut s = State::default();
+    let single = json!({"channel":"work","id":"one","text":"send"});
+    let batch = json!({"channel":"work","id":"two","tasks":[{"key":"b","text":"finish","needs":[{"key":"a"}]},{"key":"a","text":"start"}]});
+    let made = call(&mut s, "/tasks", single.clone()).unwrap();
+    let rows = call(&mut s, "/tasks/batch", batch.clone()).unwrap();
+    let id = made["task"]["id"].as_str().unwrap();
+    let proof = claim(&mut s, id);
+    let mut saved = json!(s);
+    saved["extra"]["tasks"]["batches"]["two"]["ext"] = json!({"team":"local"});
+    saved["messages"][id]["task"]["metadata"] = json!({"workId":17});
+    saved["messages"][id]["task"]["claim"]["leaseClass"] = json!("ordinary");
+    let mut restored: State = serde_json::from_value(saved.clone()).unwrap();
+    assert_eq!(json!(restored), saved);
+    assert_eq!(
+        restored.extra.tasks.posts["one"]
+            .original
+            .task
+            .as_ref()
+            .unwrap()
+            .state,
+        TaskState::Ready
+    );
+    let before = restored.seq;
+    assert_eq!(
+        call(&mut restored, "/tasks", single).unwrap()["task"]["task"]["state"],
+        "claimed"
+    );
+    assert_eq!(call(&mut restored, "/tasks/batch", batch).unwrap(), rows);
+    assert_eq!(restored.seq, before);
+    let renewed = act(&mut restored, id, "renew", proof.clone()).unwrap();
+    assert_eq!(renewed["task"]["task"]["claim"]["leaseClass"], "ordinary");
+    let released = act(&mut restored, id, "release", proof).unwrap();
+    assert_eq!(released["task"]["task"]["metadata"]["workId"], 17);
+    assert_eq!(released["task"]["task"]["claim"], Value::Null);
+}
+
+#[test]
+fn a_stale_timer_cannot_expire_a_newer_epoch() {
+    let mut s = State::default();
+    let id = task(&mut s, "run");
+    let first = claim(&mut s, &id);
+    act(&mut s, &id, "release", first).unwrap();
+    let second = claim(&mut s, &id);
+    let mut stale = s.clone();
+    let timer = stale.extra.tasks.leases.get_mut(&id).unwrap();
+    timer.epoch -= 1;
+    timer.until = 0;
+    let before = stale.clone();
+    tick(&mut stale);
+    assert_eq!(stale, before);
+    let mut wrong = second.clone();
+    wrong["token"] = json!("not-the-holder");
+    let before = s.clone();
+    error(act(&mut s, &id, "renew", wrong), "claim_lost");
+    assert_eq!(s, before);
+    act(&mut s, &id, "complete", second).unwrap();
+    assert_eq!(
+        s.messages[&id].task.as_ref().unwrap().state,
+        TaskState::Completed
+    );
 }

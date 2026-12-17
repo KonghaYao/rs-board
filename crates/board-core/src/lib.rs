@@ -1,5 +1,16 @@
 //! Wire types and the transaction-local view of a board.
 pub mod batch;
+mod event;
+mod kind;
+mod model;
+mod task;
+pub use event::{Event, EventKind};
+pub use model::{
+    Actor, ActorKind, Attachment, By, Channel, Extra, Fields, Labels, Message, Reactions,
+    Undelivered, Via,
+};
+pub use task::*;
+
 mod emoji;
 use chrono::{SecondsFormat, Utc};
 pub use emoji::{display_emoji, normalize_emoji};
@@ -58,7 +69,7 @@ pub struct Request {
     pub query: Value,
     pub body: Value,
     pub headers: Value,
-    pub by: Value,
+    pub by: By,
     pub admin: bool,
     pub logins: bool,
     pub raw: Vec<u8>,
@@ -88,38 +99,37 @@ impl Request {
             query,
             body: json!({}),
             headers: json!({}),
-            by: json!({"principal":"local:user:agent","actor":"local:user:agent","profile":null}),
+            by: By::new("local:user:agent", None),
             admin: true,
             logins: false,
             raw: Vec::new(),
         }
     }
     pub fn actor(&self) -> &str {
-        self.by["actor"].as_str().unwrap_or(self.principal())
+        &self.by.actor
     }
     pub fn principal(&self) -> &str {
-        self.by["principal"].as_str().unwrap_or("board:client")
+        &self.by.principal
     }
     pub fn q(&self, key: &str) -> Option<&str> {
         self.query[key].as_str()
     }
     pub fn as_user(mut self, principal: &str, profile: Option<&str>) -> Self {
-        let actor = profile.map_or_else(|| principal.into(), |p| format!("{principal}+{p}"));
-        self.by = json!({"actor":actor,"principal":principal,"profile":profile});
+        self.by = By::new(principal, profile);
         self
     }
     pub fn with_body(mut self, data: Value) -> Self {
         self.body = data;
         self
     }
-    pub fn actor_view(&self) -> Value {
+    pub fn actor_view(&self) -> Actor {
         let handle = self.principal().rsplit(':').next().unwrap_or("user");
         let handle = if self.principal().starts_with("tailscale:user:") {
             handle.split('@').next().unwrap_or(handle)
         } else {
             handle
         };
-        let name = self.by["profile"].as_str();
+        let name = self.by.profile.as_deref();
         if let Some(p) = name {
             let avatar = self.headers["x-board-profile"]
                 .as_str()
@@ -130,39 +140,48 @@ impl Request {
                         .last()
                 })
                 .map(|v| v.trim_matches('"'));
-            json!({"kind":"agent","handle":format!("{handle}/{p}"),"name":p.split('/').next().unwrap_or(p),"avatar":avatar,"via":{"name":handle,"environment":null},"verified":true})
+            Actor {
+                kind: ActorKind::Agent,
+                handle: format!("{handle}/{p}"),
+                name: p.split('/').next().unwrap_or(p).to_owned(),
+                avatar: avatar.map(str::to_owned),
+                via: Some(Via::new(handle)),
+                verified: Some(true),
+                ..Actor::default()
+            }
         } else {
-            json!({"kind":"person","handle":handle,"name":handle,"avatar":null,"verified":true})
+            Actor {
+                kind: ActorKind::Person,
+                handle: handle.to_owned(),
+                name: handle.to_owned(),
+                avatar: None,
+                verified: Some(true),
+                ..Actor::default()
+            }
         }
     }
 }
-pub type Table = BTreeMap<String, Value>;
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+
+/// Decode an incoming wire record at a protocol boundary.
+pub fn decode<T: serde::de::DeserializeOwned>(value: Value) -> Result<T> {
+    serde_json::from_value(value).map_err(|e| Error::new(400, "invalid_request", e.to_string()))
+}
+
+pub type Table<T> = BTreeMap<String, T>;
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct State {
     pub seq: u64,
-    pub messages: Table,
-    pub actors: Table,
-    pub channels: Table,
-    pub attachments: Table,
-    pub events: Vec<Value>,
-    pub extra: Value,
-}
-impl Default for State {
-    fn default() -> Self {
-        Self {
-            seq: 0,
-            messages: Table::new(),
-            actors: Table::new(),
-            channels: Table::new(),
-            attachments: Table::new(),
-            events: vec![],
-            extra: json!({}),
-        }
-    }
+    pub messages: Table<Message>,
+    pub actors: Table<Actor>,
+    pub channels: Table<Channel>,
+    pub attachments: Table<Attachment>,
+    pub events: Vec<Event>,
+    pub extra: Extra,
 }
 impl State {
-    pub fn ensure_actor(&mut self, r: &Request) -> Value {
+    pub fn ensure_actor(&mut self, r: &Request) -> Actor {
         self.actors
             .entry(r.actor().into())
             .or_insert_with(|| r.actor_view())
@@ -170,7 +189,7 @@ impl State {
     }
     pub fn seen(&mut self, r: &Request) {
         let id = r.actor();
-        if let Some((parent, _)) = r.by["profile"].as_str().and_then(|v| v.rsplit_once('/')) {
+        if let Some((parent, _)) = r.by.profile.as_deref().and_then(|v| v.rsplit_once('/')) {
             self.seen(&Request::default().as_user(r.principal(), Some(parent)));
         }
         if !self.actors.contains_key(id)
@@ -178,10 +197,23 @@ impl State {
         {
             self.actors.insert(id.to_string(), r.actor_view());
             let view = self.ensure_actor(r);
-            self.emit("actor.seen", json!({"id":id,"actor":view}), &r.by);
+            self.emit(EventKind::ActorSeen, json!({"id":id,"actor":view}), &r.by);
         }
     }
-    pub fn emit(&mut self, kind: &str, mut payload: Value, by: &Value) -> String {
+    pub fn event_actor(&self, by: &By) -> Option<Actor> {
+        let mut actor = self.actors.get(&by.actor)?.clone();
+        actor.id = Some(by.actor.clone());
+        Some(actor)
+    }
+
+    pub fn emit<'a>(
+        &mut self,
+        kind: impl Into<EventKind>,
+        mut payload: Value,
+        by: impl Into<Option<&'a By>>,
+    ) -> String {
+        let kind = kind.into();
+        let by = by.into();
         self.seq += 1;
         let cursor = self.seq.to_string();
         let id = payload["id"]
@@ -189,48 +221,44 @@ impl State {
             .or_else(|| payload["message"]["id"].as_str())
             .or_else(|| payload["message"].as_str())
             .unwrap_or(&cursor);
-        let msg = if kind.starts_with("message.")
-            || kind.starts_with("task.")
-            || kind.starts_with("thread.")
-            || kind.starts_with("reaction.")
-            || kind.starts_with("labels.")
-            || kind.starts_with("label.")
-        {
-            self.messages.get(id)
+        let message = if kind.carries_message() {
+            self.messages.get(id).cloned()
         } else {
             None
         };
-        let mut actor = self
-            .actors
-            .get(by["actor"].as_str().unwrap_or_default())
-            .cloned()
-            .unwrap_or(Value::Null);
-        if actor.is_object() {
-            actor["id"] = by["actor"].clone()
-        }
-        if kind == "message.posted"
-            && let Some(m) = msg
+        let actor = by.and_then(|who| self.event_actor(who));
+        let stamp = if kind == EventKind::MessagePosted
+            && let Some(m) = &message
         {
-            for key in [
-                "channel", "text", "re", "replyTo", "thread", "labels", "noSync", "by", "origin",
-                "from",
-            ] {
-                if payload.get(key).is_none() {
-                    payload[key] = m[key].clone()
-                }
-            }
             if let Some(p) = payload.as_object_mut() {
+                p.entry("channel").or_insert_with(|| json!(m.channel));
+                p.entry("text").or_insert_with(|| json!(m.text));
+                p.entry("re").or_insert_with(|| json!(m.re));
+                p.entry("replyTo").or_insert_with(|| json!(m.reply_to));
+                p.entry("thread").or_insert_with(|| json!(m.thread));
+                p.entry("labels").or_insert_with(|| json!(m.labels));
+                p.entry("noSync").or_insert_with(|| json!(m.no_sync));
+                p.entry("by").or_insert_with(|| json!(m.by));
+                p.entry("origin").or_insert_with(|| m.origin.clone());
+                p.entry("from").or_insert_with(|| json!(m.from));
                 p.remove("id");
             }
-        }
-        let stamp = if kind == "message.posted" {
-            msg.and_then(|m| m["createdAt"].as_str())
-                .map(String::from)
-                .unwrap_or_else(now)
+            m.created_at.clone()
         } else {
             now()
         };
-        self.events.push(json!({"id":cursor,"cursor":cursor,"at":stamp,"createdAt":stamp,"type":kind,"payload":payload,"by":by,"actor":actor,"message":msg}));
+        self.events.push(Event {
+            id: cursor.clone(),
+            cursor: cursor.clone(),
+            at: stamp.clone(),
+            created_at: stamp,
+            kind,
+            payload,
+            by: by.cloned(),
+            actor,
+            message,
+            rest: Fields::new(),
+        });
         cursor
     }
 }
@@ -250,6 +278,6 @@ mod tests {
         s.seen(&r);
         s.seen(&r);
         assert_eq!(s.seq, 1);
-        assert_eq!(s.actors[r.actor()]["handle"], "ada/dev");
+        assert_eq!(s.actors[r.actor()].handle, "ada/dev");
     }
 }

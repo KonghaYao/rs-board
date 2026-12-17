@@ -29,7 +29,7 @@ pub(crate) fn push(
         return Err(bad("an inbox write takes 1 to 50 events"));
     }
     let mut inserted = Vec::new();
-    let queue = &mut s.extra["sync"]["inboxes"][owner][key];
+    let queue = &mut s.extra.sync["inboxes"][owner][key];
     if !queue.is_array() {
         *queue = json!([])
     }
@@ -90,7 +90,7 @@ pub(crate) fn history(s: &State, r: &Request, key: &str) -> Result<Value> {
         (_, name) => name.map(str::to_owned),
     };
     let all = super::everywhere(s, r, "sync");
-    for (principal, inboxes) in s.extra["sync"]["inboxes"].as_object().into_iter().flatten() {
+    for (principal, inboxes) in s.extra.sync["inboxes"].as_object().into_iter().flatten() {
         if principal != r.principal() && !all {
             continue;
         }
@@ -111,7 +111,7 @@ pub(crate) fn next(s: &mut State, r: &Request, key: &str) -> Result<Value> {
     let max = limit(r, 10, 50)?;
     let mut items = Vec::new();
     let mut seen = HashSet::new();
-    for row in s.extra["sync"]["inboxes"][r.principal()][key]
+    for row in s.extra.sync["inboxes"][r.principal()][key]
         .as_array_mut()
         .into_iter()
         .flatten()
@@ -148,7 +148,7 @@ pub(crate) fn next(s: &mut State, r: &Request, key: &str) -> Result<Value> {
 
 pub(crate) fn ack(s: &mut State, r: &Request, key: &str, id: &str) -> Result<Value> {
     let lease = required(&r.body, "lease")?;
-    let row = s.extra["sync"]["inboxes"][r.principal()][key]
+    let row = s.extra.sync["inboxes"][r.principal()][key]
         .as_array_mut()
         .and_then(|queue| {
             queue

@@ -2,10 +2,11 @@
 //! registration and one thread; imports the board received directly use the
 //! platform identity itself rather than an integration's profile.
 use super::*;
+use board_core::{ActorKind, Via};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 
-fn identity(s: &State, r: &Request, user: &Value, from: &str, own: bool) -> Result<(Value, Value)> {
+fn identity(s: &State, r: &Request, user: &Value, from: &str, own: bool) -> Result<(By, Actor)> {
     let author = required(user, "id")?;
     let key = key_of(author);
     if !author.contains(':')
@@ -14,38 +15,41 @@ fn identity(s: &State, r: &Request, user: &Value, from: &str, own: bool) -> Resu
         || author.starts_with("github:repo:")
         || s.actors
             .get(author)
-            .is_some_and(|v| v["kind"] != "external")
+            .is_some_and(|v| v.kind != ActorKind::External)
     {
         return Err(forbidden(format!("{author} isn't a user of this sync")));
     }
     let platform = provider(s, r, key, own)?;
-    let id = if own {
-        author.to_owned()
+    let by = if own {
+        By::new(author, None)
     } else {
-        format!("{}+{author}", r.principal())
+        By::new(r.principal(), Some(author))
     };
     let handle = required(user, "handle")?;
-    let mut avatar = user["avatar"]
+    let avatar = user["avatar"]
         .as_str()
-        .filter(|s| url::Url::parse(s).is_ok_and(|url| url.scheme() == "https"));
-    if avatar.is_none() {
-        avatar = s.actors.get(&id).and_then(|a| a["avatar"].as_str())
-    }
-    let mut view = json!({"kind":"external","platform":platform,"name":required(user,"name")?,"avatar":avatar,"handle":handle});
+        .filter(|s| url::Url::parse(s).is_ok_and(|url| url.scheme() == "https"))
+        .or_else(|| s.actors.get(&by.actor).and_then(|a| a.avatar.as_deref()));
+    let mut view = Actor {
+        kind: ActorKind::External,
+        platform: Some(platform),
+        name: required(user, "name")?.to_owned(),
+        avatar: avatar.map(str::to_owned),
+        handle: handle.to_owned(),
+        ..Default::default()
+    };
     if let Some(person) = user["person"].as_str() {
         if person.contains('+') {
             return Err(bad("a person is a principal, never one of its profiles"));
         }
-        view["person"] = json!(person);
+        view.person = Some(person.into());
     }
-    let by = if own {
-        json!({"actor":id,"principal":author,"profile":null})
-    } else {
+    if !own {
         let principal = r.principal();
         let via = s
             .actors
             .get(principal)
-            .and_then(|a| a["handle"].as_str())
+            .map(|a| a.handle.as_str())
             .unwrap_or_else(|| principal.rsplit(':').next().unwrap_or(principal));
         let mut slug = providers::slug(handle);
         if slug.is_empty() {
@@ -54,18 +58,17 @@ fn identity(s: &State, r: &Request, user: &Value, from: &str, own: bool) -> Resu
         let room = 127usize.saturating_sub(via.chars().count()).max(1);
         let shortened: String = slug.chars().take(room).collect();
         let name = shortened.trim_matches(['-', '_', '.']);
-        view["handle"] = json!(format!("{via}/{name}"));
-        view["via"] = json!({"name":via,"environment":null});
+        view.handle = format!("{via}/{name}");
+        view.via = Some(Via::new(via));
         if !principal.starts_with("board:") {
-            view["verified"] = json!(true)
+            view.verified = Some(true);
         }
-        json!({"actor":id,"principal":principal,"profile":author})
-    };
+    }
     Ok((by, view))
 }
 
-fn remember(s: &mut State, by: &Value, view: &Value, first_only: bool) {
-    let actor = by["actor"].as_str().unwrap();
+fn remember(s: &mut State, by: &By, view: &Actor, first_only: bool) {
+    let actor = by.actor.as_str();
     if s.actors
         .get(actor)
         .is_some_and(|old| first_only || old == view)
@@ -73,14 +76,10 @@ fn remember(s: &mut State, by: &Value, view: &Value, first_only: bool) {
         return;
     }
     s.actors.insert(actor.to_owned(), view.clone());
-    for msg in s
-        .messages
-        .values_mut()
-        .filter(|v| v["by"]["actor"] == actor)
-    {
-        msg["author"] = view.clone();
+    for msg in s.messages.values_mut().filter(|v| v.by.actor == actor) {
+        msg.author = Some(view.clone());
     }
-    s.emit("actor.seen", json!({"id":actor,"actor":view}), by);
+    s.emit(EventKind::ActorSeen, json!({"id":actor,"actor":view}), by);
 }
 
 fn translated(s: &State, r: &Request, text: &str) -> String {
@@ -99,7 +98,7 @@ fn translated(s: &State, r: &Request, text: &str) -> String {
     }
 }
 
-fn links(s: &State, r: &Request, incoming: &Value, carried: usize) -> Result<Value> {
+fn links(s: &State, r: &Request, incoming: &Value, carried: usize) -> Result<Vec<Value>> {
     let mut rows = incoming.as_array().cloned().unwrap_or_default();
     let mut files = BTreeSet::new();
     if rows.len() > 10 {
@@ -109,19 +108,20 @@ fn links(s: &State, r: &Request, incoming: &Value, carried: usize) -> Result<Val
         if let Some(linked) = row["message"]
             .as_str()
             .and_then(|id| board_messages::lookup(s, id))
-            .filter(|m| m["deleted"] != true && may(s, r, m, "read"))
+            .filter(|m| !m.deleted && may(s, r, m, "read"))
         {
-            row["message"] = linked["id"].clone();
-            let author = linked["author"]
-                .get("name")
-                .unwrap_or(&linked["by"]["actor"]);
-            let linked_files: Vec<_> = linked["attachments"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .map(|f| json!({"name":f["name"],"url":null}))
+            row["message"] = json!(linked.id);
+            let author = linked
+                .author
+                .as_ref()
+                .map(|actor| &actor.name)
+                .unwrap_or(&linked.by.actor);
+            let linked_files: Vec<_> = linked
+                .attachments
+                .iter()
+                .map(|f| json!({"name":f.name,"url":null}))
                 .collect();
-            row["snapshot"] = json!({"author":author,"text":linked["text"],"createdAt":linked["createdAt"],"files":linked_files});
+            row["snapshot"] = json!({"author":author,"text":linked.text,"createdAt":linked.created_at,"files":linked_files});
             row["unavailable"] = Value::Null;
             continue;
         }
@@ -141,7 +141,7 @@ fn links(s: &State, r: &Request, incoming: &Value, carried: usize) -> Result<Val
                             Error::new(404, "attachment_not_found", "no such attachment")
                         })?;
                     files.insert(id.to_string());
-                    file["attachment"] = json!({"id":item["id"],"name":item["name"],"type":item["type"],"size":item["size"]});
+                    file["attachment"] = json!({"id":item.id,"name":item.name,"type":item.media_type,"size":item.size});
                 }
             }
         }
@@ -151,7 +151,7 @@ fn links(s: &State, r: &Request, incoming: &Value, carried: usize) -> Result<Val
             "links: a message carries at most 10 files, its links' among them",
         ));
     }
-    Ok(json!(rows))
+    Ok(rows)
 }
 
 fn validate_origin(s: &State, origin: &Value, from: &str, thread: Option<&str>) -> Result<()> {
@@ -198,9 +198,9 @@ fn import_id(principal: &str, id: &str) -> String {
     format!("sync:{principal}:{}", hex::encode(&digest[..16]))
 }
 pub(crate) fn posted<'a>(s: &'a State, r: &Request, id: &str) -> Option<&'a str> {
-    s.extra["sync"]["posts"][r.principal()][id]
+    s.extra.sync["posts"][r.principal()][id]
         .as_str()
-        .or_else(|| s.extra["messages"]["posts"][import_id(r.principal(), id)]["message"].as_str())
+        .or_else(|| s.extra.messages["posts"][import_id(r.principal(), id)]["message"].as_str())
 }
 
 pub(crate) fn apply(s: &mut State, r: &Request, own: bool) -> Result<Value> {
@@ -229,8 +229,8 @@ pub(crate) fn apply(s: &mut State, r: &Request, own: bool) -> Result<Value> {
     }
     for user in body["mentioned"].as_array().into_iter().flatten() {
         let (by, mut view) = identity(s, r, user, from, own)?;
-        view.as_object_mut().unwrap().remove("person");
-        let named = by["actor"].as_str().unwrap();
+        view.person = None;
+        let named = &by.actor;
         if text.contains(&format!("@[{named}]")) {
             met.push((by, view))
         }
@@ -248,22 +248,23 @@ pub(crate) fn apply(s: &mut State, r: &Request, own: bool) -> Result<Value> {
         } else {
             None
         };
-        let channel = required(root.unwrap_or(body), "channel")?;
+        let channel = match root {
+            Some(m) => &m.channel,
+            None => required(body, "channel")?,
+        };
         if !allowed(s, r, channel, "sync") {
             return Err(forbidden(format!("this token can't sync in {channel}")));
         }
         if let Some(id) = body["id"].as_str() {
             if let Some(existing) = posted(s, r, id) {
-                let re = root.and_then(|m| m["re"].as_str().or_else(|| m["id"].as_str()));
-                let reply_to = root
-                    .filter(|m| !m["re"].is_null())
-                    .and_then(|m| m["id"].as_str());
+                let re = root.map(Message::root_id);
+                let reply_to = root.filter(|m| !m.is_root()).map(|m| m.id.as_str());
                 // A retry still names the same place and author after an edit.
                 if s.messages.get(existing).is_some_and(|m| {
-                    m["channel"] == channel
-                        && m["by"]["actor"] == req.actor()
-                        && m["re"].as_str() == re
-                        && m["replyTo"].as_str() == reply_to
+                    m.channel == channel
+                        && m.by.actor == req.actor()
+                        && m.re.as_deref() == re
+                        && m.reply_to.as_deref() == reply_to
                 }) {
                     return Ok(json!({"message":existing}));
                 }
@@ -282,7 +283,7 @@ pub(crate) fn apply(s: &mut State, r: &Request, own: bool) -> Result<Value> {
                 json!(import_id(r.principal(), id))
             };
         }
-        validate_origin(s, origin, from, root.and_then(|m| m["thread"].as_str()))?;
+        validate_origin(s, origin, from, root.map(|m| m.thread.as_str()))?;
         for item in body["attachments"].as_array().into_iter().flatten() {
             let id = item
                 .as_str()
@@ -295,25 +296,24 @@ pub(crate) fn apply(s: &mut State, r: &Request, own: bool) -> Result<Value> {
                 ));
             }
         }
-        req.body["links"] = links(
+        req.body["links"] = Value::Array(links(
             s,
             r,
             &body["links"],
             body["attachments"].as_array().map_or(0, Vec::len),
-        )?;
+        )?);
         remember(s, &req.by, &actor, false);
         for (by, user) in met {
             remember(s, &by, &user, true)
         }
-        let message = board_messages::import(s, &req, origin, from)?;
-        let id = required(&message, "id")?;
-        let thread = required(&message, "thread")?;
+        let message = board_messages::import_message(s, &req, origin, from)?;
+        let id = message.id.as_str();
         if let Some(source_id) = body["id"].as_str() {
-            s.extra["sync"]["posts"][r.principal()][source_id] = json!(id)
+            s.extra.sync["posts"][r.principal()][source_id] = json!(id)
         }
         if let Some(target) = origin["thread"].as_str() {
-            if message["re"].is_null() {
-                receipts::attach(s, &req.by, thread, target, "thread", "config", false)?;
+            if message.is_root() {
+                receipts::attach(s, None, &message.thread, target, "thread", "config")?;
             }
             let precise = origin["subthread"].as_str().unwrap_or(target);
             let external = required(origin, "message")?;
@@ -325,7 +325,7 @@ pub(crate) fn apply(s: &mut State, r: &Request, own: bool) -> Result<Value> {
                 external,
                 (!own).then_some(r.principal()),
             );
-            s.extra["sync"]["byMessage"][target][external] = json!(id);
+            s.extra.sync["byMessage"][target][external] = json!(id);
         }
         return Ok(json!({"message":id}));
     }
@@ -344,11 +344,10 @@ pub(crate) fn apply(s: &mut State, r: &Request, own: bool) -> Result<Value> {
     else {
         return Ok(json!({"message":null}));
     };
-    if matches!(op, "edit" | "delete") && origin.is_null() && message["by"]["actor"] != req.actor()
-    {
+    if matches!(op, "edit" | "delete") && origin.is_null() && message.by.actor != req.actor() {
         return Err(forbidden(format!("only the author can {op} a message")));
     }
-    let carried = message["attachments"].as_array().map_or(0, Vec::len);
+    let carried = message.attachments.len();
     remember(s, &req.by, &actor, false);
     for (by, user) in met {
         remember(s, &by, &user, true)
@@ -356,14 +355,11 @@ pub(crate) fn apply(s: &mut State, r: &Request, own: bool) -> Result<Value> {
     if op == "links" {
         let values = links(s, r, &body["links"], carried)?;
         let m = s.messages.get_mut(id).unwrap();
-        m["links"] = values.clone();
-        m["version"] = json!(s.seq + 1);
-        let thread = m["thread"].clone();
-        s.emit(
-            "message.linked",
-            json!({"id":id,"thread":thread,"by":req.by,"links":values,"from":body["from"]}),
-            &req.by,
-        );
+        m.links = values;
+        m.version = s.seq + 1;
+        let payload =
+            json!({"id":id,"thread":m.thread,"by":req.by,"links":m.links,"from":body["from"]});
+        s.emit(EventKind::MessageLinked, payload, &req.by);
     } else {
         let action = match op {
             "edit" | "delete" | "labels" => op,

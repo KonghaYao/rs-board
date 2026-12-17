@@ -6,33 +6,24 @@ pub(crate) fn reads_all(s: &State, r: &Request) -> bool {
     allowed(s, r, "*", "read") && s.channels.keys().all(|c| allowed(s, r, c, "read"))
 }
 
-fn carries(message: &Value, id: &str) -> bool {
-    let has = |v: &Value| v["id"] == id;
-    message["attachments"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .any(has)
-        || message["links"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .any(|link| {
-                link["snapshot"]["files"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .any(|f| has(&f["attachment"]))
-            })
+fn carries(message: &Message, id: &str) -> bool {
+    message.attachments.iter().any(|file| file.id == id)
+        || message.links.iter().any(|link| {
+            link["snapshot"]["files"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|file| file["attachment"]["id"] == id)
+        })
 }
 
 /// Shared by reads and writes, including a file carried in a link snapshot.
 pub fn attachment_readable(s: &State, r: &Request, id: &str) -> bool {
-    s.extra["uploadedBy"][id] == r.principal()
+    s.extra.uploaded_by[id] == r.principal()
         || reads_all(s, r)
-        || s.messages.values().any(|m| {
-            m["deleted"] != true && carries(m, id) && allowed(s, r, string(&m["channel"]), "read")
-        })
+        || s.messages
+            .values()
+            .any(|m| !m.deleted && carries(m, id) && allowed(s, r, &m.channel, "read"))
 }
 
 /// Only descend into protocol containers, leaving user data, block values
@@ -60,7 +51,7 @@ fn project_nested(s: &State, r: &Request, doc: &mut Value) {
             if !s
                 .messages
                 .get(id)
-                .is_some_and(|m| allowed(s, r, string(&m["channel"]), "read"))
+                .is_some_and(|m| allowed(s, r, &m.channel, "read"))
             {
                 *link = json!({"url":link["url"],"message":null,"snapshot":null,"unavailable":"not_readable"});
             }

@@ -8,11 +8,11 @@ pub(super) fn in_channel(filter: &str, channel: &str) -> bool {
     }
 }
 
-fn names(s: &State, r: &Request, field: &str, actor: &Value) -> bool {
+fn names(s: &State, r: &Request, field: &str, actor: Option<&str>) -> bool {
     let Some(raw) = r.q(field) else {
         return true;
     };
-    let Some(target) = actor.as_str() else {
+    let Some(target) = actor else {
         return false;
     };
     if field == "by" && raw == "me" {
@@ -39,7 +39,7 @@ fn names(s: &State, r: &Request, field: &str, actor: &Value) -> bool {
     matches(name)
         || s.actors
             .iter()
-            .any(|(id, view)| str_of(&view["handle"]).eq_ignore_ascii_case(name) && matches(id))
+            .any(|(id, view)| view.handle.eq_ignore_ascii_case(name) && matches(id))
 }
 
 fn label_filters(r: &Request) -> Result<Vec<(&str, Option<&str>)>> {
@@ -103,58 +103,48 @@ pub(super) fn list(s: &State, r: &Request) -> Result<Value> {
             format!("{cursor} isn't a cursor or a message ID on this board"),
         )
     })?;
-    let wanted = r.q("state").unwrap_or("open");
-    if !matches!(
-        wanted,
-        "open"
-            | "all"
-            | "ready"
-            | "waiting"
-            | "blocked"
-            | "claimed"
-            | "failed"
-            | "completed"
-            | "canceled"
-    ) {
-        return Err(bad("unknown task state"));
+    enum Wanted {
+        All,
+        Open,
+        Exact(TaskState),
     }
+    let wanted = match r.q("state").unwrap_or("open") {
+        "all" => Wanted::All,
+        "open" => Wanted::Open,
+        name => Wanted::Exact(name.parse().map_err(bad)?),
+    };
     let labels = label_filters(r)?;
     let mut roots: Vec<_> = s
         .messages
         .iter()
         .filter_map(|(id, m)| {
             let n = index(id)?;
-            let task = &m["task"];
+            let task = m.task.as_ref()?;
             if n <= after
-                || !task.is_object()
-                || m["deleted"] == true
-                || r.q("channel")
-                    .is_some_and(|c| !in_channel(c, channel_of(m)))
-                || !allowed(s, r, channel_of(m), "read")
+                || m.deleted
+                || r.q("channel").is_some_and(|c| !in_channel(c, &m.channel))
+                || !allowed(s, r, &m.channel, "read")
             {
                 return None;
             }
-            let state = if leases::lapsed(s, id) {
-                "ready"
+            let state = if leases::lapsed(s, id, task) {
+                TaskState::Ready
             } else {
-                str_of(&task["state"])
+                task.state
             };
             let fits = match wanted {
-                "all" => true,
-                "open" => matches!(state, "waiting" | "ready" | "claimed" | "blocked"),
-                _ => wanted == state,
+                Wanted::All => true,
+                Wanted::Open => state.is_open(),
+                Wanted::Exact(requested) => requested == state,
             };
             if !fits
-                || !names(s, r, "owner", &task["owner"])
-                || !names(s, r, "for", &task["for"])
-                || !names(s, r, "by", &m["by"]["actor"])
-                || r.q("needs").is_some_and(|d| {
-                    !task["needs"]
-                        .as_array()
-                        .is_some_and(|deps| deps.iter().any(|v| v == d))
-                })
+                || !names(s, r, "owner", Some(&task.owner))
+                || !names(s, r, "for", task.assignee.as_deref())
+                || !names(s, r, "by", Some(&m.by.actor))
+                || r.q("needs")
+                    .is_some_and(|d| !task.needs.iter().any(|v| v == d))
                 || !labels.iter().all(|&(k, values)| {
-                    m["labels"][k].as_str().is_some_and(|got| {
+                    m.labels.get(k).is_some_and(|got| {
                         values.is_none_or(|choices| choices.split('|').any(|v| got == v))
                     })
                 })

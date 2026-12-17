@@ -64,7 +64,7 @@ fn serve(responses: Vec<Value>) -> (String, JoinHandle<Calls>) {
 
 fn configured(platform: &str, api: &str) -> State {
     let mut s = State::default();
-    s.extra["providers"] = json!({"work":{"platform":platform,"token":"testing","api":api}});
+    s.extra.providers = json!({"work":{"platform":platform,"token":"testing","api":api}});
     s
 }
 
@@ -117,7 +117,7 @@ fn slack_reads_never_join_and_join_reports_existing_membership() {
     let mut s = configured("slack", &api);
     let join = Request::new("POST", "/sources/work/join").with_body(json!({"target":"C1"}));
     assert_eq!(handle(&mut s, &join).unwrap_err().code, "join_disabled");
-    s.extra["providers"]["work"]["join"] = json!(true);
+    s.extra.providers["work"]["join"] = json!(true);
     assert_eq!(
         handle(&mut s, &Request::new("GET", "/sources/work/read?target=C1"))
             .unwrap_err()
@@ -195,7 +195,7 @@ fn linear_pages_comments_oldest_first_and_plain_returns_the_timeline_cursor() {
     assert_eq!(result["messages"][1]["text"], "first");
     assert_eq!(result["next"], "1");
     let mut plain = configured("plain", &api);
-    plain.extra["providers"]["work"]["workspaceId"] = json!("w_1");
+    plain.extra.providers["work"]["workspaceId"] = json!("w_1");
     let result = handle(
         &mut plain,
         &Request::new("GET", "/sources/work/read?target=T-1"),
@@ -218,13 +218,19 @@ fn slack_attachment_upload_has_its_own_lease_and_never_reposts_the_message() {
         json!({"ok":true,"files":[{"id":"F007"}]}),
     ]);
     let mut s = configured("slack", &api);
-    s.extra["providers"]["work"]["channels"] = json!({"C1":"chat"});
+    s.extra.providers["work"]["channels"] = json!({"C1":"chat"});
     let key = "f_1";
     s.attachments.insert(
         key.into(),
-        json!({"id":key,"name":"run.log","type":"text/plain","size":5}),
+        board_core::Attachment {
+            id: key.into(),
+            name: "run.log".into(),
+            media_type: "text/plain".into(),
+            size: 5,
+            ..Default::default()
+        },
     );
-    s.extra["uploadedBy"][key] = json!(Request::default().principal());
+    s.extra.uploaded_by[key] = json!(Request::default().principal());
     let post = Request::new("POST", "/messages")
         .with_body(json!({"channel":"chat","text":"trace","attachments":[key]}));
     let msg = board_messages::post(&mut s, &post).unwrap();
@@ -251,7 +257,7 @@ fn slack_attachment_upload_has_its_own_lease_and_never_reposts_the_message() {
     assert_eq!(calls[3].1["files"][0]["title"], "run.log");
     let id = msg["id"].as_str().unwrap();
     assert_eq!(
-        s.extra["sync"]["copies"][id]["work:C1"]["files"],
+        s.extra.sync["copies"][id]["work:C1"]["files"],
         json!(["F007"])
     );
 }
@@ -266,8 +272,8 @@ fn slack_download_normalizes_dotfile_and_typing_uses_the_received_thread() {
         json!({"ok":true}),
     ]);
     let mut s = configured("slack", &api);
-    s.extra["providers"]["work"]["channels"] = json!({"C1":"chat"});
-    s.extra["providers"]["work"]["secret"] = json!("callback");
+    s.extra.providers["work"]["channels"] = json!({"C1":"chat"});
+    s.extra.providers["work"]["secret"] = json!("callback");
     let mut incoming=Request::new("POST","/webhooks/work").with_body(json!({
         "event_id":"test-1","event":{"type":"message","channel":"C1","user":"U1","ts":"1.0001","text":"",
         "files":[{"id":"F3","name":".file.json","mimetype":"application/json","url_private":format!("{api}/file")}]}
@@ -293,11 +299,11 @@ fn slack_download_normalizes_dotfile_and_typing_uses_the_received_thread() {
         .prepare(|_, _| panic!("duplicate attachment"))
         .unwrap();
     duplicate.apply(&mut s).unwrap();
-    assert_eq!(s.attachments[&stored]["name"], "file.json");
+    assert_eq!(s.attachments[&stored].name, "file.json");
     let msg = s.messages.values().next().unwrap();
-    assert_eq!(msg["attachments"][0]["id"], stored);
-    assert_eq!(msg["author"]["name"], "Ada Lovelace");
-    let path = format!("/messages/{}/typing", msg["id"].as_str().unwrap());
+    assert_eq!(msg.attachments[0].id, stored);
+    assert_eq!(msg.author.as_ref().unwrap().name, "Ada Lovelace");
+    let path = format!("/messages/{}/typing", msg.id);
     let typing = Request::new("POST", &path).with_body(json!({"status":"running tests…"}));
     assert_eq!(
         Typing::new(&s, &typing).send(),

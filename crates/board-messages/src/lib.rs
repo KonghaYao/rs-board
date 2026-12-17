@@ -1,7 +1,10 @@
 //! Message log, channel indices, thread and feed projections, and timed writes.
 //! All mutations run within the caller's board transaction.
 use board_access::allowed;
-use board_core::{Error, Request, Result, State, millis, now};
+use board_core::{
+    Actor, Attachment, By, Channel, Error, Event, EventKind, Hold, Message, Request, Result, State,
+    TaskState, decode, millis, now,
+};
 use serde_json::{Value, json};
 
 pub mod legacy;
@@ -15,7 +18,9 @@ mod writes;
 pub use board_core::{display_emoji, normalize_emoji};
 pub use reads::{Filter, summaries, summary, watcher_event};
 pub use views::{attachment_readable, project};
-pub use writes::{change_import, import, mentions, post, prepare};
+pub use writes::{
+    change_import, import, import_message, mentions, post, post_with_mentions, prepare,
+};
 
 fn invalid(msg: impl Into<String>) -> Error {
     Error::new(400, "invalid_request", msg)
@@ -73,33 +78,28 @@ fn channel(v: &str) -> Result<&str> {
     }
     Ok(v)
 }
-fn root_id(v: &Value) -> &str {
-    v["re"].as_str().unwrap_or_else(|| string(&v["id"]))
+fn seq(id: &str) -> u64 {
+    id.parse().unwrap_or(0)
 }
-fn seq(v: &Value) -> u64 {
-    string(v).parse().unwrap_or(0)
-}
-fn owned(r: &Request, by: &Value) -> bool {
-    by["principal"] == r.principal()
+fn owned(r: &Request, principal: &str, actor: &str) -> bool {
+    principal == r.principal()
         && (r.actor() == r.principal()
-            || by["actor"] == r.actor()
-            || string(&by["actor"])
+            || actor == r.actor()
+            || actor
                 .strip_prefix(r.actor())
                 .is_some_and(|rest| rest.starts_with('/')))
 }
-pub fn lookup<'a>(s: &'a State, id: &str) -> Option<&'a Value> {
+pub fn lookup<'a>(s: &'a State, id: &str) -> Option<&'a Message> {
     s.messages.get(id).or_else(|| {
         if id.bytes().all(|b| b.is_ascii_digit()) {
             return None;
         }
-        s.messages
-            .values()
-            .find(|m| m["re"].is_null() && m["thread"] == id)
+        s.messages.values().find(|m| m.is_root() && m.thread == id)
     })
 }
-fn read<'a>(s: &'a State, r: &Request, id: &str) -> Result<&'a Value> {
+fn read<'a>(s: &'a State, r: &Request, id: &str) -> Result<&'a Message> {
     lookup(s, id)
-        .filter(|m| allowed(s, r, string(&m["channel"]), "read"))
+        .filter(|m| allowed(s, r, &m.channel, "read"))
         .ok_or_else(|| hidden(id))
 }
 fn answer(mut v: Value, mentions: Vec<Value>) -> Value {
@@ -135,7 +135,7 @@ pub fn handle(s: &mut State, r: &Request) -> Result<Value> {
         ("GET", ["messages"]) => reads::messages(s, r),
         ("GET", ["messages", id]) => reads::thread(s, r, id),
         ("GET", ["posts", id]) => writes::posted(s, r, id),
-        ("POST", ["messages"]) => writes::create(s, r, None, None),
+        ("POST", ["messages"]) => writes::create(s, r),
         ("POST", ["messages", id, "typing"]) => typing::start(s, r, id),
         ("POST", ["messages", _, action])
             if matches!(*action, "edit" | "delete" | "reactions" | "labels") =>

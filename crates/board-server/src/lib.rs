@@ -105,9 +105,33 @@ impl Board {
             "watchers" => watch::handle(s, r),
             "sync" | "webhooks" | "sources" | "inbox" | "links" => board_sync::handle(s, r),
             "messages" if path.ends_with("/sync") => board_sync::handle(s, r),
-            "attachments" => files::metadata(s, r),
+            "attachments" => files::metadata(s, r).map(|meta| json!(meta)),
             _ => board_messages::handle(s, r),
         }
+    }
+    // All commands, including binary reads, see the same deadlines and trigger
+    // the same observers. Keep the result typed until the protocol boundary.
+    fn transaction<T>(
+        &self,
+        r: &Request,
+        apply: impl FnOnce(&mut State) -> Result<T>,
+    ) -> Result<T> {
+        let (result, changed) = self.store.transaction(|s| {
+            let start = s.seq;
+            board_tasks::tick(s);
+            board_messages::tick(s);
+            let result = apply(s)?;
+            if s.seq > start {
+                board_sync::observe(s, r, start)?;
+                watch::observe(s, start);
+            }
+            let changed = s.seq != start || r.method == "POST" && r.path != "/tasks/claim";
+            Ok((result, changed))
+        })?;
+        if changed {
+            self.changed.notify_waiters()
+        }
+        Ok(result)
     }
     pub fn execute(&self, r: &Request) -> Result<Value> {
         // Read the installation and thread references first. Binary transfers
@@ -123,10 +147,7 @@ impl Board {
         } else {
             None
         };
-        let (result, changed, typing, provider_read) = self.store.transaction(|s| {
-            let start = s.seq;
-            board_tasks::tick(s);
-            board_messages::tick(s);
+        let (result, typing, provider_read) = self.transaction(r, |s| {
             let provider_read = board_sync::prepare_read(s, r)?;
             let mut out = match webhook {
                 Some(incoming) => incoming.apply(s)?,
@@ -138,20 +159,8 @@ impl Board {
                 && r.path.ends_with("/typing"))
             .then(|| board_sync::Typing::new(s, r));
             board_messages::project(s, r, &mut out);
-            if s.seq > start {
-                board_sync::observe(s, r, start)?;
-                watch::observe(s, start);
-            }
-            Ok((
-                out,
-                s.seq != start || r.method == "POST" && r.path != "/tasks/claim",
-                typing,
-                provider_read,
-            ))
+            Ok((out, typing, provider_read))
         })?;
-        if changed {
-            self.changed.notify_waiters()
-        }
         if let Some(read) = provider_read {
             return read.execute(r, |resolved| {
                 self.store.transaction(|s| board_sync::handle(s, resolved))

@@ -20,7 +20,7 @@ pub fn replay(s: &mut State, session: &str, kind: &str, idx: u64, payload: &Valu
             let name = payload["name"].as_str().unwrap_or_default();
             let version = &payload["version"];
             let id = format!("{name}@{version}");
-            let schema = &mut s.extra["access"]["schemas"][&id];
+            let schema = &mut s.extra.access["schemas"][&id];
             if schema.is_null() {
                 *schema = json!({"name":name,"version":version,"id":id,"by":payload["by"],"description":payload["description"],"schema":payload["schema"],"at":iso(at),"builtIn":false});
             }
@@ -34,7 +34,7 @@ fn grant(s: &mut State, kind: &str, p: &Value, at: i64) {
     if !matches!(kind, "grant.created" | "grant.updated" | "grant.deleted") {
         return;
     }
-    let state = &mut s.extra["access"];
+    let state = &mut s.extra.access;
     if !state["grants"].is_array() {
         state["grants"] = Value::Array(crate::grants::INITIAL.clone())
     }

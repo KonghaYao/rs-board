@@ -1,5 +1,5 @@
 //! The registrant pulls matches and acknowledges each lease. Ordering is per watcher and thread.
-use board_core::{Error, Request, Result, State, millis};
+use board_core::{Error, Event, EventKind, Message, Request, Result, State, millis};
 use board_messages::{Filter, project, watcher_event};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -181,28 +181,28 @@ fn tails<'a>(owner: &str, watch: &'a Value) -> Result<Vec<Tail<'a>>> {
     }
     Ok(parsed)
 }
-fn event_kind(kind: &str) -> bool {
+fn sync_delivery(kind: &EventKind) -> bool {
     matches!(
         kind,
-        "message.posted"
-            | "message.edited"
-            | "message.deleted"
-            | "labels.changed"
-            | "reaction.added"
-            | "reaction.removed"
-            | "thread.synced"
+        EventKind::MessagePosted
+            | EventKind::MessageEdited
+            | EventKind::MessageDeleted
+            | EventKind::LabelsChanged
+            | EventKind::ReactionAdded
+            | EventKind::ReactionRemoved
+            | EventKind::ThreadSynced
     )
 }
-fn receipts(kind: &str) -> bool {
+fn receipt(kind: &EventKind) -> bool {
     matches!(
         kind,
-        "message.synced" | "message.files_synced" | "task.renewed"
+        EventKind::MessageSynced | EventKind::MessageFilesSynced | EventKind::TaskRenewed
     )
 }
 
-fn match_id(owner: &str, watcher: &str, event: &Value) -> String {
+fn match_id(owner: &str, watcher: &str, event: &Event) -> String {
     let key = format!("@{owner}/{watcher}");
-    let hash = Sha256::digest(json!(["board-watch", key, event["id"]]).to_string());
+    let hash = Sha256::digest(json!(["board-watch", key, event.id]).to_string());
     let mut raw = [0; 16];
     raw.copy_from_slice(&hash[..16]);
     raw[6] = (raw[6] & 15) | 128;
@@ -211,7 +211,7 @@ fn match_id(owner: &str, watcher: &str, event: &Value) -> String {
 }
 
 pub fn observe(s: &mut State, start: u64) {
-    let Some(registry) = s.extra["watch"]["registry"].as_object() else {
+    let Some(registry) = s.extra.watch["registry"].as_object() else {
         return;
     };
     if s.seq <= start || registry.is_empty() {
@@ -222,23 +222,21 @@ pub fn observe(s: &mut State, start: u64) {
     // Retrieve pre-change versions only for rows involved in this append.
     let mut needed = HashSet::new();
     for e in events {
-        let m = &e["message"];
-        if let Some(id) = m["id"].as_str()
-            && e["type"] != "message.posted"
-        {
-            needed.insert(id);
+        let Some(m) = &e.message else { continue };
+        if e.kind != EventKind::MessagePosted {
+            needed.insert(m.id.as_str());
         }
-        if let Some(root) = m["re"].as_str() {
+        if let Some(root) = m.re.as_deref() {
             needed.insert(root);
         }
     }
-    let mut prior = HashMap::new();
+    let mut prior: HashMap<&str, &Message> = HashMap::new();
     if !needed.is_empty() {
         for e in s.events[..start as usize].iter().rev() {
-            if let Some(id) = e["message"]["id"].as_str()
-                && needed.remove(id)
+            if let Some(m) = &e.message
+                && needed.remove(m.id.as_str())
             {
-                prior.insert(id, &e["message"]);
+                prior.insert(&m.id, m);
                 if needed.is_empty() {
                     break;
                 }
@@ -258,39 +256,37 @@ pub fn observe(s: &mut State, start: u64) {
         }
         let mut history = prior.clone();
         for e in events {
-            let kind = text(&e["type"]);
-            let delivered = event_kind(kind);
-            if !delivered
-                && !receipts(kind)
-                && !kind.starts_with("task.")
-                && kind != "message.sync_failed"
+            let delivered = sync_delivery(&e.kind);
+            let receipt = receipt(&e.kind);
+            if !delivered && !receipt && !e.kind.is_task() && e.kind != EventKind::MessageSyncFailed
             {
                 continue;
             }
-            let msg = if kind == "thread.synced" {
-                let Some(root) = board_messages::lookup(s, text(&e["payload"]["thread"])) else {
-                    continue;
-                };
-                root
+            let snapshot = if e.kind == EventKind::ThreadSynced {
+                board_messages::lookup(s, text(&e.payload["thread"]))
             } else {
-                &e["message"]
+                e.message.as_ref()
             };
-            let Some(thread) = msg["thread"].as_str() else {
+            let Some(msg) = snapshot else {
                 continue;
             };
-            let before = history.insert(text(&msg["id"]), msg);
-            let root = msg["re"]
-                .as_str()
+            let before = history.insert(&msg.id, msg);
+            let root = msg
+                .re
+                .as_deref()
                 .and_then(|id| history.get(id).copied().or_else(|| s.messages.get(id)));
-            let channel = text(&msg["channel"]);
             let mut selected = vec![];
-            if kind != "thread.synced" && board_access::allowed(s, &who, channel, "read") {
-                let scheduled = kind == "message.posted" && e["payload"]["schedule"].is_object();
+            if e.kind != EventKind::ThreadSynced
+                && board_access::allowed(s, &who, &msg.channel, "read")
+            {
+                let scheduled = e.kind == EventKind::MessagePosted && msg.schedule.is_object();
                 for (watch, filter) in &filters {
-                    if !scheduled && e["payload"]["by"]["actor"] == watch.actor {
+                    // Check the public author. A sync receipt can have a
+                    // caller on the log record without being that caller's post.
+                    if !scheduled && e.payload["by"]["actor"] == watch.actor {
                         continue;
                     }
-                    if receipts(kind) && !watch.query.query["all"].is_string() {
+                    if receipt && !watch.query.query["all"].is_string() {
                         continue;
                     }
                     if filter.watches(before, msg, root) {
@@ -298,33 +294,54 @@ pub fn observe(s: &mut State, start: u64) {
                     }
                 }
             }
-            if sync && delivered && board_access::allowed(s, &who, channel, "sync") {
+            if sync && delivered && board_access::allowed(s, &who, &msg.channel, "sync") {
                 selected.push("@sync")
             }
-            for watcher in selected {
-                let mut event = watcher_event(e, msg);
-                if watcher == "@sync"
-                    && kind == "labels.changed"
-                    && let Some(old) = before
-                {
-                    event["before"] = old.clone()
-                }
-                project(s, &who, &mut event);
-                ready.push(json!({"owner":owner,"id":match_id(owner,watcher,e),"watcher":watcher,"thread":thread,"event":event,"attempt":0,"until":0}));
+            let Some((&last, others)) = selected.split_last() else {
+                continue;
+            };
+            // Project the snapshot once per owner. Each delivery owns its copy,
+            // with the last (usually only) delivery taking the original.
+            let mut event = watcher_event(e, msg);
+            project(s, &who, &mut event);
+            let new_thread = e.kind == EventKind::MessagePosted && msg.is_root();
+            let mut enqueue = |watcher: &str, event: Value| {
+                let mut delivery = json!({
+                    "owner": owner,
+                    "id": match_id(owner, watcher, e),
+                    "watcher": watcher,
+                    "thread": msg.thread,
+                    "event": null,
+                    "attempt": 0,
+                    "until": 0
+                });
+                delivery["event"] = event;
+                ready.push((new_thread, delivery));
+            };
+            for watcher in others {
+                enqueue(watcher, event.clone());
             }
+            // The sync entry is appended last and alone gets the old labels.
+            if last == "@sync"
+                && e.kind == EventKind::LabelsChanged
+                && let Some(old) = before
+            {
+                let mut snapshot = json!(old);
+                project(s, &who, &mut snapshot);
+                event["before"] = snapshot;
+            }
+            enqueue(last, event);
         }
     }
     if !ready.is_empty() {
-        let queue = &mut s.extra["watch"]["queue"];
+        let queue = &mut s.extra.watch["queue"];
         if !queue.is_array() {
             *queue = json!([])
         }
         let queue = queue.as_array_mut().unwrap();
         // An occupied lane retains its place until its last delivery is
         // removed, even when new replies arrive behind other lanes.
-        for entry in ready {
-            let new_thread = entry["event"]["type"] == "message.posted"
-                && entry["event"]["message"]["re"].is_null();
+        for (new_thread, entry) in ready {
             if !new_thread
                 && let Some(last) = queue.iter().rposition(|other| {
                     other["owner"] == entry["owner"]
@@ -449,19 +466,19 @@ fn register(s: &mut State, r: &Request) -> Result<Value> {
         Filter::new(s, &w.query).map_err(|err| invalid_tail(w.id, &err.message))?;
     }
     let hash = hash(&watch, &sync);
-    let current = &s.extra["watch"]["registry"][owner];
+    let current = &s.extra.watch["registry"][owner];
     if current["hash"] == hash {
         return Ok(current.clone());
     }
     let reg = json!({"owner":owner,"url":null,"watch":watch,"sync":sync,"hash":hash});
-    s.extra["sync"]["registrations"][owner] = sync;
-    s.extra["watch"]["registry"][owner] = reg.clone();
+    s.extra.sync["registrations"][owner] = sync;
+    s.extra.watch["registry"][owner] = reg.clone();
     Ok(reg)
 }
 
 // Queue history is private to the registration, separate from /events.
 fn record_stop(s: &mut State, entry: &Value, failed: bool, reason: &str, now: i64) {
-    let history = &mut s.extra["watch"]["history"][text(&entry["owner"])];
+    let history = &mut s.extra.watch["history"][text(&entry["owner"])];
     if !history.is_array() {
         *history = json!([])
     }
@@ -491,14 +508,16 @@ fn pull(s: &mut State, r: &Request, now: i64) -> Result<Value> {
     }
     own_watchers(r)?;
     let owner = r.principal();
-    if s.extra["watch"]["registry"][owner].is_null() {
+    if s.extra.watch["registry"][owner].is_null() {
         return Err(Error::new(
             404,
             "no_registration",
             "this token has no watchers registered here",
         ));
     }
-    let Some(old) = s.extra["watch"]
+    let Some(old) = s
+        .extra
+        .watch
         .get_mut("queue")
         .and_then(Value::as_array_mut)
         .map(std::mem::take)
@@ -539,14 +558,14 @@ fn pull(s: &mut State, r: &Request, now: i64) -> Result<Value> {
         let channel = s
             .messages
             .get(text(&message["id"]))
-            .map(|m| &m["channel"])
-            .unwrap_or(&message["channel"]);
+            .map(|m| m.channel.as_str())
+            .unwrap_or_else(|| text(&message["channel"]));
         let action = if entry["watcher"] == "@sync" {
             "sync"
         } else {
             "read"
         };
-        if !board_access::allowed(s, r, text(channel), action) {
+        if !board_access::allowed(s, r, channel, action) {
             record_stop(
                 s,
                 &entry,
@@ -557,20 +576,31 @@ fn pull(s: &mut State, r: &Request, now: i64) -> Result<Value> {
             continue;
         }
         let mut event = entry["event"].clone();
-        event["message"]["channel"] = channel.clone();
+        event["message"]["channel"] = json!(channel);
         if event["type"] == "message.posted" {
-            event["payload"]["channel"] = channel.clone()
+            event["payload"]["channel"] = json!(channel)
         }
         if event["before"].is_object() {
-            event["before"]["channel"] = channel.clone()
+            event["before"]["channel"] = json!(channel)
         }
         entry["lease"] = json!(Uuid::new_v4().simple().to_string());
         entry["until"] = json!(now + LEASE_MS);
-        answer.push(json!({"id":entry["id"],"watcher":entry["watcher"],"thread":entry["thread"],"event":event,"attempt":entry["attempt"],"lease":entry["lease"]}));
+        let mut item = json!({
+            "id": entry["id"],
+            "watcher": entry["watcher"],
+            "thread": entry["thread"],
+            "event": null,
+            "attempt": entry["attempt"],
+            "lease": entry["lease"]
+        });
+        item["event"] = event;
+        answer.push(item);
         retained.push(entry);
     }
-    s.extra["watch"]["queue"] = Value::Array(retained);
-    Ok(json!({"matches":answer}))
+    s.extra.watch["queue"] = Value::Array(retained);
+    let mut page = json!({});
+    page["matches"] = Value::Array(answer);
+    Ok(page)
 }
 
 fn ack(s: &mut State, r: &Request, id: &str, now: i64) -> Result<Value> {
@@ -595,7 +625,9 @@ fn ack(s: &mut State, r: &Request, id: &str, now: i64) -> Result<Value> {
             format!("no match {id} is waiting for this token"),
         )
     };
-    let queue = s.extra["watch"]
+    let queue = s
+        .extra
+        .watch
         .get_mut("queue")
         .and_then(Value::as_array_mut)
         .ok_or_else(missing)?;
@@ -642,7 +674,7 @@ pub fn handle(s: &mut State, r: &Request) -> Result<Value> {
                 && perms
                     .as_object()
                     .is_some_and(|o| o.values().all(|p| has(p, "manage")));
-            let mut list = s.extra["watch"]["registry"]
+            let mut list = s.extra.watch["registry"]
                 .as_object()
                 .into_iter()
                 .flat_map(|o| o.values())
@@ -704,10 +736,7 @@ mod tests {
                 assert_eq!(pull(&mut s, &r, now - 1)?["matches"], json!([]));
             }
         }
-        assert_eq!(
-            s.extra["watch"]["history"][OWNER][0]["type"],
-            "watch.failed"
-        );
+        assert_eq!(s.extra.watch["history"][OWNER][0]["type"], "watch.failed");
         assert_eq!(
             pull(&mut s, &r, now)?["matches"][0]["event"]["message"]["text"],
             "second"
@@ -769,16 +798,13 @@ mod tests {
     #[test]
     fn discarded_matches_stay_gone_after_access_returns() -> Result<()> {
         let (mut s, r) = queued()?;
-        s.extra["access"]["grants"] =
+        s.extra.access["grants"] =
             json!([{"principals":[{"kind":"all-users"}],"can":{"other":["read"]}}]);
         for _ in 0..2 {
             assert_eq!(pull(&mut s, &r, 1)?["matches"], json!([]))
         }
-        assert_eq!(
-            s.extra["watch"]["history"][OWNER][0]["type"],
-            "watch.skipped"
-        );
-        s.extra["access"] = Value::Null;
+        assert_eq!(s.extra.watch["history"][OWNER][0]["type"], "watch.skipped");
+        s.extra.access = Value::Null;
         assert!(board_access::allowed(&s, &r, "prs", "read"));
         assert_eq!(pull(&mut s, &r, 2)?["matches"], json!([]));
         Ok(())

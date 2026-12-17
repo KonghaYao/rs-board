@@ -89,30 +89,37 @@ fn root_request(r: &Request, channel: &str, b: &Value, id: Option<&str>) -> Requ
 }
 
 fn post(s: &mut State, request: &Request, mentions: &mut Vec<Value>) -> Result<String> {
-    let posted = board_messages::handle(s, request)?;
-    for m in posted["mentions"].as_array().into_iter().flatten() {
+    let (posted, names) = board_messages::post_with_mentions(s, request)?;
+    for m in names {
         if !mentions.iter().any(|v| v["written"] == m["written"]) {
-            mentions.push(m.clone());
+            mentions.push(m);
         }
     }
-    Ok(str_of(&posted["message"]["id"]).to_owned())
+    Ok(posted.id)
 }
 
-fn make_task(s: &mut State, r: &Request, id: &str, target: &Value, deps: &[String], readied: bool) {
-    let state = if deps.is_empty() { "ready" } else { "waiting" };
-    let setter = if deps.is_empty() { &Value::Null } else { &r.by };
-    let task = json!({"state":state,"owner":r.principal(),"by":r.actor(),"for":target,"assignedBy":r.by,
-        "needs":deps,"needsBy":setter,"epoch":0,"claim":null,"blocked":null,"result":null,"reason":null});
-    change(
-        s,
-        id,
-        "task.created",
-        task,
-        json!({"needs":deps,"for":target}),
-        Some(r),
-    );
+fn make_task(
+    s: &mut State,
+    r: &Request,
+    id: &str,
+    assignee: Option<String>,
+    needs: Vec<String>,
+    readied: bool,
+) {
+    let task = Task {
+        state: transition::initial_state(&needs),
+        owner: r.principal().to_owned(),
+        by: r.actor().to_owned(),
+        assignee,
+        assigned_by: Some(r.by.clone()),
+        needs_by: (!needs.is_empty()).then(|| r.by.clone()),
+        needs,
+        ..Default::default()
+    };
+    s.messages.get_mut(id).expect("posted root").task = Some(task);
+    change(s, id, Transition::Created, Some(r));
     if readied {
-        ready(s, id);
+        change(s, id, Transition::Ready, None);
     }
 }
 
@@ -135,7 +142,7 @@ pub(super) fn one(s: &mut State, r: &Request) -> Result<Value> {
     leases::lease_ms(b)?;
     let supplied = leases::supplied(b)?;
     let key = idempotency_key(b, r)?;
-    assignee(r.principal(), &b["for"])?;
+    let assigned = assignee(r.principal(), &b["for"])?;
     let mut mentions = vec![];
     if let Some(re) = re {
         if re.is_empty()
@@ -147,17 +154,17 @@ pub(super) fn one(s: &mut State, r: &Request) -> Result<Value> {
             return Err(bad("`re` makes a task of a thread as it is"));
         }
         let root = readable(s, r, re)?;
-        require(s, r, channel_of(root), "label")?;
-        if !root["re"].is_null() {
+        require(s, r, &root.channel, "label")?;
+        if let Some(parent) = &root.re {
             return Err(bad(format!(
                 "#{re} is a reply: a task is a thread, so name its root, #{}",
-                str_of(&root["re"])
+                parent
             )));
         }
-        if root["deleted"] == true {
+        if root.deleted {
             return Err(Error::new(400, "message_deleted", "message was deleted"));
         }
-        if root["task"].is_object() {
+        if root.task.is_some() {
             return Err(conflict(
                 "already_a_task",
                 format!("#{re} is a task already"),
@@ -171,15 +178,14 @@ pub(super) fn one(s: &mut State, r: &Request) -> Result<Value> {
             require(s, r, channel, "label")?;
         }
         if let Some(key) = key {
-            let stored = &s.extra["tasks"]["posts"][key];
-            if stored.is_object() {
-                if stored["by"] != r.by {
+            if let Some(stored) = s.extra.tasks.posts.get(key) {
+                if stored.by != r.by {
                     return Err(duplicate());
                 }
-                let original = &stored["original"];
-                let id = str_of(&original["id"]);
+                let original = &stored.original;
+                let id = &original.id;
                 let current = replay(s, r, original)
-                    .filter(|m| channel_of(m) == channel)
+                    .filter(|m| m.channel == channel)
                     .ok_or_else(duplicate)?;
                 let mut answer = json!({"task":current});
                 if let Some(claim) = supplied.and_then(|token| leases::existing(s, id, token)) {
@@ -187,7 +193,7 @@ pub(super) fn one(s: &mut State, r: &Request) -> Result<Value> {
                 }
                 return Ok(answer);
             }
-            if !s.extra["messages"]["posts"][key].is_null() {
+            if !s.extra.messages["posts"][key].is_null() {
                 return Err(duplicate());
             }
         }
@@ -205,13 +211,10 @@ pub(super) fn one(s: &mut State, r: &Request) -> Result<Value> {
                 format!("{subject} would wait for #{}: {why}", deps.join(", #")),
             ));
         }
-        if !b["for"].is_null() && b["for"] != r.actor() {
+        if let Some(target) = assigned.as_deref().filter(|who| *who != r.actor()) {
             return Err(conflict(
                 "task_assigned",
-                format!(
-                    "{subject} would be assigned to {}: {why}",
-                    str_of(&b["for"])
-                ),
+                format!("{subject} would be assigned to {target}: {why}"),
             ));
         }
     }
@@ -229,16 +232,25 @@ pub(super) fn one(s: &mut State, r: &Request) -> Result<Value> {
         }
         id
     };
-    make_task(s, r, &id, &b["for"], &deps, !deps.is_empty() && done);
+    let readied = !deps.is_empty() && done;
+    make_task(s, r, &id, assigned, deps, readied);
     let mut answer = if want_claim {
         leases::claim(s, r, &id)?
     } else {
         json!({"task":s.messages[&id]})
     };
     if let Some(key) = key {
-        s.extra["tasks"]["posts"][key] = json!({"by":r.by,"original":answer["task"]});
-        if answer["task"]["blind"] == true {
-            s.extra["messages"]["posts"][key]["initial"] = answer["task"].clone();
+        let original = &s.messages[&id];
+        s.extra.tasks.posts.insert(
+            key.to_owned(),
+            TaskPost {
+                by: r.by.clone(),
+                original: original.clone(),
+                ..Default::default()
+            },
+        );
+        if original.blind == Some(true) {
+            s.extra.messages["posts"][key]["initial"] = answer["task"].clone();
         }
     }
     if !mentions.is_empty() {
@@ -249,11 +261,11 @@ pub(super) fn one(s: &mut State, r: &Request) -> Result<Value> {
 
 /// A write-only sender gets back its own snapshot. Returning a later edit or
 /// somebody else's claim here would disclose a message outside its read access.
-fn replay<'a>(s: &'a State, r: &Request, original: &'a Value) -> Option<&'a Value> {
-    let current = s.messages.get(str_of(&original["id"]))?;
-    if allowed(s, r, channel_of(current), "read") {
+fn replay<'a>(s: &'a State, r: &Request, original: &'a Message) -> Option<&'a Message> {
+    let current = s.messages.get(&original.id)?;
+    if allowed(s, r, &current.channel, "read") {
         Some(current)
-    } else if original["blind"] == true {
+    } else if original.blind == Some(true) {
         Some(original)
     } else {
         None
@@ -264,7 +276,6 @@ pub(super) fn landed(s: &State, r: &Request, key: &str, digest: Option<&str>) ->
     if digest.is_some_and(|d| d.is_empty() || d.encode_utf16().count() > 64) {
         return Err(bad("request: invalid digest"));
     }
-    let receipt = &s.extra["tasks"]["batches"][key];
     let missing = || {
         Error::new(
             404,
@@ -272,16 +283,16 @@ pub(super) fn landed(s: &State, r: &Request, key: &str, digest: Option<&str>) ->
             format!("no batch of yours has id {key}"),
         )
     };
-    if receipt["by"] != r.by || !receipt.is_object() {
+    let receipt = s.extra.tasks.batches.get(key).ok_or_else(missing)?;
+    if receipt.by != r.by {
         return Err(missing());
     }
-    let tasks: Vec<_> = receipt["original"]
-        .as_array()
-        .into_iter()
-        .flatten()
+    let tasks: Vec<_> = receipt
+        .original
+        .iter()
         .map(|row| replay(s, r, row).ok_or_else(missing))
         .collect::<Result<_>>()?;
-    if digest.is_some_and(|d| receipt["digest"] != d) {
+    if digest.is_some_and(|d| receipt.digest != d) {
         return Err(duplicate());
     }
     Ok(json!({"tasks":tasks}))
@@ -325,11 +336,12 @@ pub(super) fn batch(s: &mut State, r: &Request) -> Result<Value> {
         None => batch::digest(channel, rows),
     };
     if let Some(id) = key
-        && s.extra["tasks"]["batches"][id].is_object()
+        && s.extra.tasks.batches.contains_key(id)
     {
         return landed(s, r, id, Some(&digest)).map_err(|_| duplicate());
     }
     require(s, r, channel, "post")?;
+    let mut assignments = Vec::with_capacity(rows.len());
     for (n, row) in rows.iter().enumerate() {
         check_root(row, true).map_err(|e| batch_error(n, e))?;
         if let Some(v) = row.get("key") {
@@ -343,7 +355,7 @@ pub(super) fn batch(s: &mut State, r: &Request) -> Result<Value> {
         if row["labels"].as_object().is_some_and(|o| !o.is_empty()) {
             require(s, r, channel, "label")?;
         }
-        assignee(r.principal(), &row["for"])?;
+        assignments.push(assignee(r.principal(), &row["for"])?);
     }
     let inside = batch::plan(rows).map_err(invalid_needs)?;
     let mut posts = Vec::with_capacity(rows.len());
@@ -371,7 +383,7 @@ pub(super) fn batch(s: &mut State, r: &Request) -> Result<Value> {
         .collect();
     let mut tasks = Vec::with_capacity(rows.len());
     let mut mentions = vec![];
-    for (n, row) in rows.iter().enumerate() {
+    for (n, assigned) in assignments.into_iter().enumerate() {
         let id = post(s, &posts[n], &mut mentions)?;
         if id != ids[n] {
             return Err(Error::new(
@@ -381,13 +393,28 @@ pub(super) fn batch(s: &mut State, r: &Request) -> Result<Value> {
             ));
         }
         outside[n].extend(inside[n].iter().map(|&j| ids[j].clone()));
-        make_task(s, r, &id, &row["for"], &outside[n], readied[n]);
+        make_task(
+            s,
+            r,
+            &id,
+            assigned,
+            std::mem::take(&mut outside[n]),
+            readied[n],
+        );
         tasks.push(s.messages[&id].clone());
     }
-    if let Some(key) = key {
-        s.extra["tasks"]["batches"][key] = json!({"by":r.by,"digest":digest,"original":tasks});
-    }
     let mut answer = json!({"tasks":tasks});
+    if let Some(key) = key {
+        s.extra.tasks.batches.insert(
+            key.to_owned(),
+            TaskBatch {
+                by: r.by.clone(),
+                digest,
+                original: tasks,
+                ..Default::default()
+            },
+        );
+    }
     if !mentions.is_empty() {
         answer["mentions"] = json!(mentions);
     }

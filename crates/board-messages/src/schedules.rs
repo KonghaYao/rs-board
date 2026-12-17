@@ -35,7 +35,7 @@ fn duration(v: &Value) -> Result<i64> {
     Ok(value)
 }
 fn advance(s: &mut State, events: u64) -> u64 {
-    let seq = &mut s.extra["messages"]["scheduleSeq"];
+    let seq = &mut s.extra.messages["scheduleSeq"];
     let next = seq.as_u64().unwrap_or_default() + events;
     *seq = json!(next);
     next
@@ -80,25 +80,25 @@ pub(crate) fn create(s: &mut State, r: &Request) -> Result<Value> {
         })
         .transpose()?;
     if let Some(id) = b["re"].as_str()
-        && read(s, r, id)?["deleted"] == true
+        && read(s, r, id)?.deleted
     {
         return Err(hidden(id));
     }
     let (m, names) = writes::prepare(s, r, false, false)?;
     let number = advance(s, 1);
     let id = format!("s{number}");
-    let view = json!({"id":id,"channel":m["channel"],"re":m["re"],"text":m["text"],"labels":m["labels"],
-        "noSync":m["noSync"],"attachments":m["attachments"],"first":stamp(first),"every":every,
+    let view = json!({"id":id,"channel":m.channel,"re":m.re,"text":m.text,"labels":m.labels,
+        "noSync":m.no_sync,"attachments":m.attachments,"first":stamp(first),"every":every,
         "until":until.map(stamp),"times":times,"sent":0,"next":stamp(first),"last":null,
         "state":"pending","canceled":null,"by":r.by,"author":writes::author(s,r),"createdAt":now()});
-    let data = &mut s.extra["messages"];
+    let data = &mut s.extra.messages;
     data["schedules"][&id] =
-        json!({"view":view,"admin":r.admin,"scope":r.headers["x-board-can"],"blind":m["blind"]});
+        json!({"view":view,"admin":r.admin,"scope":r.headers["x-board-can"],"blind":m.blind});
     Ok(answer(json!({"schedule":view}), names))
 }
 
 fn all(s: &State) -> impl Iterator<Item = &Value> {
-    s.extra["messages"]["schedules"]
+    s.extra.messages["schedules"]
         .as_object()
         .into_iter()
         .flat_map(|obj| obj.values())
@@ -123,7 +123,7 @@ pub(crate) fn for_thread<'a>(s: &'a State, root: &str) -> Vec<&'a Value> {
 fn owner(s: &State, r: &Request, record: &Value) -> bool {
     let v = &record["view"];
     let ch = string(&v["channel"]);
-    owned(r, &v["by"])
+    owned(r, string(&v["by"]["principal"]), string(&v["by"]["actor"]))
         && allowed(s, r, ch, "post")
         && (record["blind"] == true || allowed(s, r, ch, "read"))
 }
@@ -131,7 +131,7 @@ pub(crate) fn list(s: &State, r: &Request) -> Result<Value> {
     let include_all = flag(r, "all")?;
     let root = r
         .q("re")
-        .map(|id| read(s, r, id).map(root_id))
+        .map(|id| read(s, r, id).map(Message::root_id))
         .transpose()?;
     let views = all(s)
         .filter_map(|record| {
@@ -161,13 +161,13 @@ pub(crate) fn list(s: &State, r: &Request) -> Result<Value> {
         .collect();
     Ok(json!({"schedules":ordered(views)}))
 }
-pub(crate) fn end(v: &mut Value, by: &Value, reason: &str) {
+pub(crate) fn end(v: &mut Value, by: &By, reason: &str) {
     v["next"] = Value::Null;
     v["state"] = json!("canceled");
     v["canceled"] = json!({"by":by,"reason":reason});
 }
 pub(crate) fn cancel(s: &mut State, r: &Request, id: &str) -> Result<Value> {
-    let record = &s.extra["messages"]["schedules"][id];
+    let record = &s.extra.messages["schedules"][id];
     let ch = string(&record["view"]["channel"]);
     if record.is_null() || !owner(s, r, record) && !allowed(s, r, ch, "read") {
         return Err(Error::new(
@@ -179,7 +179,7 @@ pub(crate) fn cancel(s: &mut State, r: &Request, id: &str) -> Result<Value> {
     if !owner(s, r, record) {
         require(s, r, ch, "manage")?;
     }
-    let v = &mut s.extra["messages"]["schedules"][id]["view"];
+    let v = &mut s.extra.messages["schedules"][id]["view"];
     let canceled = v["state"] == "pending";
     if canceled {
         end(v, &r.by, "canceled")
@@ -192,7 +192,7 @@ pub(crate) fn cancel(s: &mut State, r: &Request, id: &str) -> Result<Value> {
 }
 
 pub(crate) fn rename(s: &mut State, from: &str, to: &str) {
-    if let Some(schedules) = s.extra["messages"]["schedules"].as_object_mut() {
+    if let Some(schedules) = s.extra.messages["schedules"].as_object_mut() {
         for record in schedules.values_mut() {
             let v = &mut record["view"];
             if v["channel"] == from && !v["re"].is_null() {
@@ -201,9 +201,9 @@ pub(crate) fn rename(s: &mut State, from: &str, to: &str) {
         }
     }
 }
-pub(crate) fn drop_thread(s: &mut State, id: &str, by: &Value) {
+pub(crate) fn drop_thread(s: &mut State, id: &str, by: &By) {
     let mut canceled = 0;
-    if let Some(schedules) = s.extra["messages"]["schedules"].as_object_mut() {
+    if let Some(schedules) = s.extra.messages["schedules"].as_object_mut() {
         for record in schedules.values_mut() {
             let v = &mut record["view"];
             if v["re"] == id && v["state"] == "pending" {
@@ -222,7 +222,7 @@ fn fire(s: &mut State, record: &Value, at: i64, now: i64) {
     let n = view["sent"].as_u64().unwrap_or_default();
     let id = string(&view["id"]);
     let mut send = Request::new("POST", "/messages");
-    send.by = view["by"].clone();
+    let creator = decode::<By>(view["by"].clone());
     send.admin = record["admin"] == true;
     if !record["scope"].is_null() {
         send.headers["x-board-can"] = record["scope"].clone()
@@ -235,13 +235,16 @@ fn fire(s: &mut State, record: &Value, at: i64, now: i64) {
         "re"
     };
     send.body[target] = view[target].clone();
-    let sent = writes::create(s, &send, None, Some(json!({"id":id,"n":n})));
+    let sent = creator.and_then(|by| {
+        send.by = by;
+        writes::deliver(s, &send, None, Some(json!({"id":id,"n":n})))
+    });
     advance(s, 1);
-    let v = &mut s.extra["messages"]["schedules"][id]["view"];
+    let v = &mut s.extra.messages["schedules"][id]["view"];
     match sent {
-        Ok(posted) => {
+        Ok((posted, _)) => {
             v["sent"] = json!(n + 1);
-            v["last"] = posted["message"]["id"].clone();
+            v["last"] = json!(posted.id);
             let next = view["every"]
                 .as_i64()
                 .filter(|_| view["times"].as_u64().is_none_or(|max| n + 1 < max))
@@ -261,11 +264,7 @@ fn fire(s: &mut State, record: &Value, at: i64, now: i64) {
                 403 | 404 => "revoked",
                 _ => "dropped",
             };
-            end(
-                v,
-                &json!({"actor":"board:schedule","principal":"board:schedule","profile":null}),
-                reason,
-            );
+            end(v, &By::new("board:schedule", None), reason);
         }
     }
 }

@@ -1,7 +1,7 @@
 //! Board sync registry, inbound events, import and delivery records. Provider credentials
 //! are resolved at the transport boundary and never added to a persisted event or job.
 use board_access::allowed;
-use board_core::{Error, Request, Result, State};
+use board_core::{Actor, Attachment, By, Error, Event, EventKind, Message, Request, Result, State};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
@@ -60,20 +60,18 @@ fn key_of(location: &str) -> &str {
 fn is_thread(location: &str) -> bool {
     location.matches(':').count() > 1
 }
-fn may(s: &State, r: &Request, message: &Value, permission: &str) -> bool {
-    message["channel"]
-        .as_str()
-        .is_some_and(|ch| allowed(s, r, ch, permission))
+fn may(s: &State, r: &Request, message: &Message, permission: &str) -> bool {
+    allowed(s, r, &message.channel, permission)
 }
 
 pub(crate) fn config(s: &State) -> Value {
     std::env::var("BOARD_SYNC_PROVIDERS")
         .ok()
         .and_then(|v| serde_json::from_str(&v).ok())
-        .unwrap_or_else(|| s.extra["providers"].clone())
+        .unwrap_or_else(|| s.extra.providers.clone())
 }
 fn registration<'a>(s: &'a State, owner: &str, key: &str) -> Option<&'a str> {
-    s.extra["sync"]["registrations"][owner]
+    s.extra.sync["registrations"][owner]
         .as_array()?
         .iter()
         .find(|e| e["key"] == key)?["platform"]
@@ -140,7 +138,7 @@ pub fn entries(s: &State) -> Value {
             json!({"key":key,"platform":options["platform"].as_str().unwrap_or(key)}),
         );
     }
-    for (owner, registrations) in s.extra["sync"]["registrations"]
+    for (owner, registrations) in s.extra.sync["registrations"]
         .as_object()
         .into_iter()
         .flatten()
