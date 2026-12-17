@@ -2,9 +2,10 @@ import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { existsSync } from 'node:fs'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm } from 'node:fs/promises'
 import { createServer } from 'node:net'
 import { delimiter, join, resolve } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import test from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { apply, inject } from '../index.js'
@@ -76,6 +77,30 @@ test('a configured BOARD_URL never starts a local server, even when unreachable'
     await assert.rejects(service.read({ view: 'me' }), /BOARD_URL/)
     assert.ok(!existsSync(join(env.HOME, 'board')))
   } finally {
+    await service.dispose()
+  }
+})
+
+test('parallel reads wait for credentials while SQLite startup is blocked', real, async (t) => {
+  if (!(await portAvailable())) return t.skip('Port 4100 in use')
+  const env = await sandbox(t)
+  const dir = join(env.DSH_HOME, 'board')
+  await mkdir(dir)
+  const db = new DatabaseSync(join(dir, 'local.db'))
+  const service = createBoardService({}, env)
+  try {
+    // Hold the real server between bind() and identity.save(). A TCP-only
+    // readiness check sends all eight reads without a token in this window.
+    db.exec('BEGIN EXCLUSIVE')
+    const reads = Promise.allSettled(Array.from({ length: 8 }, () => service.read({ view: 'threads' })))
+    await delay(300)
+    db.exec('ROLLBACK')
+    for (const result of await reads) {
+      if (result.status === 'rejected') throw result.reason
+      assert.deepEqual(result.value.threads, [])
+    }
+  } finally {
+    db.close()
     await service.dispose()
   }
 })
