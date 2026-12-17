@@ -125,7 +125,8 @@ impl Drop for LocalToken {
         let _ = fs::remove_file(&self.0);
     }
 }
-fn profile_name(input: &str) -> Result<String> {
+/// Resolve a profile header to its canonical board identity.
+pub fn profile_name(input: &str) -> Result<String> {
     static PROFILE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?i)^[a-z][a-z0-9-]*(?:/[a-z0-9](?:[a-z0-9_-]*[a-z0-9])?)*$").unwrap()
     });

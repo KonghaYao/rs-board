@@ -1,6 +1,6 @@
 use super::*;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
-use board_core::Attachment;
+use board_core::{Attachment, By};
 use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 
 pub fn avatar(name: &str) -> Result<Response> {
@@ -43,15 +43,54 @@ pub fn metadata<'a>(s: &'a State, r: &Request) -> Result<&'a Attachment> {
     }
     Ok(meta)
 }
+
+impl Board {
+    /// Store 1 byte to 4 MiB as `by` without opening a socket. Pass the
+    /// original file name. Percent signs in the name are literal.
+    pub async fn upload(
+        &self,
+        by: &By,
+        name: &str,
+        media_type: &str,
+        data: Vec<u8>,
+    ) -> Result<Attachment> {
+        let r = Request {
+            by: by.clone(),
+            ..Request::new("POST", "/attachments")
+        };
+        let meta = prepare(name, media_type, data.len())?;
+        write_attachment(self.clone(), r, meta, data.into()).await
+    }
+
+    /// Read bytes as `by`. Missing files and files outside the caller's
+    /// grants both return `attachment_not_found`.
+    pub async fn download(&self, by: &By, id: &str) -> Result<Vec<u8>> {
+        let mut r = Request::new("GET", "/attachments/");
+        r.by = by.clone();
+        r.path.push_str(id);
+        let (data, _) = read_attachment(self.clone(), r).await?;
+        Ok(data)
+    }
+}
+
 pub async fn upload(board: Board, r: Request, data: Bytes) -> Result<Response> {
-    if data.is_empty() {
+    let name = percent_decode_str(r.headers["x-board-filename"].as_str().unwrap_or("file"))
+        .decode_utf8_lossy();
+    let media_type = r.headers["content-type"]
+        .as_str()
+        .unwrap_or("application/octet-stream");
+    let meta = prepare(&name, media_type, data.len())?;
+    let attachment = write_attachment(board, r, meta, data).await?;
+    Ok((StatusCode::CREATED, Json(json!({"attachment":attachment}))).into_response())
+}
+
+fn prepare(raw: &str, media_type: &str, size: usize) -> Result<Attachment> {
+    if size == 0 {
         return Err(bad("the file is empty"));
     }
-    if data.len() > 4 * 1024 * 1024 {
+    if size > 4 * 1024 * 1024 {
         return Err(Error::new(413, "too_large", "attachments are at most 4 MB"));
     }
-    let raw = percent_decode_str(r.headers["x-board-filename"].as_str().unwrap_or("file"))
-        .decode_utf8_lossy();
     let file = raw
         .rsplit(['/', '\\'])
         .next()
@@ -71,9 +110,7 @@ pub async fn upload(board: Board, r: Request, data: Bytes) -> Result<Response> {
             format!("invalid attachment name: {name}"),
         ));
     }
-    let kind = r.headers["content-type"]
-        .as_str()
-        .unwrap_or("application/octet-stream")
+    let kind = media_type
         .split(';')
         .next()
         .unwrap_or_default()
@@ -85,14 +122,22 @@ pub async fn upload(board: Board, r: Request, data: Bytes) -> Result<Response> {
             break id;
         }
     };
-    let meta = Attachment {
+    Ok(Attachment {
         id,
         name: if name.is_empty() { "file".into() } else { name },
         media_type: kind,
-        size: data.len() as u64,
+        size: size as u64,
         ..Default::default()
-    };
-    let out = spawn_blocking(move || {
+    })
+}
+
+async fn write_attachment(
+    board: Board,
+    r: Request,
+    meta: Attachment,
+    data: Bytes,
+) -> Result<Attachment> {
+    spawn_blocking(move || {
         let ok = board.store.transaction(|s| {
             Ok(board_access::summary(s, &r)
                 .as_object()
@@ -111,23 +156,26 @@ pub async fn upload(board: Board, r: Request, data: Bytes) -> Result<Response> {
         board.store.put(&meta.id, &data)?;
         board.store.transaction(|s| {
             s.extra.uploaded_by[&meta.id] = json!(r.principal());
-            let response = json!({"attachment":meta});
-            s.attachments.insert(meta.id.clone(), meta);
-            Ok(response)
+            s.attachments.insert(meta.id.clone(), meta.clone());
+            Ok(meta)
         })
     })
     .await
-    .map_err(internal)??;
-    Ok((StatusCode::CREATED, Json(out)).into_response())
+    .map_err(internal)?
 }
-pub async fn download(board: Board, r: Request) -> Result<Response> {
-    let (data, meta) = spawn_blocking(move || -> Result<_> {
+
+async fn read_attachment(board: Board, r: Request) -> Result<(Vec<u8>, Attachment)> {
+    spawn_blocking(move || {
         let meta = board.transaction(&r, |s| metadata(s, &r).cloned())?;
         let bytes = board.store.get(&meta.id)?;
         Ok((bytes, meta))
     })
     .await
-    .map_err(internal)??;
+    .map_err(internal)?
+}
+
+pub async fn download(board: Board, r: Request) -> Result<Response> {
+    let (data, meta) = read_attachment(board, r).await?;
     let name = utf8_percent_encode(&meta.name, NON_ALPHANUMERIC);
     Ok((
         [

@@ -15,7 +15,7 @@ const HOST: &str = "127.0.0.1:4747";
 const COOKIE: &str = "board-session=first";
 type Calls = Arc<Mutex<Vec<Value>>>;
 
-async fn board() -> (Router, Calls) {
+async fn backend() -> (String, Calls) {
     let calls = Calls::default();
     let seen = calls.clone();
     let service=Router::new().fallback(move|request:Request|{
@@ -48,6 +48,11 @@ async fn board() -> (Router, Calls) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}/api/board", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, service).await.unwrap() });
+    (base, calls)
+}
+
+async fn board() -> (Router, Calls) {
+    let (base, calls) = backend().await;
     let app = router_with_tailnet(
         base,
         Some("local-key".into()),
@@ -246,4 +251,124 @@ async fn only_the_claiming_session_can_use_the_proof() {
     );
     let (_, html) = page(&app).await;
     assert!(!html.contains("task-complete"));
+}
+
+#[tokio::test]
+async fn inspector_routes_preserve_the_host_fallback_and_prefix() {
+    let (base, calls) = backend().await;
+    let app = Router::new()
+        .route("/health", axum::routing::get(|| async { "healthy" }))
+        .fallback(|| async { StatusCode::IM_A_TEAPOT })
+        .merge(board_inspector::routes(
+            base,
+            Some("app-key".into()),
+            "/team/board/".into(),
+            Some("editor".into()),
+        ));
+    assert_eq!(body(get(&app, "/health", HOST, &[]).await).await, "healthy");
+    for path in [
+        "/",
+        "/team",
+        "/team/boardwalk",
+        "/app.js",
+        "/action",
+        "/board/me",
+    ] {
+        assert_eq!(
+            get(&app, path, HOST, &[]).await.status(),
+            StatusCode::IM_A_TEAPOT,
+            "{path}"
+        );
+    }
+    assert!(calls.lock().unwrap().is_empty());
+    for path in [
+        "/team/board",
+        "/team/board/",
+        "/team/board/activity?thread=2",
+    ] {
+        let res = get(&app, path, HOST, &[]).await;
+        assert_eq!(res.status(), StatusCode::OK, "{path}");
+        assert!(
+            res.headers()["set-cookie"]
+                .to_str()
+                .unwrap()
+                .contains("Path=/team/board")
+        );
+        let html = body(res).await;
+        assert!(html.contains(r#"src="/team/board/app.js?"#));
+        assert!(!html.contains("app-key"));
+        assert!(html.contains("Who are you posting as?"));
+    }
+    let visitor = get(
+        &app,
+        "/team/board/activity?thread=2",
+        HOST,
+        &[("cookie", "board-profile=dmlzaXRvcg")],
+    )
+    .await;
+    assert!(body(visitor).await.contains("<strong>ship</strong>"));
+    let redirect = get(&app, "/team/board/t/2", HOST, &[]).await;
+    assert_eq!(
+        redirect.headers()["location"],
+        "/team/board/activity?thread=2"
+    );
+    let script = get(&app, "/team/board/app.js", HOST, &[]).await;
+    assert_eq!(script.status(), StatusCode::OK);
+    assert!(
+        script.headers()["content-type"]
+            .to_str()
+            .unwrap()
+            .contains("javascript")
+    );
+    let sent = calls.lock().unwrap();
+    assert!(
+        sent.iter()
+            .any(|req| req["path"] == "/messages/2" && req["profile"] == "visitor")
+    );
+    assert!(sent.iter().any(|req| req["profile"] == "editor"));
+    assert!(sent.iter().all(|req| req["credential"] == "Bearer app-key"));
+}
+
+#[tokio::test]
+async fn scoped_and_fallback_inspectors_use_the_same_proxy_and_write_rules() {
+    let (base, calls) = backend().await;
+    for make in [board_inspector::routes, board_inspector::mount] {
+        let app = make(base.clone(), Some("app-key".into()), "/ui".into(), None);
+        let before = calls.lock().unwrap().len();
+        let cross_site = get(
+            &app,
+            "/ui/board/me",
+            HOST,
+            &[
+                ("x-inspect-token", "page"),
+                ("sec-fetch-site", "cross-site"),
+            ],
+        )
+        .await;
+        assert_eq!(cross_site.status(), StatusCode::FORBIDDEN);
+        let missing = get(&app, "/ui/board/me", HOST, &[]).await;
+        assert_eq!(missing.status(), StatusCode::FORBIDDEN);
+        let wrong_origin = Request::builder()
+            .uri("/ui/action")
+            .method("POST")
+            .header("host", HOST)
+            .header("origin", "https://other.test")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(wrong_origin).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(calls.lock().unwrap().len(), before);
+        let allowed = get(
+            &app,
+            "/ui/board/me?text=test",
+            HOST,
+            &[("x-inspect-token", "page")],
+        )
+        .await;
+        assert_eq!(allowed.status(), StatusCode::OK);
+        let sent = calls.lock().unwrap();
+        assert_eq!(sent.last().unwrap()["query"], "text=test");
+    }
 }

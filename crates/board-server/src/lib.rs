@@ -11,13 +11,18 @@ use axum::{
 use board_core::{Error, Request, Result, State, VERSION};
 use board_store::Store;
 use identity::Identity;
+pub use identity::profile_name;
 use serde_json::{Value, json};
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
 };
-use tokio::{net::TcpListener, sync::Notify, task::spawn_blocking};
+use tokio::{
+    net::TcpListener,
+    sync::{Notify, oneshot},
+    task::{JoinHandle, spawn_blocking},
+};
 mod files;
 mod identity;
 mod watch;
@@ -57,6 +62,37 @@ pub struct Board {
     url: String,
     expires: String,
 }
+
+/// Owns a background loop on the caller's Tokio runtime.
+///
+/// Dropping the handle asks the worker to stop. Call [`Worker::shutdown`]
+/// to wait until any current database operation or delivery has finished.
+#[must_use = "keep the worker alive while the board is serving requests"]
+pub struct Worker {
+    stop: Option<oneshot::Sender<()>>,
+    task: JoinHandle<()>,
+}
+
+impl Worker {
+    fn stop(&mut self) {
+        if let Some(signal) = self.stop.take() {
+            let _ = signal.send(());
+        }
+    }
+
+    /// Stop scheduling work, then wait for the active iteration to finish.
+    pub async fn shutdown(mut self) -> Result<()> {
+        self.stop();
+        (&mut self.task).await.map_err(internal)
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 fn internal(e: impl std::fmt::Display) -> Error {
     Error::new(500, "internal_error", e.to_string())
 }
@@ -75,9 +111,29 @@ impl Board {
     pub fn memory() -> Self {
         Self::new(Store::memory())
     }
-    pub fn sqlite(dir: impl AsRef<std::path::Path>) -> Result<Self> {
+    /// Open a local database synchronously. In a Tokio application, use
+    /// [`Self::open_sqlite`] to run startup and any migration off the executor.
+    pub fn sqlite(dir: impl AsRef<Path>) -> Result<Self> {
         Ok(Self::new(Store::sqlite(dir)?))
     }
+
+    /// Open or create a local board on Tokio's blocking pool.
+    pub async fn open_sqlite(dir: impl AsRef<Path>) -> Result<Self> {
+        let dir = dir.as_ref().to_owned();
+        spawn_blocking(move || Self::sqlite(dir))
+            .await
+            .map_err(internal)?
+    }
+
+    /// Connect to PostgreSQL without running its synchronous client on the
+    /// application's async executor. Use [`Self::request`] for subsequent calls.
+    pub async fn open_postgres(url: impl Into<String>) -> Result<Self> {
+        let url = url.into();
+        spawn_blocking(move || Store::postgres(&url).map(Self::new))
+            .await
+            .map_err(internal)?
+    }
+
     fn route(&self, s: &mut State, r: &Request) -> Result<Value> {
         let path = r.path.as_str();
         if path == "/" && r.method == "GET" {
@@ -133,6 +189,8 @@ impl Board {
         }
         Ok(result)
     }
+    /// Execute one command synchronously on a blocking thread.
+    /// Use [`Self::request`] in an async application, including for long polls.
     pub fn execute(&self, r: &Request) -> Result<Value> {
         // Read the installation and thread references first. Binary transfers
         // and provider API calls must not hold a database transaction open.
@@ -228,8 +286,36 @@ impl Board {
         self.request(Request::new("GET", &format!("/messages/{id}")).as_user("board:client", None))
             .await
     }
+
+    /// Start scheduled posts, task deadlines and sync delivery on this Tokio
+    /// runtime. Keep one worker for a board and share the board's clones.
+    pub fn start_background(&self) -> Worker {
+        let board = self.clone();
+        let (stop, stopped) = oneshot::channel();
+        let task = tokio::spawn(async move { board.background(stopped).await });
+        Worker {
+            stop: Some(stop),
+            task,
+        }
+    }
+
+    /// Run the background loop until this future is dropped. Use
+    /// [`Self::start_background`] for an owned handle with explicit shutdown.
     pub async fn run_background(&self) {
+        self.background(std::future::pending::<()>()).await;
+    }
+
+    async fn background(&self, stopped: impl Future) {
+        tokio::pin!(stopped);
+        let mut timer = tokio::time::interval(Duration::from_millis(500));
         loop {
+            // A blocking delivery already underway must still settle its lease.
+            // Check the signal before starting the next iteration.
+            tokio::select! {
+                biased;
+                _ = &mut stopped => return,
+                _ = timer.tick() => {}
+            }
             let db = self.store.clone();
             let changed = self.changed.clone();
             let task = spawn_blocking(move || -> Result<()> {
@@ -257,7 +343,7 @@ impl Board {
                 Ok(Err(e)) => eprintln!("board: {e}"),
                 Err(e) => eprintln!("board: {e}"),
             }
-            tokio::time::sleep(Duration::from_millis(500)).await;
+            timer.reset();
         }
     }
 }
@@ -491,20 +577,13 @@ pub async fn serve(options: Options) -> anyhow::Result<()> {
     };
     let origin = format!("http://{host}");
     let url = format!("{origin}/api/board");
-    let memory = options.memory;
-    let database = options.database_url.clone();
-    let dir = options.dir.clone();
-    let store = spawn_blocking(move || {
-        if memory {
-            Ok(Store::memory())
-        } else if let Some(pg) = database {
-            Store::postgres(&pg)
-        } else {
-            Store::sqlite(dir)
-        }
-    })
-    .await??;
-    let mut board = Board::new(store);
+    let mut board = if options.memory {
+        Board::memory()
+    } else if let Some(pg) = options.database_url {
+        Board::open_postgres(pg).await?
+    } else {
+        Board::open_sqlite(&options.dir).await?
+    };
     let identity = Arc::new(Identity::issue(&url, &identity::local_handle()));
     let _saved = identity.save()?;
     board.url = url.clone();
@@ -527,7 +606,7 @@ pub async fn serve(options: Options) -> anyhow::Result<()> {
     } else {
         router
     };
-    let worker = tokio::spawn(async move { board.run_background().await });
+    let worker = board.start_background();
     println!(
         "serving a local board at {url} as local:user:{}, its log in {}  (Ctrl-C to stop)",
         identity.handle,
@@ -546,10 +625,12 @@ pub async fn serve(options: Options) -> anyhow::Result<()> {
             launch(&origin)
         }
     }
-    tokio::select! {result=axum::serve(listener,router).into_future()=>result?,_=stop()=>{}}
-    worker.abort();
-    let _ = worker.await;
-    Ok(())
+    let result = tokio::select! {
+        result = axum::serve(listener, router).into_future() => result,
+        _ = stop() => Ok(()),
+    };
+    worker.shutdown().await?;
+    Ok(result?)
 }
 #[cfg(feature = "inspector")]
 pub async fn inspect(
@@ -634,4 +715,31 @@ fn mount(
         .route("/api/board/", any(api))
         .layer(DefaultBodyLimit::max(8 * 1024 * 1024))
         .with_state(app)
+}
+
+#[cfg(test)]
+mod worker_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn canceled_host_releases_its_background_worker() {
+        let board = Board::memory();
+        let released = Arc::downgrade(&board.changed);
+        let (ready, started) = oneshot::channel();
+        let host = tokio::spawn(async move {
+            let _worker = board.start_background();
+            ready.send(()).unwrap();
+            std::future::pending::<()>().await;
+        });
+        started.await.unwrap();
+        host.abort();
+        assert!(host.await.unwrap_err().is_cancelled());
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while released.upgrade().is_some() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the dropped handle should stop the worker and release the board");
+    }
 }

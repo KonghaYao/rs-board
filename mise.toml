@@ -7,11 +7,15 @@ run = "cargo fmt --all -- --check"
 
 [tasks.lint]
 description = "Check all Rust packages, examples and tests"
-run = "cargo clippy --locked --workspace --all-targets -- -D warnings"
+run = "cargo clippy --locked --workspace --all-targets --all-features -- -D warnings"
 
 [tasks.test]
 description = "Run unit, integration and documentation tests"
-run = "cargo test --locked --workspace"
+run = "cargo test --locked --workspace --all-features"
+
+[tasks.consumer]
+description = "Run a standalone Cargo app outside the workspace"
+run = "python scripts/check_consumer.py"
 
 [tasks.ci]
 description = "Run the native CI suite"
@@ -19,6 +23,9 @@ run = [
   { task = "fmt" },
   { task = "lint" },
   { task = "test" },
+  "cargo check --locked -p rs-board --no-default-features",
+  "cargo check --locked -p rs-board",
+  "cargo check --locked -p rs-board --features local",
   "cargo check --locked -p board-cli --lib --no-default-features",
   "cargo check --locked -p board-server --no-default-features",
 ]

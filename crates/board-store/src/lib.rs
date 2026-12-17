@@ -165,7 +165,18 @@ impl Store {
     /// Use from a blocking thread, as for SQLite.
     pub fn postgres(url: &str) -> Result<Self> {
         let mut db = Client::connect(url, NoTls).map_err(io)?;
-        db.batch_execute(POSTGRES).map_err(io)?;
+        // Two applications may connect to an empty schema together. Even
+        // CREATE TABLE IF NOT EXISTS can race on the catalog's type name.
+        // Serialize only schema setup, releasing the lock at transaction end.
+        let mut setup = db.transaction().map_err(io)?;
+        setup
+            .query_one(
+                "SELECT pg_advisory_xact_lock(hashtext('rs-board:setup'), hashtext(current_schema()))",
+                &[],
+            )
+            .map_err(io)?;
+        setup.batch_execute(POSTGRES).map_err(io)?;
+        setup.commit().map_err(io)?;
         Ok(Self::from_backend(Backend::Pg {
             db: Some(db),
             revision: -1,

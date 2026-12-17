@@ -1,9 +1,10 @@
 [workspace]
 members = ["crates/*"]
+default-members = [".", "crates/*"]
 resolver = "3"
 
 [workspace.package]
-version = "0.87.0"
+version = "0.90.0"
 edition = "2024"
 license = "Apache-2.0"
 
@@ -38,3 +39,45 @@ debug = 0
 debug = 0
 [profile.release]
 strip = "symbols"
+
+[package]
+name = "rs-board"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Typed Rust SDK for remote and embedded Board applications"
+repository = "https://github.com/KonghaYao/rs-board"
+publish = false
+
+[features]
+default = ["client"]
+client = ["dep:board-client", "dep:futures-util", "dep:async-stream", "dep:anyhow", "dep:serde", "dep:serde_json", "dep:percent-encoding", "dep:url"]
+local = ["client", "dep:board-server", "dep:board-store"]
+inspector = ["local", "board-server/inspector", "dep:board-inspector"]
+
+[dependencies]
+board-core = { path = "crates/board-core" }
+futures-util = { workspace = true, optional = true }
+async-stream = { version = "0.3", optional = true }
+board-client = { path = "crates/board-client", optional = true }
+board-server = { path = "crates/board-server", optional = true, default-features = false }
+board-store = { path = "crates/board-store", optional = true }
+board-inspector = { path = "crates/board-inspector", optional = true }
+anyhow = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+percent-encoding = { workspace = true, optional = true }
+url = { workspace = true, optional = true }
+
+[dev-dependencies]
+tokio.workspace = true
+axum.workspace = true
+tempfile.workspace = true
+
+[[example]]
+name = "worker"
+required-features = ["client"]
+
+[[example]]
+name = "host"
+required-features = ["inspector"]
