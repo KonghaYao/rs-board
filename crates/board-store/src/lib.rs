@@ -2,6 +2,7 @@
 //! The event log is append-only. Values handed to a failed transaction never become visible.
 mod legacy;
 use board_core::{Error, Event, Result, State};
+#[cfg(feature = "postgres")]
 use postgres::{Client, NoTls, types::Json};
 use rusqlite::{Connection, TransactionBehavior, params};
 use serde_json::Value;
@@ -22,6 +23,7 @@ enum Backend {
         files: PathBuf,
         revision: i64,
     },
+    #[cfg(feature = "postgres")]
     Pg {
         db: Option<Client>,
         revision: i64,
@@ -29,6 +31,7 @@ enum Backend {
 }
 // postgres::Client owns its own runtime. A final handle can be dropped by
 // an async HTTP worker, so finish the connection on a blocking thread.
+#[cfg(feature = "postgres")]
 impl Drop for Backend {
     fn drop(&mut self) {
         if let Self::Pg { db, .. } = self
@@ -52,6 +55,7 @@ CREATE TABLE IF NOT EXISTS board_state (id INTEGER PRIMARY KEY, revision INTEGER
 CREATE TABLE IF NOT EXISTS board_events (seq INTEGER PRIMARY KEY, body BLOB NOT NULL);
 INSERT OR IGNORE INTO board_state VALUES (1,0,x'7b7d');
 "#;
+#[cfg(feature = "postgres")]
 const POSTGRES: &str = r#"
 CREATE TABLE IF NOT EXISTS board_state (id INT PRIMARY KEY, revision BIGINT NOT NULL, body JSONB NOT NULL);
 CREATE TABLE IF NOT EXISTS board_events (seq BIGINT PRIMARY KEY, body JSONB NOT NULL);
@@ -163,9 +167,21 @@ impl Store {
         }))
     }
     /// Use from a blocking thread, as for SQLite.
+    #[cfg(feature = "postgres")]
     pub fn postgres(url: &str) -> Result<Self> {
         let mut db = Client::connect(url, NoTls).map_err(io)?;
-        db.batch_execute(POSTGRES).map_err(io)?;
+        // Two applications may connect to an empty schema together. Even
+        // CREATE TABLE IF NOT EXISTS can race on the catalog's type name.
+        // Serialize only schema setup, releasing the lock at transaction end.
+        let mut setup = db.transaction().map_err(io)?;
+        setup
+            .query_one(
+                "SELECT pg_advisory_xact_lock(hashtext('rs-board:setup'), hashtext(current_schema()))",
+                &[],
+            )
+            .map_err(io)?;
+        setup.batch_execute(POSTGRES).map_err(io)?;
+        setup.commit().map_err(io)?;
         Ok(Self::from_backend(Backend::Pg {
             db: Some(db),
             revision: -1,
@@ -210,6 +226,7 @@ impl Store {
                     Ok(())
                 })
             }
+            #[cfg(feature = "postgres")]
             Backend::Pg { db, revision } => {
                 let mut tx = db.as_mut().unwrap().transaction().map_err(io)?;
                 let current: i64 = tx
@@ -267,6 +284,7 @@ impl Store {
                 std::fs::create_dir_all(&files).map_err(io)?;
                 std::fs::write(files.join(key), bytes).map_err(io)?;
             }
+            #[cfg(feature = "postgres")]
             Backend::Pg { db, .. } => {
                 db.as_mut()
                     .unwrap()
@@ -281,6 +299,7 @@ impl Store {
         let bytes = match &mut db.backend {
             Backend::Memory(files) => files.get(key).cloned(),
             Backend::Sqlite { files, .. } => std::fs::read(files.join(key)).ok(),
+            #[cfg(feature = "postgres")]
             Backend::Pg { db, .. } => db
                 .as_mut()
                 .unwrap()

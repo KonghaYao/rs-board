@@ -5,10 +5,10 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-p256 = {version="0.13", features=["ecdsa"]}
+ring.workspace = true
 async-stream = "0.3"
 board-core = { path = "../board-core" }
-board-store = { path = "../board-store" }
+board-store = { path = "../board-store", default-features = false }
 board-messages = { path = "../board-messages" }
 board-tasks = { path = "../board-tasks" }
 board-access = { path = "../board-access" }
@@ -24,15 +24,17 @@ sha2.workspace = true
 regex.workspace = true
 hex.workspace = true
 url.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["rt", "macros", "sync", "time", "net", "signal"] }
 axum.workspace = true
 anyhow.workspace = true
 percent-encoding.workspace = true
 futures-util.workspace = true
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread"] }
 tempfile.workspace = true
 
 [features]
-default = ["inspector"]
+default = ["inspector", "postgres"]
 inspector = ["dep:board-inspector"]
+postgres = ["board-store/postgres"]

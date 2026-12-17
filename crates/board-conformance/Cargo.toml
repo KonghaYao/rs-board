@@ -8,8 +8,11 @@ license.workspace = true
 board-client = { path = "../board-client" }
 anyhow.workspace = true
 reqwest.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["macros", "time"] }
 serde_json.workspace = true
 chrono.workspace = true
 uuid.workspace = true
 url.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt"] }

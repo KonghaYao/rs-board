@@ -81,6 +81,9 @@ jobs:
             echo "$RUNNER_TEMP/python-bin" >> "$GITHUB_PATH"
           fi
       - run: mise run ci
+      - name: Exercise the SDK from a standalone Cargo application
+        if: matrix.platform == 'linux-amd64'
+        run: mise run consumer
       - run: mise run package
       - name: Upload tested release files
         if: inputs.release

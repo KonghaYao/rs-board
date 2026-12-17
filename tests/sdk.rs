@@ -1,0 +1,227 @@
+//! The same public Rust operations, run over the two transports.
+#![cfg(feature = "local")]
+
+use futures_util::StreamExt;
+use rs_board::{
+    ClaimOptions, Client, EventKind, LocalBoard, NewTask, Post, TaskQuery, TaskState, local_router,
+};
+use std::time::Duration;
+use tokio::{net::TcpListener, task::JoinHandle, time::timeout};
+
+struct TestApp {
+    embedded: Client,
+    http: Client,
+    service: JoinHandle<()>,
+}
+impl Drop for TestApp {
+    fn drop(&mut self) {
+        self.service.abort();
+    }
+}
+
+async fn start() -> anyhow::Result<TestApp> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}/api/board", listener.local_addr()?);
+    let board = LocalBoard::memory();
+    let (app, token) = local_router(board.clone(), &url, "ada");
+    let service = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    Ok(TestApp {
+        embedded: Client::local_as(board, "local:user:ada", None),
+        http: Client::new(&url, Some(token))?,
+        service,
+    })
+}
+
+#[tokio::test]
+async fn typed_feeds_resume_and_deliver_the_same_snapshot() -> anyhow::Result<()> {
+    let app = start().await?;
+    let start = app.http.events("0", Duration::ZERO).await?.cursor;
+    let author = app.embedded.as_profile("builder");
+    let root = author.post("work/feed", "before").await?;
+    author.edit(&root.id, "after").await?;
+    let first = app.embedded.events(&start, Duration::ZERO).await?;
+    let expected = first
+        .events
+        .iter()
+        .find(|e| e.kind == EventKind::MessagePosted)
+        .unwrap();
+    assert_eq!(expected.message.as_ref().unwrap().text, "before");
+    for client in [&app.embedded, &app.http] {
+        let mut feed = Box::pin(client.subscribe(&start));
+        let next = timeout(Duration::from_secs(5), feed.next())
+            .await?
+            .unwrap()?;
+        assert_eq!(next, *expected);
+        drop(feed);
+        let mut resumed = Box::pin(client.subscribe(next.cursor));
+        let edit = timeout(Duration::from_secs(5), resumed.next())
+            .await?
+            .unwrap()?;
+        assert_eq!(edit.kind, EventKind::MessageEdited);
+        assert_eq!(edit.message.as_ref().unwrap().text, "after");
+        assert_eq!(edit.id, edit.cursor);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn compare_revision_conflicts_and_binary_error_codes() -> anyhow::Result<()> {
+    let app = start().await?;
+    for client in [&app.embedded, &app.http] {
+        let post = client.post("project/a", "v1").await?;
+        client
+            .edit_if_revision(&post.id, "v2", post.revision)
+            .await?;
+        let conflict = client
+            .edit_if_revision(&post.id, "stale", post.revision)
+            .await
+            .unwrap_err();
+        assert_eq!(conflict.code(), Some("revision_conflict"));
+        assert_eq!(conflict.status(), Some(409));
+        let err = client.download("absent").await.unwrap_err();
+        assert_eq!(err.status(), Some(404));
+        assert_eq!(err.code(), Some("attachment_not_found"));
+        let thread = client.thread(&post.id).await?;
+        assert_eq!(thread.message.text, "v2");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn compete_and_resume_the_winning_claim_after_restart() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (id, next_id, profile, saved) = {
+        let client = Client::sqlite(dir.path()).await?;
+        let root = client.create_task("build", "compile").await?;
+        let next = client
+            .create_task_with(NewTask::new("build", "test").needs([&root.id]))
+            .await?;
+        let a = client.as_profile("a");
+        let b = client.as_profile("b");
+        let (l, r) = tokio::join!(a.claim_ready("build"), b.claim_ready("build"));
+        let (owner, claim) = match (l?, r?) {
+            (Some(claim), None) => ("a", claim),
+            (None, Some(claim)) => ("b", claim),
+            _ => panic!("one ready item must have exactly one holder"),
+        };
+        let saved = serde_json::to_value(claim.proof())?;
+        let token = saved["token"].as_str().unwrap();
+        assert!(!format!("{:?}", claim.proof()).contains(token));
+        assert!(!serde_json::to_string(claim.message())?.contains(token));
+        assert_eq!(claim.id(), root.id);
+        (root.id, next.id, owner, saved)
+    };
+    let worker = Client::sqlite(dir.path()).await?.as_profile(profile);
+    let holder = worker
+        .resume_claim(serde_json::from_value(saved)?, Duration::from_secs(90))
+        .await?;
+    assert_eq!(holder.id(), id);
+    assert_eq!(
+        holder.complete("ok").await?.task.unwrap().state,
+        TaskState::Completed
+    );
+    let list = worker
+        .tasks_with(TaskQuery::new("build").state(TaskState::Ready))
+        .await?;
+    assert_eq!(list.tasks.len(), 1);
+    assert_eq!(list.tasks[0].message.id, next_id);
+    Ok(())
+}
+
+#[tokio::test]
+async fn queue_filters_wait_for_a_matching_task_and_reject_old_proofs() -> anyhow::Result<()> {
+    let app = start().await?;
+    let worker = app.http.as_profile("worker");
+    let (ready, created) = tokio::join!(
+        worker.claim_ready_with(
+            "build",
+            ClaimOptions::default()
+                .label("stage", "test")
+                .wait(Duration::from_secs(2))
+        ),
+        async {
+            app.embedded
+                .create_task_with(NewTask::new("build", "first").label("stage", "build"))
+                .await?;
+            app.embedded
+                .create_task_with(NewTask::new("build", "second").label("stage", "test"))
+                .await
+        }
+    );
+    let claim = ready?.expect("matching task");
+    assert_eq!(claim.id(), created?.id);
+    let saved = claim.proof().clone();
+    claim.release().await?;
+    let mut current = worker.claim(claim.id()).await?;
+    assert!(current.epoch() > claim.epoch());
+    let error = worker
+        .resume_claim(saved, Duration::from_secs(60))
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(error.code(), Some("claim_lost"));
+    current.renew(Duration::from_secs(60)).await?;
+    current.complete("ok").await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn posts_and_attachments_survive_a_transport_change() -> anyhow::Result<()> {
+    let app = start().await?;
+    let data = vec![1, 255, 2, 0, 14];
+    let file = app
+        .embedded
+        .upload("更新.log", "application/octet-stream", data.clone())
+        .await?;
+    let post = app
+        .embedded
+        .post_with(Post::new("reviews", "log").attachment(&file).id("log-1"))
+        .await?;
+    assert_eq!(app.http.download(&file.id).await?, data);
+    assert_eq!(app.http.posted("log-1").await?.id, post.id);
+    app.http.as_profile("review").reply(&post.id, "OK").await?;
+    let thread = app.embedded.thread(&post.id).await?;
+    assert_eq!(thread.replies[0].by.profile.as_deref(), Some("review"));
+    assert_eq!(thread.message.attachments[0], file);
+    Ok(())
+}
+
+#[tokio::test]
+async fn profiles_and_relative_paths_have_one_meaning_on_both_transports() -> anyhow::Result<()> {
+    let app = start().await?;
+    for client in [&app.embedded, &app.http] {
+        let profile = client.as_profile("Builder/QA;avatar=https://example.org/qa.png");
+        let posted = profile.post("qa", "ready").await?;
+        assert_eq!(posted.by.profile.as_deref(), Some("builder/qa"));
+        assert_eq!(
+            posted.author.unwrap().avatar.as_deref(),
+            Some("https://example.org/qa.png")
+        );
+        assert_eq!(profile.get("me").await?["profile"], "builder/qa");
+        let error = client
+            .as_profile("invalid name")
+            .post("qa", "rejected")
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), Some("invalid_profile"));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn oversized_attachments_have_a_board_status_in_both_modes() -> anyhow::Result<()> {
+    let app = start().await?;
+    for client in [&app.embedded, &app.http] {
+        let error = client
+            .upload(
+                "large.bin",
+                "application/octet-stream",
+                vec![0; 8 * 1024 * 1024 + 1],
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.status(), Some(413));
+        assert_eq!(error.code(), Some("too_large"));
+    }
+    Ok(())
+}

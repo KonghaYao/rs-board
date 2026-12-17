@@ -6,9 +6,9 @@ license.workspace = true
 
 [dependencies]
 subtle.workspace = true
-axum.workspace = true
-tokio.workspace = true
-reqwest.workspace = true
+axum = { workspace = true, features = ["multipart"] }
+tokio = { workspace = true, features = ["macros"] }
+reqwest = { workspace = true, features = ["stream"] }
 board-core = { path = "../board-core" }
 board-messages = { path = "../board-messages" }
 board-access = { path = "../board-access" }
@@ -20,4 +20,5 @@ url.workspace = true
 percent-encoding.workspace = true
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["rt", "net"] }
 tower.workspace = true

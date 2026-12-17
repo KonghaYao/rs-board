@@ -6,6 +6,7 @@ use axum::{
     extract::{DefaultBodyLimit, Request, State},
     http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     response::{IntoResponse, Response},
+    routing::any,
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use board_core::{Error, Result};
@@ -65,7 +66,15 @@ pub fn router_with_tailnet(
     hosts: Vec<String>,
     tailscale: Vec<String>,
 ) -> Router {
-    build(url, token, hosts, tailscale, None, None)
+    build(
+        Router::new().fallback(dispatch),
+        url,
+        token,
+        hosts,
+        tailscale,
+        None,
+        None,
+    )
 }
 
 /// Serve a shared application handle under a path such as `/board`.
@@ -78,6 +87,7 @@ pub fn mount(
     profile: Option<String>,
 ) -> Router {
     build(
+        Router::new().fallback(dispatch),
         url,
         token,
         vec![],
@@ -87,7 +97,36 @@ pub fn mount(
     )
 }
 
+/// Merge an inspector into a host Axum router without taking over its fallback.
+///
+/// Supply a static absolute path such as `/team/board`. Both the base and its
+/// descendants are registered here, so use [`Router::merge`] directly. The
+/// host provides visitor authentication just as it does for [`mount`].
+pub fn routes(
+    url: String,
+    token: Option<String>,
+    base_path: String,
+    profile: Option<String>,
+) -> Router {
+    let base = base_path.trim_end_matches('/');
+    let mut app = Router::new().route(&format!("{base}/"), any(dispatch));
+    if !base.is_empty() {
+        app = app.route(base, any(dispatch));
+    }
+    app = app.route(&format!("{base}/{{*path}}"), any(dispatch));
+    build(
+        app,
+        url,
+        token,
+        vec![],
+        vec![],
+        Some(base.to_owned()),
+        profile,
+    )
+}
+
 fn build(
+    app: Router<Arc<Inspector>>,
     url: String,
     token: Option<String>,
     hosts: Vec<String>,
@@ -130,9 +169,7 @@ fn build(
             .unwrap(),
         claims: Mutex::default(),
     };
-    Router::new()
-        .fallback(dispatch)
-        .layer(DefaultBodyLimit::disable())
+    app.layer(DefaultBodyLimit::disable())
         .with_state(Arc::new(inspector))
 }
 

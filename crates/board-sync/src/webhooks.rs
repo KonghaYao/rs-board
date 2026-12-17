@@ -3,8 +3,9 @@
 use super::*;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use board_core::millis;
-use hmac::{Hmac, Mac};
+use ring::hmac;
 use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
 
 mod github;
 mod jira;
@@ -62,7 +63,8 @@ fn unauthorized() -> Error {
 }
 fn verify(platform: &str, options: &Value, r: &Request) -> Result<()> {
     let secret = providers::setting(options, "secret").ok_or_else(unauthorized)?;
-    let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).map_err(|_| unauthorized())?;
+    let key = hmac::Key::new(hmac::HMAC_SHA256, secret.as_bytes());
+    let mut mac = hmac::Context::with_key(&key);
     let h = &r.headers;
     let signature = match platform {
         "slack" => {
@@ -96,8 +98,12 @@ fn verify(platform: &str, options: &Value, r: &Request) -> Result<()> {
     }
     .ok_or_else(unauthorized)?;
     mac.update(&r.raw);
-    mac.verify_slice(&hex::decode(signature).map_err(|_| unauthorized())?)
-        .map_err(|_| unauthorized())
+    let received = hex::decode(signature).map_err(|_| unauthorized())?;
+    if mac.sign().as_ref().ct_eq(&received).into() {
+        Ok(())
+    } else {
+        Err(unauthorized())
+    }
 }
 fn external_text(event: &Value) -> String {
     let mut text = string(&event["title"]).to_owned();

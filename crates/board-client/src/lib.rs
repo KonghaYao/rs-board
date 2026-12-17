@@ -123,9 +123,16 @@ impl Board {
         b
     }
     pub fn request(&self, method: Method, path: &str) -> reqwest::RequestBuilder {
+        // Discovery uses the exact API root. A relative endpoint always
+        // starts a path segment, even if the caller omitted its first slash.
+        let separator = if path.is_empty() || path.starts_with(['/', '?']) {
+            ""
+        } else {
+            "/"
+        };
         let mut r = self
             .client
-            .request(method, format!("{}{}", self.base, path));
+            .request(method, format!("{}{separator}{path}", self.base));
         if let Some(t) = &self.token {
             r = r.bearer_auth(t)
         }
@@ -195,14 +202,14 @@ impl Board {
         Ok(decode(r).await?["attachment"].take())
     }
     pub async fn download(&self, id: &str) -> Result<Vec<u8>> {
-        Ok(self
+        let response = self
             .request(Method::GET, &format!("/attachments/{}", part(id)))
             .send()
-            .await?
-            .error_for_status()?
-            .bytes()
-            .await?
-            .to_vec())
+            .await?;
+        if !response.status().is_success() {
+            return Err(response_error(response).await);
+        }
+        Ok(response.bytes().await?.to_vec())
     }
 }
 pub use tasks::Claim;
@@ -210,18 +217,54 @@ fn part(s: &str) -> String {
     percent_encoding::utf8_percent_encode(s, percent_encoding::NON_ALPHANUMERIC).to_string()
 }
 async fn decode(r: Response) -> Result<Value> {
+    if !r.status().is_success() {
+        return Err(response_error(r).await);
+    }
+    Ok(r.json().await?)
+}
+
+// Attachment downloads return bytes on success but use the same board error
+// envelope as JSON commands on failure.
+async fn response_error(r: Response) -> anyhow::Error {
     let status = r.status();
-    let mut data: Value = r.json().await?;
-    if status.is_success() {
-        Ok(data)
-    } else {
-        let error = data["error"].take();
-        Err(board_core::Error::new(
-            status.as_u16(),
-            error["code"].as_str().unwrap_or("request_failed"),
-            error["message"].as_str().unwrap_or("Request failed"),
-        )
-        .with(error)
-        .into())
+    let mut data: Value = match r.json().await {
+        Ok(data) => data,
+        // A proxy or Axum's body limit can return plain text before
+        // the attachment endpoint has a chance to build its JSON error.
+        Err(_) if status == reqwest::StatusCode::PAYLOAD_TOO_LARGE => {
+            return board_core::Error::new(413, "too_large", "request body too large").into();
+        }
+        Err(err) => return err.into(),
+    };
+    let error = data["error"].take();
+    board_core::Error::new(
+        status.as_u16(),
+        error["code"].as_str().unwrap_or("request_failed"),
+        error["message"].as_str().unwrap_or("Request failed"),
+    )
+    .with(error)
+    .into()
+}
+
+#[cfg(test)]
+mod requests {
+    use super::*;
+
+    #[test]
+    fn discovery_and_relative_paths_preserve_the_api_root() -> Result<()> {
+        let host = Board::new("https://board.example", Some("test".into()))?;
+        let api = Board::new("https://board.example/api/board/", None)?;
+        for (client, path, expected) in [
+            (&host, "messages", "/messages"),
+            (&host, "/messages", "/messages"),
+            (&api, "", "/api/board"),
+            (&api, "?v=2", "/api/board"),
+            (&api, "events", "/api/board/events"),
+        ] {
+            let request = client.request(Method::GET, path).build()?;
+            assert_eq!(request.url().host_str(), Some("board.example"));
+            assert_eq!(request.url().path(), expected);
+        }
+        Ok(())
     }
 }
