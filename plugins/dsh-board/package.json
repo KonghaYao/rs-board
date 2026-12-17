@@ -1,0 +1,31 @@
+{
+  "name": "dsh-rs-board",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Board · 在 DeepSeek Harness 右侧查看消息、任务、收件箱和频道",
+  "license": "Apache-2.0",
+  "type": "module",
+  "main": "./index.js",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./package.json": "./package.json",
+    "./cordis.patch.yml": "./cordis.patch.yml"
+  },
+  "dsh": {
+    "bundle": { "patch": "./cordis.patch.yml" },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-sidebar-right",
+        "@deepseek-ai/dsh-client-ui-conversation"
+      ]
+    }
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/KonghaYao/rs-board.git",
+    "directory": "plugins/dsh-board"
+  },
+  "scripts": { "test": "node --test test/*.test.js" }
+}
