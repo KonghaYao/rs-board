@@ -18,13 +18,14 @@ rand = "0.8"
 base64 = "0.22"
 sha2 = "0.10"
 hex = "0.4"
-hmac = "0.12"
+ring = "0.17.14"
 uuid = {version="1", features=["v4","serde"]}
 regex = "1"
-tokio = {version="1",features=["full"]}
-reqwest = {version="0.12",default-features=false,features=["json","blocking","multipart","stream","rustls-tls"]}
-axum = {version="0.8",features=["multipart"]}
-rusqlite = {version="0.37",features=["bundled"]}
+tokio = { version = "1.53.1", default-features = false }
+reqwest = { version = "0.12.28", default-features = false, features = ["json", "rustls-tls"] }
+axum = { version = "0.8.9" }
+# Match the native SQLite library used by SQLx 0.9 in host applications.
+rusqlite = { version = "0.32.1", features = ["bundled"] }
 postgres = {version="0.19",features=["with-serde_json-1"]}
 percent-encoding = "2"
 futures-util = "0.3"
@@ -53,6 +54,7 @@ publish = false
 default = ["client"]
 client = ["dep:board-client", "dep:futures-util", "dep:async-stream", "dep:anyhow", "dep:serde", "dep:serde_json", "dep:percent-encoding", "dep:url"]
 local = ["client", "dep:board-server", "dep:board-store"]
+postgres = ["local", "board-server/postgres", "board-store/postgres"]
 inspector = ["local", "board-server/inspector", "dep:board-inspector"]
 
 [dependencies]
@@ -61,7 +63,7 @@ futures-util = { workspace = true, optional = true }
 async-stream = { version = "0.3", optional = true }
 board-client = { path = "crates/board-client", optional = true }
 board-server = { path = "crates/board-server", optional = true, default-features = false }
-board-store = { path = "crates/board-store", optional = true }
+board-store = { path = "crates/board-store", optional = true, default-features = false }
 board-inspector = { path = "crates/board-inspector", optional = true }
 anyhow = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
@@ -70,7 +72,7 @@ percent-encoding = { workspace = true, optional = true }
 url = { workspace = true, optional = true }
 
 [dev-dependencies]
-tokio.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "time", "signal"] }
 axum.workspace = true
 tempfile.workspace = true
 

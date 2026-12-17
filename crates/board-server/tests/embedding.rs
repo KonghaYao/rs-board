@@ -4,7 +4,9 @@ use board_server::Board;
 use board_store::Store;
 use serde_json::json;
 use std::time::Duration;
-use tokio::{net::TcpListener, time::timeout};
+#[cfg(any(feature = "postgres", feature = "inspector"))]
+use tokio::net::TcpListener;
+use tokio::time::timeout;
 
 #[tokio::test]
 async fn open_sqlite_persists_messages_across_handles() -> anyhow::Result<()> {
@@ -22,6 +24,26 @@ async fn open_sqlite_persists_messages_across_handles() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg(not(feature = "postgres"))]
+#[tokio::test]
+async fn disabled_postgres_never_falls_back_to_local_storage() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let options = board_server::Options {
+        port: 0,
+        open: false,
+        dir: dir.path().to_owned(),
+        database_url: Some("postgres://localhost/test".into()),
+        ..Default::default()
+    };
+    let err = timeout(Duration::from_secs(5), board_server::serve(options))
+        .await?
+        .unwrap_err();
+    assert!(err.to_string().contains("postgres feature"));
+    assert!(dir.path().read_dir()?.next().is_none());
+    Ok(())
+}
+
+#[cfg(feature = "postgres")]
 #[tokio::test]
 async fn postgres_startup_yields_to_the_host_runtime() -> anyhow::Result<()> {
     // The peer must run on the same current-thread executor while the database client's

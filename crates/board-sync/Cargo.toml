@@ -17,6 +17,10 @@ base64.workspace = true
 sha2.workspace = true
 regex.workspace = true
 hex.workspace = true
-hmac.workspace = true
-reqwest.workspace = true
+ring.workspace = true
+subtle.workspace = true
+reqwest = { workspace = true, features = ["blocking"] }
 url.workspace = true
+
+[dev-dependencies]
+hmac = "0.12"

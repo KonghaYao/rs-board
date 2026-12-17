@@ -36,6 +36,7 @@ pub struct Options {
     pub hosts: Vec<String>,
     pub tailscale: Vec<String>,
     pub bind: String,
+    /// PostgreSQL connection string. Requires the `postgres` feature.
     pub database_url: Option<String>,
     pub memory: bool,
 }
@@ -127,6 +128,7 @@ impl Board {
 
     /// Connect to PostgreSQL without running its synchronous client on the
     /// application's async executor. Use [`Self::request`] for subsequent calls.
+    #[cfg(feature = "postgres")]
     pub async fn open_postgres(url: impl Into<String>) -> Result<Self> {
         let url = url.into();
         spawn_blocking(move || Store::postgres(&url).map(Self::new))
@@ -577,12 +579,15 @@ pub async fn serve(options: Options) -> anyhow::Result<()> {
     };
     let origin = format!("http://{host}");
     let url = format!("{origin}/api/board");
-    let mut board = if options.memory {
-        Board::memory()
-    } else if let Some(pg) = options.database_url {
-        Board::open_postgres(pg).await?
-    } else {
-        Board::open_sqlite(&options.dir).await?
+    let mut board = match (options.memory, options.database_url) {
+        (true, _) => Board::memory(),
+        (false, None) => Board::open_sqlite(&options.dir).await?,
+        #[cfg(feature = "postgres")]
+        (false, Some(pg)) => Board::open_postgres(pg).await?,
+        #[cfg(not(feature = "postgres"))]
+        (false, Some(_)) => {
+            anyhow::bail!("--database-url requires the board-server postgres feature")
+        }
     };
     let identity = Arc::new(Identity::issue(&url, &identity::local_handle()));
     let _saved = identity.save()?;

@@ -61,7 +61,7 @@ def main() -> int:
         if not git:
             command.append("--locked")
         if args.postgres:
-            command.extend(["--", "--postgres"])
+            command.extend(["--features", "postgres", "--", "--postgres"])
         return subprocess.run(command, cwd=app, env=env).returncode
 
 

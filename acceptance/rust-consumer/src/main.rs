@@ -64,6 +64,25 @@ async fn exercise(client: &Client, peer: &Client, channel: &str) -> Result<()> {
 
 #[tokio::main]
 async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let mut host = <sqlx::SqliteConnection as sqlx::Connection>::connect("sqlite::memory:").await?;
+    sqlx::query("CREATE TABLE reviews (task_id TEXT)")
+        .execute(&mut host)
+        .await?;
+    let dir = tempfile::tempdir()?;
+    let local = Client::sqlite(dir.path()).await?;
+    let task = local.create_task("reviews", "Record this task").await?;
+    sqlx::query("INSERT INTO reviews VALUES (?)")
+        .bind(&task.id)
+        .execute(&mut host)
+        .await?;
+    drop(local);
+    let reopened = Client::sqlite(dir.path()).await?;
+    let id: String = sqlx::query_scalar("SELECT task_id FROM reviews")
+        .fetch_one(&mut host)
+        .await?;
+    assert_eq!(reopened.thread(&id).await?.message.id, task.id);
+    println!("Host SQLx and embedded SQLite passed task lookup after reopen");
+
     let board = LocalBoard::memory();
     let embedded = Client::local(board.clone());
     let socket = TcpListener::bind(("127.0.0.1", 0)).await?;
@@ -86,6 +105,7 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     assert!(!asset.bytes().await?.is_empty());
     println!("Inspector served its JavaScript on the shared listener");
     server.abort();
+    #[cfg(feature = "postgres")]
     if std::env::args().any(|arg| arg == "--postgres") {
         let url = std::env::var("BOARD_TEST_POSTGRES")?;
         // Race two independent applications opening the same empty schema.

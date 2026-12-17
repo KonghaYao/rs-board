@@ -243,6 +243,7 @@ impl Client {
     }
 
     /// Connect to PostgreSQL from a Tokio runtime using the built-in store.
+    #[cfg(feature = "postgres")]
     pub async fn postgres(url: impl Into<String>) -> Result<Self> {
         Ok(Self::local(LocalBoard::open_postgres(url).await?))
     }

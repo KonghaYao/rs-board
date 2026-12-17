@@ -4,12 +4,13 @@
 
 | 检查 | 结果 |
 | --- | --- |
-| `mise run ci` | 220 项通过、0 失败、0 忽略，包含上一版全部 188 项。格式、Clippy、功能组合构建与文档示例通过 |
-| 独立 Cargo 应用 | `mise run consumer` 通过。独立工作区从仓库根依赖 SDK，跨进程内调用和 HTTP 核对回复、身份、附件、任务、事件、错误码和 Inspector |
+| `mise run ci` | 全特性 221 项通过，关闭服务端默认特性后另跑 3 项嵌入测试。合计 222 个不同测试，含上一版全部 188 项。0 失败、0 忽略。格式、Clippy、功能组合构建与文档示例通过 |
+| 独立 Cargo 应用 | `mise run consumer` 通过。独立工作区从仓库根依赖 SDK，通过进程内调用和 HTTP 交叉核对回复、身份、附件、任务、事件、错误码和 Inspector |
+| SQLx 宿主 | 在 Rust 1.95、Tokio 1.53.1、SQLx 0.9.0 下，同一进程中使用宿主 SQLite 连接池和 Board 数据目录，认领并完成任务后继续查询连接池。两者共用一份 `libsqlite3-sys 0.30.1` |
 | 宿主与 worker | Axum 同一端口可访问宿主路由和网页，终止信号后正常关闭。Rust worker 完成 CLI 创建的任务并回写字数 |
 | 真实 PostgreSQL 17.12 | 两个客户端并发创建表、读写与重连、恢复旧租约通过。修复前在 5 个新库均能复现初始化竞争，修复后 5 个新库均通过 |
 | 跨版本存储 | 0.87.0 写入、0.90.0 读写、0.87.0 回读，SQLite 和 PostgreSQL 均通过 |
-| 上游对照 | 四组客户端与服务端各 13 个场景、Inspector 22 项、浏览器 12 项、旧数据升级 19 项、两个数据库各 12 项通过。五组协议检查各 131 项通过、6 项条件跳过 |
+| 上游对照 | 四组客户端与服务端各 13 个场景、Inspector 22 项、浏览器 12 项、旧数据升级 19 项、SQLite 和 PostgreSQL 各 12 项持久化检查通过，PostgreSQL 还通过了协议套件。五组协议检查各 131 项通过、6 项条件跳过 |
 | 上游 CLI 实际调用 Rust | 0.87.0 与 0.90.0 均为 153 通过、6 失败，逐项结果无变化。[六项差异](acceptance/README.md#cli-的六条未通过项)涉及 Vercel 相关行为和 React 资源比对 |
 
 用 `python3 scripts/check_consumer.py --postgres` 复验数据库并发初始化，需将 `BOARD_TEST_POSTGRES` 指向全新的临时库。用 `python3 scripts/check_consumer.py --tag v0.90.0` 验证 Git 依赖。

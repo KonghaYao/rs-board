@@ -3,19 +3,24 @@
   "host": "x86_64-unknown-linux-gnu",
   "upstream_commit": "5563ddc49268c58dbf550dcdd6ab8f14f083ab32",
   "local_sha256": {
-    "vb": "915cbe8156b962a682eb6cdb4951f6be30584756e3d56fc460f43194e1500fe9",
-    "mount": "7eeb1daf11fd644e1c4836c413b991af3138e75a54658ab979209c9be2babf92",
+    "vb": "935050fbcb2a1f54bb2828df65064e931f3ab9ea687e377aff1f8dcf9c7cc91e",
+    "mount": "d4c2b4c3a4c31365fb58da7eee4455b1c3ec55f5a8980e0aaa8ad8bbeddcefa4",
     "upstream": "cde10091d0cb47b2f240226c9c61dd6300bd811178d0cdbf65f5a3c502824d76"
   },
   "cargo_test": {
-    "passed": 220,
+    "passed": 224,
+    "unique": 222,
+    "all_features": 221,
+    "server_without_default_features": 3,
     "failed": 0,
     "ignored": 0,
     "retained": 188,
     "added": [
       "compare_revision_conflicts_and_binary_error_codes",
       "compete_and_resume_the_winning_claim_after_restart",
+      "disabled_postgres_never_falls_back_to_local_storage",
       "host_api_and_inspector_can_share_one_listener",
+      "identity::tests::local_jwt_uses_fixed_width_es256_signatures",
       "inspector_routes_preserve_the_host_fallback_and_prefix",
       "messages::tests::conditional_updates_and_reactions",
       "messages::tests::event_identity_is_independent_of_the_message_id",
@@ -127,11 +132,11 @@
     }
   },
   "protocol": {
-    "durable-postgres-conformance": {
+    "conformance-upstream-rust": {
       "passed": 131,
       "skipped": 6
     },
-    "conformance-upstream-rust": {
+    "durable-postgres-conformance": {
       "passed": 131,
       "skipped": 6
     },
@@ -154,8 +159,8 @@
     "upgrade": 0,
     "durable-sqlite": 0,
     "cli": 1,
-    "durable-postgres": 0,
     "conformance-upstream-rust": 0,
+    "durable-postgres": 0,
     "conformance-rust-rust": 0,
     "dogfood": 0,
     "conformance-upstream-upstream": 0,

@@ -246,7 +246,14 @@ fn auxiliary(db: &Connection, s: &mut State, schemas: bool) -> Result<()> {
 }
 
 pub(super) fn import(db: &mut Connection, dir: &Path) -> Result<()> {
-    if !db.table_exists(None, "a2_events").map_err(io)? {
+    let has_events: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='a2_events' COLLATE NOCASE)",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(io)?;
+    if !has_events {
         return Ok(());
     }
     let tx = db

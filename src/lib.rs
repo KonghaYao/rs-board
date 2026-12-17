@@ -15,7 +15,8 @@
 //! ```
 //!
 //! - Default `client` enables the typed API and HTTP transport.
-//! - `local` also enables in-process memory, SQLite, PostgreSQL and Axum hosting.
+//! - `local` also enables in-process memory, SQLite and Axum hosting.
+//! - `postgres` adds PostgreSQL storage to `local`.
 //! - `inspector` adds the web interface to `local`.
 //! - Disable defaults for just the shared model, with no server or HTTP stack.
 //!

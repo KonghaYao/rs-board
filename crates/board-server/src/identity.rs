@@ -1,9 +1,11 @@
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use board_core::{Error, Request, Result, millis};
 use chrono::{DateTime, SecondsFormat};
-use p256::ecdsa::{Signature, SigningKey, signature::Signer};
-use rand::rngs::OsRng;
 use regex::Regex;
+use ring::{
+    rand::SystemRandom,
+    signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair},
+};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{fs, io::Write, path::PathBuf, sync::LazyLock};
@@ -27,9 +29,13 @@ impl Identity {
                     .to_string()
             )
         );
-        let key = SigningKey::random(&mut OsRng);
-        let sig: Signature = key.sign(jwt.as_bytes());
-        let token = format!("{jwt}.{}", B64.encode(sig.to_bytes()));
+        let rng = SystemRandom::new();
+        let alg = &ECDSA_P256_SHA256_FIXED_SIGNING;
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(alg, &rng).expect("generate local ES256 key");
+        let key =
+            EcdsaKeyPair::from_pkcs8(alg, pkcs8.as_ref(), &rng).expect("load local ES256 key");
+        let sig = key.sign(&rng, jwt.as_bytes()).expect("sign local JWT");
+        let token = format!("{jwt}.{}", B64.encode(sig.as_ref()));
         Self {
             handle: handle.to_owned(),
             token,
@@ -183,4 +189,28 @@ pub fn me(s: &board_core::State, r: &Request, expires: &str) -> Value {
         out["via"] = json!(via);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_jwt_uses_fixed_width_es256_signatures() {
+        let identity = Identity::issue("http://localhost", "alice");
+        let mut parts = identity.token.split('.');
+        let header = B64.decode(parts.next().unwrap()).unwrap();
+        let claims = B64.decode(parts.next().unwrap()).unwrap();
+        let signature = B64.decode(parts.next().unwrap()).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&header).unwrap()["alg"],
+            "ES256"
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&claims).unwrap()["sub"],
+            "alice"
+        );
+        assert_eq!(signature.len(), 64);
+        assert_eq!(parts.next(), None);
+    }
 }

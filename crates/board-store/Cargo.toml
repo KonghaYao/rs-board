@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["postgres"]
+postgres = ["dep:postgres"]
+
 [dependencies]
 board-access={path="../board-access"}
 board-messages={path="../board-messages"}
@@ -12,7 +16,7 @@ board-core = { path = "../board-core" }
 serde_json.workspace = true
 chrono.workspace = true
 rusqlite.workspace = true
-postgres.workspace = true
+postgres = { workspace = true, optional = true }
 
 [dev-dependencies]
 tempfile.workspace = true

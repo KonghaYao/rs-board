@@ -27,7 +27,7 @@ run = [
   "cargo check --locked -p rs-board",
   "cargo check --locked -p rs-board --features local",
   "cargo check --locked -p board-cli --lib --no-default-features",
-  "cargo check --locked -p board-server --no-default-features",
+  "cargo test --locked -p board-server --no-default-features --test embedding",
 ]
 
 [tasks.build]

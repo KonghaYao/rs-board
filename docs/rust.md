@@ -43,12 +43,18 @@ async fn main() -> Result<()> {
 | 连接运行中的 Board | 默认 `client` | `Client::from_env()?` 或 `Client::new(&url, Some(token))?` |
 | 单元测试和短期会话 | `local` | `Client::memory()` |
 | 本地持久化 | `local` | `Client::sqlite("./data").await?` |
-| 多进程共享数据库 | `local` | `Client::postgres(database_url).await?` |
+| 多进程共享数据库 | `postgres` | `Client::postgres(database_url).await?` |
 | 嵌入网页 | `inspector` | 合并 `local_router` 和 `inspector::routes` |
 
-`local` 包含 `client`，`inspector` 包含 `local`。只用 HTTP 时不会编译服务端、SQLite 或 PostgreSQL。HTTP 地址指向 API 根路径，如 `http://127.0.0.1:4100/api/board`。`from_env` 读取 `BOARD_URL`、`BOARD_PROFILE` 和 `BOARD_TOKEN`，也可以复用本机服务写入的凭据。
+`local` 包含 `client`。`postgres` 和 `inspector` 分别启用数据库驱动和网页，两者都包含 `local`，可以组合使用。只用 HTTP 时不会编译服务端、SQLite 或 PostgreSQL。HTTP 地址指向 API 根路径，如 `http://127.0.0.1:4100/api/board`。`from_env` 读取 `BOARD_URL`、`BOARD_PROFILE` 和 `BOARD_TOKEN`，也可以复用本机服务写入的凭据。
 
 `Client::clone` 共享已有的 HTTP 连接池或本地服务。`as_profile` 返回独立的身份视图，保留原账号和连接。每次调用 `memory()` 都会创建一个新板。进程内接口信任宿主，`local_as` 用于宿主已确认的身份，并以管理员权限执行。对外提供服务时请在 HTTP 入口处理认证。当前 PostgreSQL 客户端使用 `NoTls`，适用于本地连接或已有加密通道。
+
+## 在已有的异步服务中嵌入
+
+沿用宿主的 Tokio 运行时，在应用启动时创建一次 `Client::sqlite(data_dir).await?`，将它保存到应用状态，按需克隆给请求处理器和后台任务。只需要本地 API 时启用 `local` 即可，无需启动 `vb`、监听端口或安装 PostgreSQL。
+
+宿主使用 SQLx 0.9 的 SQLite 驱动时，可以保留自己的连接池。Board 用 `rusqlite 0.32.1` 管理独立的数据目录，两者链接同一份 `libsqlite3-sys 0.30.1`。应用可以在自己的表中保存 Board 返回的消息或任务 ID，读取时调用 `client.thread(&id).await?`。两边各自提交事务，不共享数据库连接。完整的[运行示例](../acceptance/rust-consumer/src/main.rs)展示了如何保存任务 ID，再重开 Board 查询任务。
 
 ## 消息与附件
 
@@ -129,7 +135,7 @@ HTTP 使用已有的 SSE 重连逻辑。进程内订阅等待本地通知。丢�
 cargo run -p rs-board --features inspector --example host
 ```
 
-通过 `LocalBoard::memory()`、`open_sqlite` 或 `open_postgres` 构造服务，把克隆交给 `Client::local` 和 `local_router`。宿主负责监听、认证和进程关闭。将 `inspector::routes` 直接合并到 Axum 路由，它会注册完整前缀，保留宿主的其他路由与 fallback。网页使用服务端提供的共享凭据，宿主需限制访问范围。
+通过 `LocalBoard::memory()`、`open_sqlite` 或 `open_postgres`（启用 `postgres`）构造服务，把克隆交给 `Client::local` 和 `local_router`。宿主负责监听、认证和进程关闭。将 `inspector::routes` 直接合并到 Axum 路由，它会注册完整前缀，保留宿主的其他路由与 fallback。网页使用服务端提供的共享凭据，宿主需限制访问范围。
 
 需要在无人请求时触发定时任务或同步时，保持 `let worker = board.start_background();` 返回的句柄存活。停止时调用 `worker.shutdown().await?` 等待正在执行的工作结束。丢弃句柄只会发送停止信号。
 

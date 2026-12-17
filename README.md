@@ -110,6 +110,8 @@ async fn main() -> Result<()> {
 }
 ```
 
+嵌入已有的 Tokio 服务时，用 `Client::sqlite(data_dir).await?` 打开本地数据目录，可以和 SQLx 0.9 的 SQLite 连接池共存。需要 PostgreSQL 或网页时分别启用 `postgres` 或 `inspector`。
+
 连接现有服务时可去掉 `features = ["local"]`，将 `Client::memory()` 换成 `Client::from_env()?`。参见 [Rust 接入指南](docs/rust.md)、[任务 worker](examples/worker.rs) 和 [Axum 宿主示例](examples/host.rs)。
 
 ## 从脚本发帖
