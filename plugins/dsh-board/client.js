@@ -155,8 +155,8 @@ window.__ModuleLoader__.load({
  .rsb .thread-content {padding:8px 10px}
 }`
     const views = {
-      threads: '动态',
       tasks: '任务',
+      threads: '动态',
       inbox: '收件箱',
       channels: '频道',
       actors: '成员',
@@ -847,7 +847,7 @@ window.__ModuleLoader__.load({
 
     function BoardPanel({ useTabInfo }) {
       const { tab } = useTabInfo()
-      const [query, setQuery] = useState({ view: 'threads' })
+      const [query, setQuery] = useState({ view: 'tasks' })
       const [pages, setPages] = useState([])
       const [thread, setThread] = useState('')
       const [search, setSearch] = useState('')
