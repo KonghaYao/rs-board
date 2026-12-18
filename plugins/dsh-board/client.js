@@ -1,53 +1,53 @@
-// DSH supplies React, the tab registry and stylesheet lifecycle. No build step.
+// DSH supplies React and the tab registry. The plugin injects and removes its own styles. No build step.
 window.__ModuleLoader__.load({
   id: 'dsh-rs-board',
-  meta: () => ({
-    stylesheets: {
-      'board.css': {
-        text: () => `
+  factory(require) {
+    const { createElement: h, Fragment, useState, useRef, useEffect } = require('react')
+    const styles = `
 .rsb {
   --ink: var(--dsw-alias-label-primary, CanvasText);
-  --muted: var(--dsw-alias-label-secondary, GrayText);
-  --line: color-mix(in srgb, var(--ink) 10%, transparent);
+  --muted: var(--dsw-alias-label-tertiary, var(--dsw-alias-label-secondary, GrayText));
+  --line: var(--dsw-alias-border-l2, color-mix(in srgb, var(--ink) 10%, transparent));
   --wash: color-mix(in srgb, var(--ink) 4%, transparent);
-  --blue: light-dark(#315bd0,#91b4ff);
+  --blue: var(--dsw-alias-state-business-primary, var(--dsw-alias-link, light-dark(#4176e6,#91b4ff)));
   display:flex; flex-direction:column; width:100%; height:100%; min-height:0;
-  overflow:hidden; font-size:var(--dsh-content-font-size-secondary,13px); line-height:1.55;
+  overflow:hidden; font-size:13px; line-height:1.55;
   color:var(--ink); container-type:inline-size;
 }
 .rsb *, .rsb *::before {box-sizing:border-box}
 .rsb button,.rsb select,.rsb input,.rsb-launch {
-  color:inherit;font:inherit;border:0;border-radius:7px;background:transparent;min-width:0;
+  color:inherit;font:inherit;border:0;border-radius:var(--dsw-radius-sm, 8px);background:transparent;min-width:0;
 }
 .rsb button,.rsb select,.rsb summary,.rsb-launch {cursor:pointer}
 .rsb button,.rsb-launch {padding:5px 8px; display:flex; gap:6px; align-items:center;justify-content:center}
+.rsb-launch {font-size:13px;color:var(--dsw-alias-label-secondary,GrayText);--wash:color-mix(in srgb,CanvasText 4%,transparent)}
 .rsb button:disabled {cursor:default;opacity:.5}
 .rsb button:hover:not(:disabled),.rsb select:hover,.rsb-launch:hover,.rsb summary:hover {background:var(--dsw-alias-interactive-bg-hover,var(--wash))}
-.rsb :focus-visible,.rsb-launch:focus-visible {outline:2px solid var(--blue,#4d76ef);outline-offset:-2px}
+.rsb :focus-visible,.rsb-launch:focus-visible {outline:2px solid var(--blue,var(--dsw-alias-state-business-primary,#4d76ef));outline-offset:-2px}
 .rsb svg,.rsb-launch svg {flex:none}
 .rsb .line,.rsb .bar,.rsb .tools,.rsb .meta,.rsb footer,.rsb .tags {display:flex;align-items:center;gap:8px;min-width:0}
 .rsb .grow {flex:1;min-width:0}
 .rsb .cut {white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
-.rsb .bar {padding:2px 14px 0;gap:5px;border-bottom:1px solid var(--line);min-height:41px;flex-shrink:0}
+.rsb .bar {padding:2px 14px 0;gap:5px;border-bottom:.5px solid var(--line);min-height:41px;flex-shrink:0}
 .rsb .bar button,.rsb .bar select {white-space:nowrap;color:var(--muted);flex-shrink:0}
-.rsb .bar .active {color:var(--blue);font-weight:600;position:relative}
-.rsb .bar .active:after {content:"";position:absolute;height:2px;background:currentColor;bottom:-5px;left:6px;right:6px}
+.rsb .bar .active {color:var(--blue);font-weight:500;position:relative}
+.rsb .bar .active:after {content:"";position:absolute;height:2px;background:currentColor;bottom:-5px;left:6px;right:6px;border-radius:2px}
 .rsb .bar select {width:63px;padding:4px 2px}
 .rsb .bar select.active {width:90px}
-.rsb .tools {padding:12px 18px;border-bottom:1px solid var(--line);flex-shrink:0}
+.rsb .tools {padding:12px 18px;border-bottom:.5px solid var(--line);flex-shrink:0}
 .rsb .tools select,.rsb .search {background:var(--wash);border-radius:8px;min-width:0;height:32px;padding:0 8px}
 .rsb .tools select {max-width:52%;text-overflow:ellipsis}
 .rsb .search {color:var(--muted);flex:1;display:flex;gap:6px;align-items:center}
 .rsb input {width:100%;padding:0;color:var(--ink);outline:none}
 .rsb .search:focus-within {box-shadow:inset 0 0 0 1px var(--blue)}
 .rsb .scroll {min-height:0;overflow:auto;overscroll-behavior:contain;flex:1;scrollbar-width:thin}
-.rsb .item {display:block;width:100%;padding:15px 18px;border-bottom:1px solid var(--line);border-radius:0;text-align:start;overflow-wrap:anywhere}
+.rsb .item {display:block;width:100%;padding:15px 18px;border-bottom:.5px solid var(--line);border-radius:0;text-align:start;overflow-wrap:anywhere}
 .rsb .meta,.rsb footer,.rsb .dim,.rsb .tags {font-size:12px;color:var(--muted)}
 .rsb .meta {line-height:1.5;gap:7px}
 .rsb .who {color:var(--ink);font-weight:550}
 .rsb .face {flex:none;display:grid;place-items:center;border-radius:50%;width:23px;height:23px;font-size:11px;font-weight:650;background:color-mix(in srgb,currentColor 12%,transparent)}
 .rsb .channel {color:var(--blue);max-width:43%}
-.rsb .body {display:block;white-space:pre-wrap;word-break:break-word;font-size:14px;line-height:1.65;margin:7px 0 0;user-select:text}
+.rsb .body {display:block;white-space:pre-wrap;word-break:break-word;font-size:var(--dsh-content-font-size,14px);line-height:1.65;margin:7px 0 0;user-select:text}
 .rsb .preview {display:-webkit-box;-webkit-line-clamp:4;-webkit-box-orient:vertical;overflow:hidden}
 .rsb .reply {border-left:2px solid var(--line);padding-left:9px;margin:9px 0 0;color:var(--muted);font-size:12px;display:block}
 .rsb .tags {flex-wrap:wrap;gap:5px;margin-top:9px}
@@ -56,12 +56,12 @@ window.__ModuleLoader__.load({
 .rsb .tags:empty {display:none}
 .rsb .dot {display:inline-block;width:7px;height:7px;border-radius:50%;background:currentColor;flex:none}
 .rsb .empty {display:flex;min-height:145px;flex-direction:column;justify-content:center;gap:10px;align-items:center;text-align:center;padding:24px;color:var(--muted);overflow-wrap:anywhere}
-.rsb .warn {padding:10px 16px;color:light-dark(#aa450d,#ffc390);background:var(--wash);overflow-wrap:anywhere}
+.rsb .warn {padding:10px 16px;color:var(--dsw-alias-state-error-primary,light-dark(#aa450d,#ffc390));background:var(--wash);overflow-wrap:anywhere}
 .rsb .paging {display:flex;justify-content:center;padding:14px;gap:10px;align-items:center;color:var(--muted)}
 .rsb .file {font-size:12px;margin:7px 0;background:var(--wash);color:var(--blue);max-width:100%}
 .rsb details summary {list-style-position:inside;color:var(--muted);font-size:12px;margin-top:9px}
-.rsb pre {line-height:1.6;margin:7px 0;padding:10px 12px;white-space:pre-wrap;overflow-wrap:anywhere;font:12px/1.6 ui-monospace,monospace;background:var(--wash);border-radius:8px;user-select:text}
-.rsb footer {padding:8px 16px;gap:7px;flex-shrink:0;border-top:1px solid var(--line);font-size:11px}
+.rsb pre {line-height:1.6;margin:7px 0;padding:10px 12px;white-space:pre-wrap;overflow-wrap:anywhere;font-size:12px;font-family:var(--ds-font-family-code,ui-monospace,monospace);background:var(--wash);border-radius:8px;user-select:text}
+.rsb footer {padding:8px 16px;gap:7px;flex-shrink:0;border-top:.5px solid var(--line);font-size:11px}
 .rsb footer button {padding:1px 3px;font-size:11px}
 @container (max-width:365px) {
  .rsb .bar {gap:0;padding-inline:6px}
@@ -71,13 +71,7 @@ window.__ModuleLoader__.load({
  .rsb .bar select.active {width:76px}
  .rsb .bar .active:after {bottom:-4px}
  .rsb .meta {gap:5px}
-}
-`,
-      },
-    },
-  }),
-  factory(require) {
-    const { createElement: h, Fragment, useState, useRef, useEffect } = require('react')
+}`
     const views = {
       threads: '动态',
       tasks: '任务',
@@ -104,7 +98,13 @@ window.__ModuleLoader__.load({
       failed: '失败',
       canceled: '已取消',
     }
-    const palette = ['#416ed6', '#138973', '#a36c27', '#9155be', '#c85862']
+    const palette = [
+      'var(--dsw-alias-state-business-primary, #416ed6)',
+      'var(--dsw-alias-state-success-primary, #138973)',
+      'var(--dsw-alias-state-warn-primary, #a36c27)',
+      'var(--dsw-alias-state-done-primary, #9155be)',
+      'var(--dsw-alias-state-error-primary, #c85862)',
+    ]
     const tones = { ready: 0, completed: 1, waiting: 2, claimed: 3, blocked: 4, failed: 4 }
     const glyphs = {
       board: 'M4 4h16v16H4z M9 4v16 M14 9h3 M14 13h3',
@@ -272,10 +272,11 @@ window.__ModuleLoader__.load({
             'div',
             { className: 'dim' },
             [
-              task.claim?.by && '认领人 ' + user(task.claim.by),
+              task.claim?.actor && '认领人 ' + user(task.claim.actor),
               task.needs?.length && '依赖 ' + task.needs.map((x) => '#' + x).join('、'),
               task.result && '结果 ' + task.result,
-              task.reason && '原因 ' + task.reason,
+              (task.blocked?.reason || task.reason) &&
+                '原因 ' + (task.blocked?.reason || task.reason),
             ]
               .filter(Boolean)
               .join(' · '),
@@ -635,7 +636,13 @@ window.__ModuleLoader__.load({
           null,
           h('span', {
             className: 'dot',
-            style: { color: failure ? '#cf7856' : data ? '#17a472' : '#9198a3' },
+            style: {
+              color: failure
+                ? 'var(--dsw-alias-state-error-primary, #cf7856)'
+                : data
+                  ? 'var(--dsw-alias-state-success-primary, #17a472)'
+                  : 'var(--dsw-alias-state-idle-primary, #9198a3)',
+            },
           }),
           h(
             'span',
@@ -658,11 +665,23 @@ window.__ModuleLoader__.load({
     }
 
     function Logo() {
-      return h('span', { style: { color: '#4678ee', display: 'inline-flex' } }, icon('board', 20))
+      return h(
+        'span',
+        { style: { color: 'var(--dsw-alias-state-business-primary, #4678ee)', display: 'inline-flex' } },
+        icon('board', 20),
+      )
     }
     return {
       inject: ['slots', 'sidebarRightTabs', 'sidebarRight'],
       apply(ctx) {
+        ctx.effect(() => {
+          const tag = document.createElement('style')
+          tag.dataset.plugin = 'dsh-rs-board'
+          tag.dataset.pluginCss = 'dsh-rs-board/board.css'
+          tag.textContent = styles
+          document.head.appendChild(tag)
+          return () => tag.remove()
+        })
         ctx.effect(() =>
           ctx.sidebarRightTabs.register({
             id: 'dsh-rs-board',
@@ -706,7 +725,7 @@ window.__ModuleLoader__.load({
                     'aria-label': '打开 Board',
                     onClick: () => ctx.sidebarRight.openTab('rs-board'),
                   },
-                  icon('board', 17),
+                  icon('board', 16),
                   'Board',
                 ),
             ),
