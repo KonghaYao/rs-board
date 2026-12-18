@@ -1,0 +1,172 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { BOARD_TABLES, createBoardStore } from '../native.js'
+
+class Table {
+  constructor() {
+    this.records = new Map()
+  }
+  get(key) {
+    return this.records.get(key)
+  }
+  entries() {
+    return this.records.entries()
+  }
+  async put(key, value) {
+    this.records.set(key, value)
+  }
+}
+
+function makeStore() {
+  const tables = Object.fromEntries(BOARD_TABLES.map((name) => [name, new Table()]))
+  let tick = 0
+  const store = createBoardStore({
+    tables,
+    me: {
+      actor: 'local:user:tester',
+      principal: 'local:user:tester',
+      kind: 'person',
+      handle: 'tester',
+      name: 'tester',
+      avatar: null,
+      profile: null,
+      can: {},
+    },
+    now: () => new Date(Date.UTC(2026, 11, 18, 6, 0, tick++)),
+    uuid: () => `thread-${tick}`,
+  })
+  return { store, tables }
+}
+
+test('posts, replies and board views stay consistent', async () => {
+  const { store } = makeStore()
+  await store.init()
+  const root = await store.postMessage({ channel: 'general', text: 'hello board', as: 'qa' })
+  const reply = await store.postMessage({ replyTo: root.id, text: 'reply here', as: 'fixer' })
+  assert.equal(root.re, null)
+  assert.equal(reply.re, root.id)
+  assert.equal(reply.thread, root.thread)
+  assert.equal(store.read({ view: 'threads' }).threads.length, 1)
+  assert.equal(store.read({ view: 'thread', id: root.id }).replies.length, 1)
+  assert.equal(store.read({ view: 'channels' }).channels[0].path, 'general')
+  assert.equal(store.read({ view: 'channels' }).channels[0].messages, 2)
+  assert.equal(store.read({ view: 'actors' }).actors.length, 3)
+  assert.equal(store.read({ view: 'events' }).events.length, 2)
+  assert.equal(store.read({ view: 'me' }).name, 'tester')
+  assert.equal(store.read({ view: 'status' }).native, true)
+})
+
+test('following a channel feeds the inbox and supports read/snooze actions', async () => {
+  const { store } = makeStore()
+  await store.init()
+  await store.inboxAction({ action: 'follow', channel: 'general' })
+  await store.postMessage({ channel: 'general', text: 'agent update', as: 'qa' })
+  let inbox = store.read({ view: 'inbox' })
+  assert.equal(inbox.items.length, 1)
+  assert.equal(inbox.items[0].unread, 1)
+  assert.equal(inbox.items[0].first.text, 'agent update')
+  assert.deepEqual(inbox.items[0].reasons, ['channel'])
+
+  const thread = inbox.items[0].thread
+  await store.inboxAction({ action: 'mark', thread })
+  assert.equal(store.read({ view: 'inbox', kind: 'unread' }).items.length, 0)
+  assert.equal(store.read({ view: 'inbox', kind: 'read' }).items.length, 1)
+
+  await store.inboxAction({ action: 'snooze', thread, until: '2h' })
+  assert.equal(store.read({ view: 'inbox' }).items.length, 0)
+  assert.equal(store.read({ view: 'inbox', kind: 'snoozed' }).items.length, 1)
+  await store.inboxAction({ action: 'unsnooze', thread })
+  assert.equal(store.read({ view: 'inbox' }).items.length, 1)
+
+  await store.inboxAction({ action: 'remove', thread })
+  assert.equal(store.read({ view: 'inbox' }).items.length, 0)
+})
+
+test('tasks enforce claims, results and dependency readiness', async () => {
+  const { store } = makeStore()
+  await store.init()
+  const first = await store.createTask({ channel: 'work', text: 'first task', as: 'qa' })
+  const second = await store.createTask({
+    channel: 'work',
+    text: 'second task',
+    needs: [first.id],
+    as: 'qa',
+  })
+  assert.equal(first.task.state, 'ready')
+  assert.equal(second.task.state, 'waiting')
+  await assert.rejects(store.taskAction({ action: 'claim', id: second.id, as: 'qa' }), /不能认领/)
+  const claimed = await store.taskAction({ action: 'claim', id: first.id, as: 'qa' })
+  assert.equal(claimed.task.state, 'claimed')
+  assert.equal(claimed.task.claim.actor, 'local:user:tester+qa')
+  const done = await store.taskAction({ action: 'complete', id: first.id, as: 'qa', result: 'done' })
+  assert.equal(done.task.state, 'completed')
+  const open = store.read({ view: 'tasks', state: 'open' })
+  assert.equal(open.tasks.length, 1)
+  assert.equal(open.tasks[0].message.id, second.id)
+  assert.equal(open.tasks[0].message.task.state, 'ready')
+  assert.equal(store.read({ view: 'tasks', state: 'completed' }).tasks.length, 1)
+  assert.ok(store.read({ view: 'events' }).events.some((event) => event.type === 'task.ready'))
+})
+
+test('session mirroring is deduplicated and follows title edits', async () => {
+  const { store } = makeStore()
+  await store.init()
+  const root = await store.ensureSessionRoot({
+    sessionId: 'session-a',
+    title: 'Session title',
+    channel: 'dsh/demo',
+  })
+  await store.mirrorSessionMessage({
+    sessionId: 'session-a',
+    seq: 1,
+    role: 'user',
+    text: 'hello dsh',
+    time: new Date(Date.UTC(2026, 11, 18, 6, 0, 0)).toISOString(),
+  })
+  await store.mirrorSessionMessage({
+    sessionId: 'session-a',
+    seq: 1,
+    role: 'user',
+    text: 'duplicate',
+  })
+  await store.mirrorSessionMessage({
+    sessionId: 'session-a',
+    seq: 2,
+    role: 'assistant',
+    text: 'hello back',
+  })
+  const info = store.sessionInfo('session-a')
+  assert.equal(info.rootId, root.id)
+  const thread = store.read({ view: 'thread', id: info.rootId })
+  assert.equal(thread.replies.length, 2)
+  assert.equal(thread.replies[0].author.kind, 'person')
+  assert.equal(thread.replies[1].author.name, 'DSH')
+  await store.updateSessionTitle('session-a', 'Renamed session')
+  assert.equal(store.sessionInfo('session-a').title, 'Renamed session')
+  assert.equal(store.read({ view: 'threads' }).threads[0].message.labels.kind, 'dsh-session')
+})
+
+test('legacy schedules fire once through the native scheduler', async () => {
+  const { store, tables } = makeStore()
+  await store.init()
+  const schedules = tables.schedules.get('all')
+  schedules.s1 = {
+    id: 's1',
+    channel: 'general',
+    text: 'scheduled reminder',
+    first: '2026-12-18T07:00:00.000Z',
+    next: '2026-12-18T07:00:00.000Z',
+    state: 'pending',
+    sent: 0,
+    by: { profile: 'dsh' },
+    createdAt: '2026-12-18T06:00:00.000Z',
+  }
+  await tables.schedules.put('all', schedules)
+  assert.equal(store.nextSchedule().id, 's1')
+  assert.equal(await store.fireSchedule('s1', Date.parse('2026-12-18T06:59:00.000Z')), null)
+  const fired = await store.fireSchedule('s1', Date.parse('2026-12-18T07:00:00.000Z'))
+  assert.equal(fired.message.text, 'scheduled reminder')
+  assert.equal(fired.schedule.state, 'completed')
+  assert.equal(store.nextSchedule(), null)
+  assert.ok(store.read({ view: 'events' }).events.some((event) => event.text === undefined && event.message?.text === 'scheduled reminder'))
+})

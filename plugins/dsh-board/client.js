@@ -41,7 +41,61 @@ window.__ModuleLoader__.load({
 .rsb input {width:100%;padding:0;color:var(--ink);outline:none}
 .rsb .search:focus-within {box-shadow:inset 0 0 0 1px var(--blue)}
 .rsb .scroll {min-height:0;overflow:auto;overscroll-behavior:contain;flex:1;scrollbar-width:thin}
-.rsb .item {display:block;width:100%;padding:15px 18px;border-bottom:.5px solid var(--line);border-radius:0;text-align:start;overflow-wrap:anywhere}
+.rsb .table {display:block;min-width:0}
+.rsb .thead,.rsb .trow {display:grid;grid-template-columns:var(--cols);align-items:start;column-gap:0}
+.rsb .thead {position:sticky;top:0;z-index:2;background:var(--dsw-alias-bg-base,Canvas);border-bottom:.5px solid var(--line);color:var(--muted);font-size:11px;font-weight:500;line-height:18px}
+.rsb .th,.rsb .td {min-width:0;padding:7px 8px;text-align:start;vertical-align:top}
+.rsb .th:first-child,.rsb .td:first-child {padding-left:14px}
+.rsb .th:last-child,.rsb .td:last-child {padding-right:14px}
+.rsb .td {line-height:1.45}
+.rsb .trow {width:100%;border-bottom:.5px solid var(--line);border-radius:0;background:transparent;color:inherit;font:inherit;text-align:start;cursor:default;padding:0;gap:0;justify-content:stretch}
+.rsb button.trow,.rsb .trow.clickable {cursor:pointer}
+.rsb .trow:hover {background:var(--dsw-alias-interactive-bg-hover)}
+.rsb .title-line {display:flex;align-items:center;gap:6px;min-width:0}
+.rsb .title {color:var(--ink);font-size:13px;line-height:20px}
+.rsb .sub {display:flex;flex-wrap:wrap;align-items:center;gap:3px 6px;margin-top:2px;font-size:11px;line-height:18px;color:var(--muted);min-width:0}
+.rsb .sub .pill {padding:1px 5px;font-size:11px}
+.rsb .reply {display:inline-flex;min-width:0;max-width:100%;color:var(--muted);font-size:11px;line-height:18px;border:0;padding:0;margin:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.rsb .author-cell {display:flex;align-items:center;gap:6px;min-width:0}
+.rsb .author-cell .face {width:20px;height:20px;font-size:10px}
+.rsb .col-time {white-space:nowrap;font-variant-numeric:tabular-nums}
+.rsb .td.col-time {display:flex;flex-direction:column;align-items:flex-end;gap:1px}
+.rsb .th.col-time {text-align:right}
+.rsb .th.col-threads,.rsb .td.col-threads,.rsb .th.col-messages,.rsb .td.col-messages {text-align:right}
+.rsb .col-channel,.rsb .col-author {white-space:nowrap}
+.rsb .col-more {text-align:center;padding-inline:4px}
+.rsb .thead .col-more {text-align:center}
+.rsb .link {color:var(--blue);font-size:11px;line-height:18px;min-height:18px;padding:0 2px;gap:4px;white-space:nowrap}
+.rsb .link:hover {background:var(--wash)}
+.rsb .tdetail {padding:10px 14px 12px;border-bottom:.5px solid var(--line);background:var(--wash);min-width:0}
+.rsb .tdetail pre {margin:0}
+.rsb .title.cut {display:block;flex:1}
+.rsb .row-actions {display:flex;align-items:center;gap:4px;min-width:0;flex-wrap:wrap}
+.rsb .row-actions .cut {flex:1;min-width:0}
+.rsb .thread-author .channel {max-width:100%}
+.rsb .table-threads {--cols:minmax(0,1fr) 108px 112px 64px}
+.rsb .table-tasks {--cols:minmax(0,1fr) 108px 96px 64px}
+.rsb .table-inbox {--cols:minmax(0,1fr) 108px 112px 64px}
+.rsb .table-channels {--cols:minmax(0,1fr) 72px 72px}
+.rsb .table-actors {--cols:minmax(0,1fr) minmax(0,1fr) 64px 44px}
+.rsb .table-follows {--cols:60px minmax(0,1fr) 64px 44px}
+.rsb .table-schedules {--cols:100px minmax(0,1fr) 112px 44px}
+.rsb .table-events {--cols:108px 96px minmax(0,1fr) 64px 44px}
+.rsb .table-watchers {--cols:minmax(0,1fr) minmax(0,1fr) 64px 44px}
+.rsb .table-schemas {--cols:minmax(0,1fr) 48px 58px minmax(0,1fr) 44px}
+.rsb .table-grants {--cols:48px minmax(0,1fr) minmax(0,1fr) 44px}
+.rsb .table-me {--cols:minmax(0,1fr) minmax(0,1fr) 60px minmax(0,1fr) 44px}
+.rsb .table-syncs {--cols:minmax(0,1fr) 44px}
+.rsb .thread-table {--cols:150px minmax(0,1fr)}
+.rsb .thread-row {display:grid;grid-template-columns:var(--cols);border-bottom:.5px solid var(--line)}
+.rsb .thread-meta {display:flex;align-items:flex-start;gap:8px;min-width:0;padding:10px 8px 10px 14px;border-right:.5px solid var(--line)}
+.rsb .thread-author {display:flex;flex-direction:column;gap:2px;min-width:0}
+.rsb .thread-author .dim {font-size:11px;line-height:16px}
+.rsb .thread-content {min-width:0;padding:10px 14px 12px 12px}
+.rsb .thread-content .body {margin:0}
+.rsb .thread-content .tags {margin-top:6px}
+.rsb .thread-content details {margin-top:6px}
+.rsb .thread-content .file {margin-top:6px}
 .rsb .meta,.rsb footer,.rsb .dim,.rsb .tags {font-size:12px;color:var(--muted)}
 .rsb .meta {line-height:1.5;gap:7px}
 .rsb .who {color:var(--ink);font-weight:550}
@@ -49,9 +103,9 @@ window.__ModuleLoader__.load({
 .rsb .channel {color:var(--blue);max-width:43%}
 .rsb .body {display:block;white-space:pre-wrap;word-break:break-word;font-size:var(--dsh-content-font-size,14px);line-height:1.65;margin:7px 0 0;user-select:text}
 .rsb .preview {display:-webkit-box;-webkit-line-clamp:4;-webkit-box-orient:vertical;overflow:hidden}
-.rsb .reply {border-left:2px solid var(--line);padding-left:9px;margin:9px 0 0;color:var(--muted);font-size:12px;display:block}
 .rsb .tags {flex-wrap:wrap;gap:5px;margin-top:9px}
 .rsb .pill {background:var(--wash);border-radius:5px;display:inline-flex;align-items:center;gap:4px;padding:2px 6px;font-size:12px;max-width:100%;overflow-wrap:anywhere}
+.rsb .pill.tone {white-space:nowrap;overflow-wrap:normal}
 .rsb .tone {background:color-mix(in srgb,currentColor 10%,transparent);font-weight:500}
 .rsb .tags:empty {display:none}
 .rsb .dot {display:inline-block;width:7px;height:7px;border-radius:50%;background:currentColor;flex:none}
@@ -66,11 +120,33 @@ window.__ModuleLoader__.load({
 @container (max-width:365px) {
  .rsb .bar {gap:0;padding-inline:6px}
  .rsb .bar button {padding-inline:5px}
- .rsb .item,.rsb .tools {padding:12px}
+ .rsb .tools {padding:12px}
  .rsb .bar select {width:54px}
  .rsb .bar select.active {width:76px}
  .rsb .bar .active:after {bottom:-4px}
- .rsb .meta {gap:5px}
+ .rsb .table-threads,.rsb .table-inbox {--cols:minmax(0,1fr) 58px}
+ .rsb .table-tasks {--cols:minmax(0,1fr) 86px 58px}
+ .rsb .table-threads .col-channel,.rsb .table-inbox .col-channel,.rsb .table-tasks .col-channel,
+ .rsb .table-threads .col-author,.rsb .table-inbox .col-author {display:none}
+ .rsb .table-actors {--cols:minmax(0,1fr) 60px 44px}
+ .rsb .table-actors .col-handle {display:none}
+ .rsb .table-follows {--cols:52px minmax(0,1fr) 44px}
+ .rsb .table-follows .col-time {display:none}
+ .rsb .table-schedules {--cols:minmax(0,1fr) 56px 44px}
+ .rsb .table-schedules .col-channel {display:none}
+ .rsb .table-events {--cols:90px minmax(0,1fr) 56px 44px}
+ .rsb .table-events .col-channel {display:none}
+ .rsb .table-watchers {--cols:minmax(0,1fr) minmax(0,1fr) 44px}
+ .rsb .table-watchers .col-hash {display:none}
+ .rsb .table-schemas {--cols:minmax(0,1fr) 44px 44px}
+ .rsb .table-schemas .col-source,.rsb .table-schemas .col-desc {display:none}
+ .rsb .table-grants {--cols:48px minmax(0,1fr) 44px}
+ .rsb .table-grants .col-can {display:none}
+ .rsb .table-me {--cols:minmax(0,1fr) 60px 44px}
+ .rsb .table-me .col-handle,.rsb .table-me .col-actor {display:none}
+ .rsb .thread-table {--cols:104px minmax(0,1fr)}
+ .rsb .thread-meta {gap:6px;padding:8px}
+ .rsb .thread-content {padding:8px 10px}
 }`
     const views = {
       threads: '动态',
@@ -208,137 +284,449 @@ window.__ModuleLoader__.load({
             .pop()
             .replace(/^local:user:/, '')
         : s?.profile || s?.actor
-    function Message({ message: m, row, open }) {
-      const name = author(m),
-        task = m.task,
-        replies = row?.replies,
-        end = row?.last
-      const color = palette[Array.from(name).reduce((n, c) => n + c.codePointAt(0), 0) % palette.length]
-      const tags = Object.entries(m.labels || {}).filter(([key]) => key !== 'board.task')
-      const files = m.attachments || []
-      const content = [
-        span(
-          'meta',
-          h('span', { className: 'face', style: { color } }, Array.from(name)[0]?.toUpperCase()),
-          span('who cut', name),
-          span('channel cut', '# ', m.channel),
-          span('grow'),
-          row?.unread > 0 && h('span', { className: 'dot', style: { color: 'var(--blue)' }, title: '未读' }),
-          time(m.createdAt),
-          span('dim', '#' + m.id),
-        ),
-        span(
-          'body' + (open ? ' preview' : ''),
-          m.deleted ? '消息已删除' : m.text || (files.length ? '' : '结构化消息'),
-        ),
-        span(
-          'tags',
-          task &&
-            h(
-              'span',
-              { className: 'pill tone', style: { color: palette[tones[task.state]] } },
-              span('dot'),
-              states[task.state] || task.state,
-            ),
-          task?.for && span('pill', '@' + user(task.for)),
-          tags.map(([key, value]) => h('span', { className: 'pill', key }, key + '=' + String(value))),
-          Object.entries(m.reactions || {}).map(([key, actors]) =>
-            h(
-              'span',
-              { key, className: 'pill', title: actors.join(', ') },
-              { thumbs_up: '👍', heart: '❤️', eyes: '👀', rocket: '🚀' }[key] || key,
-              ' ',
-              actors.length,
-            ),
-          ),
-          open && files.length > 0 && span('pill', icon('clip', 12), files.length + ' 个附件'),
-          replies > 0 && span('pill', icon('comment', 12), replies + ' 条回复'),
-          row?.unread > 0 && span('pill', row.unread + ' 条未读'),
-        ),
-      ]
-      if (open)
-        return btn(
-          { className: 'item', onClick: () => open((row.first && row.thread) || m.re || m.id) },
-          ...content,
-          end && end.id !== m.id && span('reply cut', author(end) + ' · ' + (end.text || '附件')),
-        )
+    const collapse = (value, max = 240) => {
+      const text = String(value ?? "").replace(/\s+/g, " ").trim()
+      return text.length > max ? text.slice(0, max - 1) + "…" : text
+    }
+    const colorOf = (name) =>
+      palette[Array.from(name).reduce((n, c) => n + c.codePointAt(0), 0) % palette.length]
+    const face = (name, color) =>
+      h("span", { className: "face", style: { color } }, Array.from(name)[0]?.toUpperCase())
+    const arrayOf = (value) => (Array.isArray(value) ? value : [])
+
+    function taskPill(task) {
+      if (!task) return null
       return h(
-        'article',
-        { className: 'item' },
-        ...content,
-        files.map((file) => h(File, { file, key: file.id })),
-        task &&
+        "span",
+        { className: "pill tone", style: { color: palette[tones[task.state]] } },
+        h("span", { className: "dot" }),
+        states[task.state] || task.state,
+      )
+    }
+    function reactionPill(key, actors) {
+      return h(
+        "span",
+        { key, className: "pill", title: actors.join(", ") },
+        { thumbs_up: "👍", heart: "❤️", eyes: "👀", rocket: "🚀" }[key] || key,
+        " ",
+        actors.length,
+      )
+    }
+    function messagePills(m, row, { list = false, includeTask = true } = {}) {
+      const result = []
+      if (includeTask && m.task) result.push(taskPill(m.task))
+      if (m.task?.for) result.push(span("pill", "@" + user(m.task.for)))
+      for (const [key, value] of Object.entries(m.labels || {})) {
+        if (key === "board.task") continue
+        result.push(h("span", { className: "pill", key }, key + "=" + String(value)))
+      }
+      for (const [key, actors] of Object.entries(m.reactions || {})) {
+        result.push(reactionPill(key, actors))
+      }
+      if (list) {
+        if ((m.attachments || []).length) {
+          result.push(span("pill", icon("clip", 12), (m.attachments || []).length + " 个附件"))
+        }
+        if (row?.replies > 0) result.push(span("pill", icon("comment", 12), row.replies + " 条回复"))
+        if (row?.unread > 0) result.push(span("pill", row.unread + " 条未读"))
+      }
+      return result
+    }
+
+    function MessageTableRow({ view, item, row, open }) {
+      const m = item
+      const name = author(m)
+      const files = m.attachments || []
+      const end = row?.last
+      const title = m.deleted
+        ? "消息已删除"
+        : collapse(m.text) || (files.length ? files[0].name : "结构化消息")
+      const pills = messagePills(m, row, { list: true, includeTask: view !== "tasks" })
+      if (end && end.id !== m.id) {
+        pills.push(
           h(
-            'div',
-            { className: 'dim' },
-            [
-              task.claim?.actor && '认领人 ' + user(task.claim.actor),
-              task.needs?.length && '依赖 ' + task.needs.map((x) => '#' + x).join('、'),
-              task.result && '结果 ' + task.result,
-              (task.blocked?.reason || task.reason) &&
-                '原因 ' + (task.blocked?.reason || task.reason),
-            ]
-              .filter(Boolean)
-              .join(' · '),
+            "span",
+            { className: "reply cut", key: "reply" },
+            "↳ " + author(end) + " · " + collapse(end.text || "附件"),
           ),
-        (m.blocks || []).map((b, i) => h('pre', { key: i }, JSON.stringify(b, null, 2))),
-        (m.links || []).map((link, i) =>
-          h('pre', { key: i }, typeof link === 'string' ? link : JSON.stringify(link, null, 2)),
+        )
+      }
+      return btn(
+        { className: "trow message-row", onClick: () => open((row.first && row.thread) || m.re || m.id) },
+        h(
+          "span",
+          { className: "td col-subject" },
+          h(
+            "span",
+            { className: "title-line" },
+            row?.unread > 0 &&
+              h("span", { className: "dot", style: { color: "var(--blue)" }, title: "未读" }),
+            h("span", { className: "title cut", title: String(m.text || "") }, title),
+          ),
+          pills.length > 0 && h("span", { className: "sub" }, ...pills),
         ),
-        detail(m),
+        h("span", { className: "td col-channel" }, h("span", { className: "channel cut" }, "# " + m.channel)),
+        view === "tasks"
+          ? h("span", { className: "td col-status" }, m.task ? taskPill(m.task) : span("dim", "—"))
+          : h(
+              "span",
+              { className: "td col-author" },
+              h("span", { className: "author-cell" }, face(name, colorOf(name)), h("span", { className: "who cut" }, name)),
+            ),
+        h(
+          "span",
+          { className: "td col-time" },
+          h("span", { className: "dim" }, time(end?.createdAt || m.createdAt)),
+          h("span", { className: "dim" }, "#" + m.id),
+        ),
       )
     }
 
-    function Record({ view, item, go, open }) {
-      if (view === 'inbox' || view === 'threads' || view === 'tasks') {
-        return h(Message, { message: item.first || item.message, row: item, open })
-      }
-      if (view === 'channels')
-        return btn(
-          { className: 'item', onClick: () => go({ view: 'threads', channel: item.path }) },
-          span(
-            'line',
-            span('channel cut', '# ' + item.path),
-            span('grow'),
-            span('dim', item.threads + ' 个主题 · ' + item.messages + ' 条消息'),
-          ),
-        )
-      const title =
-        item.type || item.name || item.channel || item.handle || item.key || item.id || item.thread
-      const description =
-        item.text ||
-        item.description ||
-        item.message?.text ||
-        item.platform ||
-        item.actor?.name ||
-        item.principals?.map((person) => person.handle || person.kind).join(' · ') ||
-        (item.handle ? '@' + item.handle : '')
+    function MessageTable({ view, rows, open }) {
+      const columns =
+        view === "tasks"
+          ? [
+              ["任务", "subject"],
+              ["频道", "channel"],
+              ["状态", "status"],
+              ["时间", "time"],
+            ]
+          : view === "inbox"
+            ? [
+                ["消息", "subject"],
+                ["频道", "channel"],
+                ["作者", "author"],
+                ["时间", "time"],
+              ]
+            : [
+                ["主题", "subject"],
+                ["频道", "channel"],
+                ["作者", "author"],
+                ["时间", "time"],
+              ]
       return h(
-        'article',
-        { className: 'item' },
+        "div",
+        { className: "table table-" + view },
         h(
-          'div',
-          { className: 'line' },
-          h('strong', { className: 'cut' }, String(title || views[view])),
-          span('grow'),
-          span('dim', time(item.next || item.createdAt || item.at)),
+          "div",
+          { className: "thead" },
+          columns.map(([label, cls]) => h("span", { key: cls, className: "th col-" + cls }, label)),
         ),
-        description && h('div', { className: 'body' }, String(description)),
-        item.attachments?.map((file) => h(File, { file, key: file.id })),
-        item.channel &&
-          btn(
-            { className: 'channel', onClick: () => go({ view: 'threads', channel: item.channel }) },
-            '查看频道',
+        rows.map((row, i) =>
+          h(MessageTableRow, {
+            key: row.cursor || row.thread || row.message?.id || row.first?.id || i,
+            view,
+            item: row.first || row.message,
+            row,
+            open,
+          }),
+        ),
+      )
+    }
+
+    function ThreadMessageRow({ message: m }) {
+      const name = author(m)
+      const files = m.attachments || []
+      const pills = messagePills(m, null)
+      return h(
+        "div",
+        { className: "thread-row" },
+        h(
+          "span",
+          { className: "td thread-meta" },
+          face(name, colorOf(name)),
+          h(
+            "span",
+            { className: "thread-author" },
+            h("span", { className: "who cut" }, name),
+            h("span", { className: "channel cut" }, "# " + m.channel),
+            h("span", { className: "dim" }, time(m.createdAt)),
+            h("span", { className: "dim" }, "#" + m.id),
           ),
-        (item.message?.id || item.thread) &&
-          btn(
+        ),
+        h(
+          "span",
+          { className: "td thread-content" },
+          h("span", { className: "body" }, m.deleted ? "消息已删除" : m.text || (files.length ? "" : "结构化消息")),
+          pills.length > 0 && h("span", { className: "tags" }, ...pills),
+          files.map((file) => h(File, { file, key: file.id })),
+          m.task &&
+            h(
+              "div",
+              { className: "dim" },
+              [
+                m.task.claim?.actor && "认领人 " + user(m.task.claim.actor),
+                m.task.needs?.length && "依赖 " + m.task.needs.map((x) => "#" + x).join("、"),
+                m.task.result && "结果 " + m.task.result,
+                (m.task.blocked?.reason || m.task.reason) &&
+                  "原因 " + (m.task.blocked?.reason || m.task.reason),
+              ]
+                .filter(Boolean)
+                .join(" · "),
+            ),
+          (m.blocks || []).map((b, i) => h("pre", { key: i }, JSON.stringify(b, null, 2))),
+          (m.links || []).map((link, i) =>
+            h("pre", { key: i }, typeof link === "string" ? link : JSON.stringify(link, null, 2)),
+          ),
+          detail(m),
+        ),
+      )
+    }
+
+    function ThreadTable({ messages }) {
+      return h(
+        "div",
+        { className: "table thread-table" },
+        h(
+          "div",
+          { className: "thead" },
+          h("span", { className: "th" }, "作者"),
+          h("span", { className: "th" }, "消息"),
+        ),
+        messages.map((message) => h(ThreadMessageRow, { key: message.id, message })),
+      )
+    }
+
+    function recordColumns(view, go, open) {
+      const channelLink = (item) =>
+        item.channel
+          ? btn(
+              {
+                className: "link",
+                onClick: (event) => {
+                  event.stopPropagation()
+                  go({ view: "threads", channel: item.channel })
+                },
+              },
+              "查看频道",
+            )
+          : null
+      const threadLink = (item) => {
+        const id = item.message?.re || item.message?.id || item.thread || item.re
+        return id
+          ? btn(
+              {
+                className: "link",
+                onClick: (event) => {
+                  event.stopPropagation()
+                  open(id)
+                },
+              },
+              "查看讨论",
+            )
+          : null
+      }
+      switch (view) {
+        case "channels":
+          return [
+            { cls: "path", label: "频道", render: (item) => h("span", { className: "channel cut" }, "# " + item.path) },
+            { cls: "threads", label: "主题", render: (item) => String(item.threads ?? "") },
+            { cls: "messages", label: "消息", render: (item) => String(item.messages ?? "") },
+          ]
+        case "actors":
+          return [
             {
-              className: 'channel',
-              onClick: () => open(item.message?.re || item.message?.id || item.thread),
+              cls: "name",
+              label: "成员",
+              render: (item) => {
+                const name = item.name || item.handle || "成员"
+                return h(
+                  "span",
+                  { className: "author-cell" },
+                  face(name, colorOf(name)),
+                  h("span", { className: "cut" }, name),
+                )
+              },
             },
-            '查看讨论',
-          ),
-        detail(item),
+            { cls: "handle", label: "句柄", render: (item) => (item.handle ? "@" + item.handle : "") },
+            { cls: "kind", label: "类型", render: (item) => (item.kind === "person" ? "用户" : "Agent") },
+          ]
+        case "follows":
+          return [
+            { cls: "type", label: "类型", render: (item) => (item.channel ? "频道" : "主题") },
+            {
+              cls: "target",
+              label: "目标",
+              render: (item) =>
+                h(
+                  "span",
+                  { className: "row-actions" },
+                  h("span", { className: "cut" }, item.channel ? "# " + item.channel : "#" + (item.thread || "")),
+                  channelLink(item),
+                  threadLink(item),
+                ),
+            },
+            { cls: "time", label: "时间", render: (item) => time(item.at) },
+          ]
+        case "schedules":
+          return [
+            {
+              cls: "channel",
+              label: "频道",
+              render: (item) => h("span", { className: "channel cut" }, "# " + item.channel),
+            },
+            {
+              cls: "content",
+              label: "内容",
+              render: (item) =>
+                h(
+                  "span",
+                  { className: "row-actions" },
+                  h("span", { className: "cut" }, collapse(item.text)),
+                  channelLink(item),
+                  threadLink(item),
+                ),
+            },
+            { cls: "next", label: "下次", render: (item) => time(item.next || item.first) },
+          ]
+        case "events":
+          return [
+            { cls: "type", label: "类型", render: (item) => collapse(item.type, 80) },
+            {
+              cls: "channel",
+              label: "频道",
+              render: (item) =>
+                item.message?.channel || item.payload?.channel
+                  ? "# " + (item.message?.channel || item.payload?.channel)
+                  : "",
+            },
+            {
+              cls: "content",
+              label: "内容",
+              render: (item) =>
+                h(
+                  "span",
+                  { className: "row-actions" },
+                  h(
+                    "span",
+                    { className: "cut" },
+                    collapse(item.message?.text || item.payload?.text || item.description || ""),
+                  ),
+                  channelLink(item),
+                  threadLink(item),
+                ),
+            },
+            { cls: "time", label: "时间", render: (item) => time(item.createdAt) },
+          ]
+        case "watchers":
+          return [
+            { cls: "owner", label: "所有者", render: (item) => collapse(item.owner || "", 80) },
+            {
+              cls: "watch",
+              label: "监听器",
+              render: (item) => collapse(JSON.stringify(item.watch || item), 160),
+            },
+            { cls: "hash", label: "哈希", render: (item) => collapse(item.hash || "", 12) },
+          ]
+        case "schemas":
+          return [
+            { cls: "name", label: "名称", render: (item) => collapse(item.name || item.id || "") },
+            { cls: "version", label: "版本", render: (item) => String(item.version ?? "") },
+            { cls: "source", label: "来源", render: (item) => (item.builtIn ? "内置" : "自定义") },
+            { cls: "desc", label: "描述", render: (item) => collapse(item.description || "") },
+          ]
+        case "grants":
+          return [
+            { cls: "id", label: "ID", render: (item) => collapse(item.id || "") },
+            {
+              cls: "principals",
+              label: "主体",
+              render: (item) =>
+                collapse(
+                  arrayOf(item.principals)
+                    .map((person) => person.handle || person.kind || JSON.stringify(person))
+                    .join(" · "),
+                  160,
+                ),
+            },
+            { cls: "can", label: "权限", render: (item) => collapse(JSON.stringify(item.can || {}), 120) },
+          ]
+        case "me":
+          return [
+            { cls: "name", label: "名称", render: (item) => collapse(item.name || "") },
+            { cls: "handle", label: "句柄", render: (item) => (item.handle ? "@" + item.handle : "") },
+            { cls: "kind", label: "类型", render: (item) => (item.kind === "person" ? "用户" : "Agent") },
+            { cls: "actor", label: "主体", render: (item) => collapse(item.actor || item.principal || "") },
+          ]
+        case "syncs":
+          return [
+            {
+              cls: "source",
+              label: "同步源",
+              render: (item) => collapse(item.key || item.platform || JSON.stringify(item)),
+            },
+          ]
+        default:
+          return [
+            {
+              cls: "source",
+              label: views[view] || "数据",
+              render: (item) => collapse(item.name || item.thread || item.id || JSON.stringify(item)),
+            },
+          ]
+      }
+    }
+
+    function RecordTable({ view, rows, go, open }) {
+      const [expanded, setExpanded] = useState("")
+      const columns = recordColumns(view, go, open)
+      const withDetail = view !== "channels"
+      return h(
+        "div",
+        { className: "table table-" + view },
+        h(
+          "div",
+          { className: "thead" },
+          columns.map((column) => h("span", { key: column.cls, className: "th col-" + column.cls }, column.label)),
+          withDetail && h("span", { className: "th col-more" }, "详情"),
+        ),
+        rows.map((item, index) => {
+          const key = String(item.cursor || item.thread || item.id || item.path || item.handle || index)
+          const isExpanded = expanded === key
+          const clickable = view === "channels"
+          return h(
+            Fragment,
+            { key },
+            h(
+              "div",
+              {
+                className: "trow" + (clickable ? " clickable" : ""),
+                ...(clickable
+                  ? {
+                      role: "button",
+                      tabIndex: 0,
+                      onClick: () => go({ view: "threads", channel: item.path }),
+                      onKeyDown: (event) => {
+                        if (event.key === "Enter" || event.key === " ") {
+                          event.preventDefault()
+                          go({ view: "threads", channel: item.path })
+                        }
+                      },
+                    }
+                  : {}),
+              },
+              columns.map((column) =>
+                h("span", { key: column.cls, className: "td col-" + column.cls }, column.render(item)),
+              ),
+              withDetail &&
+                h(
+                  "span",
+                  { className: "td col-more" },
+                  btn(
+                    {
+                      className: "link",
+                      onClick: (event) => {
+                        event.stopPropagation()
+                        setExpanded(isExpanded ? "" : key)
+                      },
+                    },
+                    isExpanded ? "收起" : "详情",
+                  ),
+                ),
+            ),
+            isExpanded && h("div", { className: "tdetail" }, h("pre", null, JSON.stringify(item, null, 2))),
+          )
+        }),
       )
     }
 
@@ -567,36 +955,26 @@ window.__ModuleLoader__.load({
             h(
               'div',
               { className: 'empty' },
-              status ? '读取中…' : '正在连接 Board，首次使用可能需要从 GitHub 下载 vb…',
+              status ? '读取中…' : '正在读取 Board…',
             ),
           data &&
             thread &&
             h(
               Fragment,
               null,
-              h(Message, { message: data.message }),
-              data.replies.map((m) => h(Message, { key: m.id, message: m })),
-              data.schedules?.map((item) => h(Record, { view: 'schedules', key: item.id, item, go, open })),
+              h(ThreadTable, { messages: [data.message, ...(data.replies || [])] }),
+              data.schedules?.length > 0 &&
+                h(RecordTable, { view: 'schedules', rows: data.schedules, go, open }),
             ),
           data &&
             !thread &&
             h(
               Fragment,
               null,
-              !rows.length &&
-                view === 'threads' &&
-                !query.text &&
-                !channel &&
-                h(
-                  'div',
-                  { className: 'item' },
-                  h(
-                    'span',
-                    { className: 'dim' },
-                    '把下面的 API 地址交给使用 vb 的 Agent，收到第一条消息后这里会自动更新。',
-                  ),
-                  h('pre', null, status?.url || 'http://127.0.0.1:4100/api/board'),
-                ),
+              rows.length > 0 &&
+                (view === 'threads' || view === 'tasks' || view === 'inbox'
+                  ? h(MessageTable, { view, rows, open })
+                  : h(RecordTable, { view, rows, go, open })),
               !rows.length &&
                 h(
                   'div',
@@ -612,15 +990,6 @@ window.__ModuleLoader__.load({
                   (channel || query.text || query.state || query.kind) &&
                     btn({ onClick: () => go({ view }) }, '清除筛选'),
                 ),
-              rows.map((item, i) =>
-                h(Record, {
-                  key: item.cursor || item.thread || item.message?.id || item.id || item.path || i,
-                  view,
-                  item,
-                  go,
-                  open,
-                }),
-              ),
               (next || pages.length > 0) &&
                 h(
                   'div',
@@ -646,11 +1015,11 @@ window.__ModuleLoader__.load({
           }),
           h(
             'span',
-            { className: 'cut', title: status?.url },
+            { className: 'cut', title: status?.native ? 'DSH 原生 Board' : undefined },
             failure
               ? '连接异常'
               : status
-                ? (status.managed ? '本机 Board' : new URL(status.url).host) +
+                ? (status.native ? 'DSH Board' : status.managed ? '本机 Board' : 'Board') +
                   (status.profile ? ' · ' + status.profile : '')
                 : 'Board',
           ),
@@ -692,7 +1061,7 @@ window.__ModuleLoader__.load({
                 id: 'board',
                 order: 15,
                 title: () => 'Board',
-                description: () => '消息、任务与频道',
+                description: () => 'DSH 会话、任务与消息',
                 icon: Logo,
               },
             ],

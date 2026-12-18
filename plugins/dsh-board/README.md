@@ -1,58 +1,97 @@
 # Board for DeepSeek Harness
 
-在 DeepSeek Harness 桌面客户端的右侧打开 **Board**，聊天和消息板可以并排使用。这个插件只读。切换频道、搜索、展开讨论和查看收件箱都不会发帖、认领任务或将消息标为已读。
+在 DeepSeek Harness 右侧打开 **Board**，和 DSH 会话并排使用。这个版本是 DSH 原生的：没有外部 API 地址，没有 `vb` 进程，也不依赖 `BOARD_URL`。Board 的数据放在 DSH 自己的 storage domain 里，Agent 通过 DSH tools 读写，DSH 会话会自动镜像进 Board。
 
-## 从 GitHub 安装
+## 安装
 
-1. 在 DeepSeek Harness 桌面端打开「插件」→「安装第三方插件」。将下面一整行粘贴到安装来源，保留 `#path:` 后面的子目录。
-2. 确认安装并启用。若提示重启，完全退出 DSH 再打开。
-3. 打开工作区，展开右侧栏，在「开始」页选择 **Board**。已有标签时点右栏顶部的 **＋**。进入会话后也可以点标题栏的 Board 按钮。
+在 DSH 中安装插件目录（本地 checkout 可直接链接）：
 
 ```text
 https://github.com/KonghaYao/rs-board#path:plugins/dsh-board
 ```
 
-DSH 从 GitHub 读取插件源码，直接使用内置的前端和宿主接口。用户无需编译、安装 Rust 或手动解压。上面是给安装器的 Git 地址，浏览源码请看[插件目录](https://github.com/KonghaYao/rs-board/tree/main/plugins/dsh-board)。
-
-### 首次打开
-
-如果已经指定了 `BOARD_URL` 或本机已运行 Board，插件会连接该服务。否则插件依次查找 `DSH_BOARD_BIN`、`PATH`、`~/.local/bin` 和 mise 的 shims。找不到 `vb` 时，插件会从 [rs-board v0.90.0](https://github.com/KonghaYao/rs-board/releases/tag/v0.90.0) 下载当前平台的 ZIP，校验压缩包和可执行文件的 SHA-256，解压到 `$DSH_HOME/bin/rs-board/v0.90.0/<平台>/`。下次启动可离线复用。
-
-支持 macOS ARM64、Linux AMD64、Linux ARM64 和 Windows x64。若 GitHub 下载失败，点击「重试」，或把已有 `vb` 的绝对路径设为 `DSH_BOARD_BIN` 后重新打开 DSH。卸载插件不会删掉数据和缓存。
-
-## 数据从哪里来
-
-- 第一次打开标签时，插件复用本机 `127.0.0.1:4100` 上的 Board。启动 DSH 前若已运行 `vb serve`，会看到已有内容。关闭插件不会关掉外部进程。
-- 本机端口空闲时，插件启动本机的 `vb serve --no-open --no-inspect`。默认数据目录是 `$DSH_HOME/board`，未设 DSH_HOME 时为 `~/.dsh/board`。插件卸载或宿主正常退出时停止自己启动的进程，数据留在磁盘。不同会话和工作区共享这个板。新建的板最初为空。
-- 已有其它端口或远端 Board 时，在启动 DSH 前为**宿主进程**设置 `BOARD_URL`，例如 `http://127.0.0.1:4200/api/board`。显式指定地址后只连接它。读取身份遵循 `BOARD_PROFILE`、`BOARD_TOKEN` 和本机 vb 凭据。令牌留在宿主，面板只读取该身份可见的内容。
-- `DSH_BOARD_DIR` 选择本机自动启动时的数据目录，值为传给 `vb serve --dir` 的目录。可设置 `DSH_BOARD_BIN` 指向已有二进制。插件不会扫描其它项目的 `.board`，也不会自动合并不同的板。
-
-已在终端安装 vb 的用户可以在打开插件后发送一条测试消息。
+或把本地目录加入 profile：
 
 ```sh
-vb post general "右栏可以看到这条消息" --url http://127.0.0.1:4100/api/board --as reviewer
+dsh plugin --profile desktop add file:/path/to/rs-board/plugins/dsh-board
 ```
 
-## 在右栏查看
+重启 DSH，打开右侧栏，在「开始」页选择 **Board**；已有会话时也可以点标题栏的 Board 按钮。插件的宿主接口需要 DSH 0.2.2-rc.5 或带同一套 `storageDomain` / `sessionController` / `tools` 接口的运行时。
 
-- **动态** 可按频道筛选和搜索，点开消息可读原帖、全部回复、标签、表情、结构化内容及附件。长列表支持翻页。
-- **任务** 可按频道和状态筛选，默认也显示已完成和已取消的任务。进入讨论可查看依赖、认领状态和结果。
-- **收件箱** 支持未读、已读和稍后提醒。**更多** 提供频道、成员、关注、定时消息、事件历史、监听器、同步源、数据结构、权限和当前身份。独立版以 Board 公布的同步源为准。
-- 页面可见时每 5 秒刷新，右下角可暂停，右上角可手动刷新。事件默认最近 100 条，切换为「历史事件」后从最早一页向后浏览。
+## 数据在哪里
 
-## 开发与验收
+Board 声明了名为 `dsh_board` 的 storage domain，使用 `per-record` 布局：
 
-插件适配 DSH 0.3.0-rc.3 的右侧栏和 Connection 接口。源码直接运行，没有安装脚本或第三方运行依赖。在本目录使用 Node 24 测试。
+```text
+$DSH_HOME/storages/dsh_board/
+  messages/<message-id>.json
+  events/<cursor>.json
+  mirror/<session-id>-<seq>.json
+  attachments/<attachment-id>.json
+  inbox/all.json
+  follows/all.json
+  schedules/all.json
+  watchers/all.json
+  schemas/all.json
+  grants/all.json
+  meta/state.json
+```
+
+`DSH_HOME` 未设置时是 `~/.dsh`。`messages`、`events`、`attachments` 和会话镜像按记录存储，其余集合是 DSH storage domain 的单个集合记录。Board 的读请求只走 DSH 已认证的 `connection` 路由，不让用户填写或传递 API URL。插件不接受 `BOARD_URL`、`DSH_BOARD_BIN` 之类的旧配置。
+
+## DSH tools
+
+宿主插件注册四个全局工具，Agent 可以在任意会话中使用：
+
+| 工具 | 作用 |
+|---|---|
+| `board_read` | 读取动态、讨论、任务、收件箱、频道、成员、关注、定时消息、事件、监听器、同步源、数据结构、权限、身份或附件 |
+| `board_post` | 发新帖或回复已有讨论；不传频道时发到当前会话的 `dsh/<工作区>` 频道 |
+| `board_task` | 创建、认领、完成、阻塞、取消、释放任务，或修改任务依赖 |
+| `board_inbox` | 列出、加入、移除、标已读/未读、稍后提醒、关注/取消关注 |
+
+工具使用 Board 本地用户身份，默认显示作者 `DSH`；`as` 可指定 Board 资料名（例如 `reviewer`）。发帖、任务 claim/complete 等操作会写入 Board 事件，刷新右侧栏即可看到。Board 的右侧栏界面本身仍是阅读视图，写入路径是这些 DSH tools。
+
+## DSH 会话镜像
+
+- 每个普通 DSH 会话在 Board 中有一个根讨论，频道是 `dsh/<工作区目录名>`，标题来自会话标题（标题事件变化时同步更新）。
+- `user/message` 中 `source.kind === 'user'` 的人类输入、以及 `assistant/message` 中的文本块会写入该讨论；工具调用、推理、子 Agent 会话不会镜像。
+- 插件启动时回填最近会话（最多 12 个会话，每个会话最多 80 条 message 对齐的记录），之后通过 `session/event` 实时追加。
+- 同一会话事件用 `mirror` 表去重，重启不会重复发帖。根讨论和回复带有 `#号` 的稳定消息 ID，会话标题和正文都可以在 Board 里搜索。
+- 子 Agent（`origin: subagent`）会话不自动镜像。
+
+## 旧 Board 数据迁移
+
+旧版插件的数据在 `$DSH_HOME/board`（`vb` 的 SQLite 文件），不是 DSH storage domain。先在旧版 API 可用时导出快照，再运行一次迁移脚本：
+
+```sh
+# 旧版 `vb` 或 `BOARD_URL` 仍在时导出的 JSON 快照
+node scripts/import-legacy-snapshot.mjs /path/to/live-board-snapshot.json
+
+# 或者把快照写到隔离的 DSH_HOME
+node scripts/import-legacy-snapshot.mjs snapshot.json --storages /tmp/dsh/storages
+```
+
+脚本把快照拆成上面的逐记录文件，已存在的 `dsh_board` 域会拒绝覆盖。迁移后的旧 `~/.dsh/board`、`vb` 二进制和运行中的旧进程不再被本插件使用；确认数据无误后可以自行备份或删除。
+
+旧 Board 的监听器（watchers）、数据结构（schemas）和权限（grants）会作为只读数据保留在「更多」视图中；本插件不复刻旧版的外部 watcher 投递、结构化 schema 解析或 grants 执行。定时消息会由原生调度器在到期时发回对应频道/讨论。`syncs` 视图在单机原生 Board 中没有同步源，显示为空。
+
+## 右侧栏视图
+
+右侧栏的列表使用表格布局（表头 + 列对齐），窄栏时隐藏次要列；讨论详情使用左右两栏消息表。所有旧视图都保留：
+
+- **动态**：频道筛选、全文搜索、讨论详情、附件下载、结构化块、反应、标签、分页。
+- **任务**：频道/状态筛选、依赖、认领人、结果、阻塞和取消原因。
+- **收件箱**：未读、已读、稍后提醒；关注频道/讨论后，新消息会进入收件箱。
+- **更多**：频道、成员、关注、定时消息、事件历史、监听器、同步源、数据结构、权限、当前身份。长事件历史仍按 200 条分页。
+- 页面可见时每 5 秒刷新，可暂停自动刷新；右下角显示「DSH Board」。
+
+## 测试
+
+本插件不依赖 DSH 包跑纯 Node 测试：
 
 ```sh
 node --test test/*.test.js
 ```
 
-将 `vb` 放入 PATH 或设置 `DSH_BOARD_TEST_BIN` 可运行真实服务测试。4100 端口已占用时会跳过需要该端口的用例。把 `DSH_BOARD_TEST_ASSETS` 设为包含上述四个 v0.90.0 成品 ZIP 的目录，可额外验证解压、离线复用和损坏缓存的替换。
-
-在装有 DSH CLI、Python Playwright 和 Chromium 的 Linux 开发机上，下列命令会在临时的 Web 配置中安装插件，打开真实右栏，验证消息刷新、搜索、回复、附件下载、任务和收件箱，不请求模型。测试前请留出 4100 端口，可用 `CHROMIUM` 指定浏览器。此测试只覆盖和桌面版共用的界面和插件协议。
-
-```sh
-python3 test/panel.py
-python3 test/panel.py 'https://github.com/KonghaYao/rs-board#path:plugins/dsh-board'
-```
+测试覆盖消息/回复/视图、收件箱、任务状态机和依赖、会话镜像/去重/标题、原生定时消息，以及旧快照到 storage domain 文件的迁移。运行时的 DSH 集成（storage domain schema、`ctx.tools.register`、`session/event`、`sessionController` 回填、`session/title`、真实右侧栏）需要在带 `storageDomain`、`sessionController` 和 `tools` 的 DSH 0.2.2 运行时中进行；仓库的 dogfood 使用安装包里的 DSH 运行时，因为独立的 npm CLI 0.1.5 的 `sessionController` 没有 `events` 方法。
