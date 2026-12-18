@@ -34,6 +34,9 @@ const LEASE_MS = 15 * 60_000
 const OPEN_STATES = new Set(['ready', 'waiting', 'claimed', 'blocked'])
 const TERMINAL_STATES = new Set(['completed', 'failed', 'canceled'])
 const TASK_STATES = new Set(['ready', 'waiting', 'claimed', 'blocked', 'completed', 'failed', 'canceled'])
+const TASK_STATUS_ORDER = ['ready', 'waiting', 'claimed', 'blocked', 'completed', 'failed', 'canceled']
+const TASK_STATUS_RANK = new Map(TASK_STATUS_ORDER.map((status, index) => [status, index]))
+const OTHER_STATUS_RANK = 99
 
 const ISO = (value) => new Date(value).toISOString()
 const array = (value) => (Array.isArray(value) ? value : [])
@@ -43,6 +46,45 @@ const cleanTitle = (value) =>
 const cleanChannel = (value) => (typeof value === 'string' ? value.trim().replace(/^#\s*/, '') : '')
 const cleanText = (value) => (typeof value === 'string' ? value : '')
 const compareTime = (a, b) => Date.parse(a) - Date.parse(b)
+const normalizeSort = (view, sort) => {
+  const value = String(sort || '')
+  if (value === 'status' || value === 'status-desc') return value
+  if (value === 'time' || value === 'latest') return 'time'
+  return view === 'tasks' ? 'status' : 'time'
+}
+const rowRoot = (row) => row.first || row.message
+const rowActivity = (row) => row.last?.createdAt || rowRoot(row)?.createdAt || ''
+const statusRank = (message) =>
+  message?.task ? (TASK_STATUS_RANK.get(message.task.state) ?? 97) : OTHER_STATUS_RANK
+const sortBoardRows = (rows, view, sort) => {
+  const effective = normalizeSort(view, sort)
+  const statusMode = effective === 'status' || effective === 'status-desc'
+  const direction = effective === 'status-desc' ? -1 : 1
+  rows.sort((a, b) => {
+    const aRoot = rowRoot(a)
+    const bRoot = rowRoot(b)
+    if (statusMode) {
+      // Non-task threads stay last in both status directions: sorting is for
+      // grouping task states, not for mixing ordinary messages into them.
+      if (Boolean(aRoot?.task) !== Boolean(bRoot?.task)) return aRoot?.task ? -1 : 1
+      if (aRoot?.task && bRoot?.task) {
+        const byStatus = (statusRank(aRoot) - statusRank(bRoot)) * direction
+        if (byStatus) return byStatus
+      }
+    }
+    if (view === 'inbox') {
+      return Date.parse(b.at || 0) - Date.parse(a.at || 0) || String(b.thread || '').localeCompare(String(a.thread || ''))
+    }
+    if (view === 'tasks') {
+      return Number(b.message?.id || 0) - Number(a.message?.id || 0)
+    }
+    return (
+      compareTime(rowActivity(b), rowActivity(a)) ||
+      Number(b.message?.id || b.first?.id || 0) - Number(a.message?.id || a.first?.id || 0)
+    )
+  })
+  return rows
+}
 
 export function defaultMe(username = defaultUsername()) {
   const principal = `local:user:${username}`
@@ -869,11 +911,7 @@ export function createBoardStore({
               const messages = threadMessages(row.message)
               return messages.some((message) => String(message.text || '').toLowerCase().includes(text))
             })
-            .sort((a, b) => {
-              const left = a.last || a.message
-              const right = b.last || b.message
-              return compareTime(left.createdAt, right.createdAt) || Number(left.id) - Number(right.id)
-            })
+          sortBoardRows(roots, 'threads', query.sort)
           const offset = Math.max(0, Number(query.cursor) || 0)
           const page = roots.slice(offset, offset + limit)
           return {
@@ -926,7 +964,7 @@ export function createBoardStore({
               return taskState === stateFilter
             })
             .map(summary)
-            .sort((a, b) => Number(a.message.id) - Number(b.message.id))
+          sortBoardRows(rows, 'tasks', query.sort)
           const offset = Math.max(0, Number(query.cursor) || 0)
           const page = rows.slice(offset, offset + limit)
           return { tasks: page, cursor: String(offset + page.length) }
@@ -949,7 +987,7 @@ export function createBoardStore({
               if (kind === 'read') return item.unread === 0
               return true
             })
-            .sort((a, b) => Date.parse(b.at || 0) - Date.parse(a.at || 0))
+          sortBoardRows(items, 'inbox', query.sort)
           return { items, cursor: String(state.seq) }
         }
         case 'follows':

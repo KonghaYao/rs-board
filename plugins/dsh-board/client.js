@@ -64,6 +64,10 @@ window.__ModuleLoader__.load({
 .rsb .th.col-threads,.rsb .td.col-threads,.rsb .th.col-messages,.rsb .td.col-messages {text-align:right}
 .rsb .col-channel,.rsb .col-author {white-space:nowrap}
 .rsb .col-more {text-align:center;padding-inline:4px}
+.rsb .col-status {white-space:nowrap}
+.rsb .sorthead {display:inline-flex;align-items:center;justify-content:flex-start;gap:2px;min-height:18px;padding:0;background:transparent;color:inherit;font-size:inherit;font-weight:inherit;line-height:inherit;white-space:nowrap}
+.rsb .sorthead.active {color:var(--ink)}
+.rsb .sorthead:hover:not(:disabled) {background:var(--wash)}
 .rsb .thead .col-more {text-align:center}
 .rsb .link {color:var(--blue);font-size:11px;line-height:18px;min-height:18px;padding:0 2px;gap:4px;white-space:nowrap}
 .rsb .link:hover {background:var(--wash)}
@@ -73,9 +77,9 @@ window.__ModuleLoader__.load({
 .rsb .row-actions {display:flex;align-items:center;gap:4px;min-width:0;flex-wrap:wrap}
 .rsb .row-actions .cut {flex:1;min-width:0}
 .rsb .thread-author .channel {max-width:100%}
-.rsb .table-threads {--cols:minmax(0,1fr) 108px 112px 64px}
-.rsb .table-tasks {--cols:minmax(0,1fr) 108px 96px 64px}
-.rsb .table-inbox {--cols:minmax(0,1fr) 108px 112px 64px}
+.rsb .table-threads {--cols:minmax(0,1fr) 96px 104px 92px 64px}
+.rsb .table-tasks {--cols:minmax(0,1fr) 96px 96px 64px}
+.rsb .table-inbox {--cols:minmax(0,1fr) 96px 104px 92px 64px}
 .rsb .table-channels {--cols:minmax(0,1fr) 72px 72px}
 .rsb .table-actors {--cols:minmax(0,1fr) minmax(0,1fr) 64px 44px}
 .rsb .table-follows {--cols:60px minmax(0,1fr) 64px 44px}
@@ -124,8 +128,8 @@ window.__ModuleLoader__.load({
  .rsb .bar select {width:54px}
  .rsb .bar select.active {width:76px}
  .rsb .bar .active:after {bottom:-4px}
- .rsb .table-threads,.rsb .table-inbox {--cols:minmax(0,1fr) 58px}
- .rsb .table-tasks {--cols:minmax(0,1fr) 86px 58px}
+ .rsb .table-threads,.rsb .table-inbox {--cols:minmax(0,1fr) 92px 58px}
+ .rsb .table-tasks {--cols:minmax(0,1fr) 92px 58px}
  .rsb .table-threads .col-channel,.rsb .table-inbox .col-channel,.rsb .table-tasks .col-channel,
  .rsb .table-threads .col-author,.rsb .table-inbox .col-author {display:none}
  .rsb .table-actors {--cols:minmax(0,1fr) 60px 44px}
@@ -173,6 +177,56 @@ window.__ModuleLoader__.load({
       completed: '已完成',
       failed: '失败',
       canceled: '已取消',
+    }
+
+    // Status ordering matches the task-state filter. Keep this in sync with
+    // native.js: the client sorts pages for the legacy host too.
+    const TASK_ORDER = ['ready', 'waiting', 'claimed', 'blocked', 'completed', 'failed', 'canceled']
+    const TASK_RANK = Object.fromEntries(TASK_ORDER.map((state, index) => [state, index]))
+    const OTHER_RANK = 99
+    const effectiveSort = (view, sort) => {
+      if (sort === 'status' || sort === 'status-desc') return sort
+      if (sort === 'time' || sort === 'latest') return 'time'
+      return view === 'tasks' ? 'status' : 'time'
+    }
+    const rowRoot = (row) => row.first || row.message
+    const rowActivity = (row) => row.last?.createdAt || rowRoot(row)?.createdAt || ''
+    const rowTime = (row) => {
+      const value = Date.parse(rowActivity(row))
+      return Number.isFinite(value) ? value : 0
+    }
+    const statusRankOf = (message) => {
+      if (!message?.task) return OTHER_RANK
+      return TASK_RANK[message.task.state] ?? 97
+    }
+    const compareBoardRows = (view, sort) => {
+      const mode = effectiveSort(view, sort)
+      const statusMode = mode === 'status' || mode === 'status-desc'
+      const direction = mode === 'status-desc' ? -1 : 1
+      return (a, b) => {
+        const aRoot = rowRoot(a)
+        const bRoot = rowRoot(b)
+        if (statusMode) {
+          // Non-task threads stay last in both directions. The status column
+          // is for grouping task state, not for mixing ordinary messages in.
+          if (Boolean(aRoot?.task) !== Boolean(bRoot?.task)) return aRoot?.task ? -1 : 1
+          if (aRoot?.task && bRoot?.task) {
+            const byStatus = (statusRankOf(aRoot) - statusRankOf(bRoot)) * direction
+            if (byStatus) return byStatus
+          }
+        }
+        if (view === 'inbox') {
+          return (
+            Date.parse(b.at || 0) - Date.parse(a.at || 0) ||
+            String(b.thread || '').localeCompare(String(a.thread || ''))
+          )
+        }
+        if (view === 'tasks') return Number(b.message?.id || 0) - Number(a.message?.id || 0)
+        return (
+          rowTime(b) - rowTime(a) ||
+          Number(b.message?.id || b.first?.id || 0) - Number(a.message?.id || a.first?.id || 0)
+        )
+      }
     }
     const palette = [
       'var(--dsw-alias-state-business-primary, #416ed6)',
@@ -341,7 +395,7 @@ window.__ModuleLoader__.load({
       const title = m.deleted
         ? "消息已删除"
         : collapse(m.text) || (files.length ? files[0].name : "结构化消息")
-      const pills = messagePills(m, row, { list: true, includeTask: view !== "tasks" })
+      const pills = messagePills(m, row, { list: true, includeTask: false })
       if (end && end.id !== m.id) {
         pills.push(
           h(
@@ -366,13 +420,13 @@ window.__ModuleLoader__.load({
           pills.length > 0 && h("span", { className: "sub" }, ...pills),
         ),
         h("span", { className: "td col-channel" }, h("span", { className: "channel cut" }, "# " + m.channel)),
-        view === "tasks"
-          ? h("span", { className: "td col-status" }, m.task ? taskPill(m.task) : span("dim", "—"))
-          : h(
-              "span",
-              { className: "td col-author" },
-              h("span", { className: "author-cell" }, face(name, colorOf(name)), h("span", { className: "who cut" }, name)),
-            ),
+        view !== "tasks" &&
+          h(
+            "span",
+            { className: "td col-author" },
+            h("span", { className: "author-cell" }, face(name, colorOf(name)), h("span", { className: "who cut" }, name)),
+          ),
+        h("span", { className: "td col-status" }, m.task ? taskPill(m.task) : span("dim", "—")),
         h(
           "span",
           { className: "td col-time" },
@@ -382,7 +436,8 @@ window.__ModuleLoader__.load({
       )
     }
 
-    function MessageTable({ view, rows, open }) {
+    function MessageTable({ view, rows, open, sort, onSort }) {
+      const effective = effectiveSort(view, sort)
       const columns =
         view === "tasks"
           ? [
@@ -396,21 +451,42 @@ window.__ModuleLoader__.load({
                 ["消息", "subject"],
                 ["频道", "channel"],
                 ["作者", "author"],
+                ["状态", "status"],
                 ["时间", "time"],
               ]
             : [
                 ["主题", "subject"],
                 ["频道", "channel"],
                 ["作者", "author"],
+                ["状态", "status"],
                 ["时间", "time"],
               ]
+      const statusMark = effective === "status" ? " ↑" : effective === "status-desc" ? " ↓" : ""
       return h(
         "div",
         { className: "table table-" + view },
         h(
           "div",
           { className: "thead" },
-          columns.map(([label, cls]) => h("span", { key: cls, className: "th col-" + cls }, label)),
+          columns.map(([label, cls]) =>
+            cls === "status"
+              ? h(
+                  "span",
+                  { key: cls, className: "th col-status" },
+                  h(
+                    "button",
+                    {
+                      type: "button",
+                      className: "sorthead" + (effective.startsWith("status") ? " active" : ""),
+                      onClick: () => onSort(effective === "status" ? "status-desc" : "status"),
+                      title: "按状态排序（再点切换正序/倒序）",
+                      "aria-label": "按状态排序",
+                    },
+                    label + statusMark,
+                  ),
+                )
+              : h("span", { key: cls, className: "th col-" + cls }, label),
+          ),
         ),
         rows.map((row, i) =>
           h(MessageTableRow, {
@@ -735,9 +811,10 @@ window.__ModuleLoader__.load({
       if (q.view === 'me') return [data]
       const rows = data[q.view] || data.items || []
       if (q.view === 'syncs') return data.sources || []
-      return q.view === 'threads' || (q.view === 'events' && q.kind !== 'history')
-        ? [...rows].reverse()
-        : rows
+      if (q.view === 'threads' || q.view === 'tasks' || q.view === 'inbox') {
+        return [...rows].sort(compareBoardRows(q.view, q.sort))
+      }
+      return q.view === 'events' && q.kind !== 'history' ? [...rows].reverse() : rows
     }
     function nextPage(data, q) {
       if (!data) return
@@ -766,6 +843,7 @@ window.__ModuleLoader__.load({
       const key = JSON.stringify(thread ? { view: 'thread', id: thread } : query)
       const data = response.key === key ? response.data : null
       const rows = thread ? [] : rowsOf(data, query)
+      const activeSort = effectiveSort(view, query.sort)
       const next = !thread && nextPage(data, query)
 
       function go(q) {
@@ -790,6 +868,12 @@ window.__ModuleLoader__.load({
         }
         restore.current = 0
         scroll.current.scrollTop = 0
+      }
+      function changeSort(value) {
+        setPages([])
+        setQuery({ ...query, sort: value, cursor: '' })
+        restore.current = 0
+        if (scroll.current) scroll.current.scrollTop = 0
       }
       useEffect(() => {
         if (!thread && data && scroll.current) {
@@ -867,6 +951,18 @@ window.__ModuleLoader__.load({
         select(label, query[field] || opts[0][0], opts, (value) =>
           go({ ...query, cursor: '', [field]: value }),
         )
+      const sortOptions =
+        view === 'tasks'
+          ? [
+              ['status', '状态优先'],
+              ['status-desc', '状态倒序'],
+              ['time', '最新任务'],
+            ]
+          : [
+              ['time', '最新活动'],
+              ['status', '状态优先'],
+              ['status-desc', '状态倒序'],
+            ]
       const hasChannel = ['threads', 'tasks', 'events', 'schedules'].includes(view)
       const isExtra = !primary.includes(view)
       return h(
@@ -939,6 +1035,8 @@ window.__ModuleLoader__.load({
                 ['read', '已读'],
                 ['snoozed', '已稍后提醒'],
               ]),
+            (view === 'threads' || view === 'tasks' || view === 'inbox') &&
+              filter('排序', 'sort', sortOptions),
           ),
         h(
           'div',
@@ -973,7 +1071,7 @@ window.__ModuleLoader__.load({
               null,
               rows.length > 0 &&
                 (view === 'threads' || view === 'tasks' || view === 'inbox'
-                  ? h(MessageTable, { view, rows, open })
+                  ? h(MessageTable, { view, rows, open, sort: activeSort, onSort: changeSort })
                   : h(RecordTable, { view, rows, go, open })),
               !rows.length &&
                 h(

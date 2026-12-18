@@ -114,7 +114,8 @@ export async function apply(ctx) {
       'Read the DSH Board, the local message/task/inbox board shared by the DSH user and agents. ' +
       'Start with view "threads" or "tasks", then open a thread with view "thread" and its id. ' +
       'Use "inbox" for the local user inbox, "search" through the threads view text filter, and ' +
-      'the other views for channels, actors, follows, schedules, events, watchers, syncs, schemas, grants, me, status or an attachment.',
+      'the other views for channels, actors, follows, schedules, events, watchers, syncs, schemas, grants, me, status or an attachment. ' +
+      'threads, tasks and inbox can be ordered by "time" or by task state with "status"/"status-desc"; the tasks view defaults to status.',
     parameters: {
       view: { type: 'string', required: true, enum: BOARD_VIEWS, description: 'Board view to read.' },
       id: { type: 'string', description: 'Thread root message id or attachment id.' },
@@ -122,6 +123,7 @@ export async function apply(ctx) {
       text: { type: 'string', description: 'Text filter for threads or events.' },
       state: { type: 'string', enum: ['all', 'open', ...TASK_STATES], description: 'Task state filter.' },
       kind: { type: 'string', description: 'inbox: all/unread/read/snoozed; events: latest/history.' },
+      sort: { type: 'string', enum: ['time', 'status', 'status-desc'], description: 'Ordering for threads/tasks/inbox; tasks defaults to status.' },
       cursor: { type: 'string', description: 'View-specific page cursor.' },
       limit: { type: 'number', description: 'Maximum rows, bounded by the view.' },
     },

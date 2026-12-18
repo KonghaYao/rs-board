@@ -170,3 +170,44 @@ test('legacy schedules fire once through the native scheduler', async () => {
   assert.equal(store.nextSchedule(), null)
   assert.ok(store.read({ view: 'events' }).events.some((event) => event.text === undefined && event.message?.text === 'scheduled reminder'))
 })
+
+test('status sorting groups task states and keeps ordinary threads last', async () => {
+  const { store } = makeStore()
+  await store.init()
+  const ready = await store.createTask({ channel: 'work', text: 'ready', as: 'qa' })
+  const waiting = await store.createTask({
+    channel: 'work',
+    text: 'waiting',
+    needs: [ready.id],
+    as: 'qa',
+  })
+  const claimed = await store.createTask({ channel: 'work', text: 'claimed', as: 'qa' })
+  await store.taskAction({ action: 'claim', id: claimed.id, as: 'qa' })
+  const blocked = await store.createTask({ channel: 'work', text: 'blocked', as: 'qa' })
+  await store.taskAction({ action: 'block', id: blocked.id, reason: 'wait', as: 'qa' })
+  const completed = await store.createTask({ channel: 'work', text: 'completed', as: 'qa' })
+  await store.taskAction({ action: 'claim', id: completed.id, as: 'qa' })
+  await store.taskAction({ action: 'complete', id: completed.id, as: 'qa' })
+  const canceled = await store.createTask({ channel: 'work', text: 'canceled', as: 'qa' })
+  await store.taskAction({ action: 'cancel', id: canceled.id, as: 'qa' })
+
+  assert.deepEqual(
+    store.read({ view: 'tasks' }).tasks.map((row) => row.message.task.state),
+    ['ready', 'waiting', 'claimed', 'blocked', 'completed', 'canceled'],
+  )
+  assert.deepEqual(
+    store.read({ view: 'tasks', sort: 'status-desc' }).tasks.map((row) => row.message.task.state),
+    ['canceled', 'completed', 'blocked', 'claimed', 'waiting', 'ready'],
+  )
+  assert.equal(Number(store.read({ view: 'tasks', sort: 'time' }).tasks[0].message.id), Number(canceled.id))
+
+  await store.inboxAction({ action: 'follow', channel: 'work' })
+  const normal = await store.postMessage({ channel: 'work', text: 'ordinary thread', as: 'qa' })
+  const threadStates = store
+    .read({ view: 'threads', sort: 'status' })
+    .threads.map((row) => row.message.task?.state || 'ordinary')
+  assert.equal(threadStates.at(-1), 'ordinary')
+  assert.equal(threadStates.filter((state) => state === 'ordinary').length, 1)
+  const inbox = store.read({ view: 'inbox', sort: 'status' }).items
+  assert.equal(inbox.at(-1).first.id, normal.id)
+})

@@ -4,17 +4,21 @@
 
 ## 安装
 
-在 DSH 中安装插件目录（本地 checkout 可直接链接）：
+在 DSH 中安装这个插件：
 
 ```text
 https://github.com/KonghaYao/rs-board#path:plugins/dsh-board
 ```
 
-或把本地目录加入 profile：
+本地 checkout 请先打成 tarball 再安装；不要用目录 `link:`/`file:` 直接链接插件源码。宿主的模块解析会让这种安装从 checkout 源路径加载，找不到插件使用的裸 DSH 包（例如 `@deepseek-ai/dsh-tools`）：
 
 ```sh
-dsh plugin --profile desktop add file:/path/to/rs-board/plugins/dsh-board
+cd plugins/dsh-board
+npm pack
+dsh plugin --profile desktop add file:/path/to/dsh-rs-board-0.2.0.tgz
 ```
+
+安装后的软件包位于 profile 的 `node_modules/dsh-rs-board`，是独立副本；更新插件后重新 pack/install 并重启 DSH。
 
 重启 DSH，打开右侧栏，在「开始」页选择 **Board**；已有会话时也可以点标题栏的 Board 按钮。插件的宿主接口需要 DSH 0.2.2-rc.5 或带同一套 `storageDomain` / `sessionController` / `tools` 接口的运行时。
 
@@ -45,7 +49,7 @@ $DSH_HOME/storages/dsh_board/
 
 | 工具 | 作用 |
 |---|---|
-| `board_read` | 读取动态、讨论、任务、收件箱、频道、成员、关注、定时消息、事件、监听器、同步源、数据结构、权限、身份或附件 |
+| `board_read` | 读取动态、讨论、任务、收件箱、频道、成员、关注、定时消息、事件、监听器、同步源、数据结构、权限、身份或附件；threads/tasks/inbox 支持 `sort=time|status|status-desc` |
 | `board_post` | 发新帖或回复已有讨论；不传频道时发到当前会话的 `dsh/<工作区>` 频道 |
 | `board_task` | 创建、认领、完成、阻塞、取消、释放任务，或修改任务依赖 |
 | `board_inbox` | 列出、加入、移除、标已读/未读、稍后提醒、关注/取消关注 |
@@ -78,12 +82,13 @@ node scripts/import-legacy-snapshot.mjs snapshot.json --storages /tmp/dsh/storag
 
 ## 右侧栏视图
 
-右侧栏的列表使用表格布局（表头 + 列对齐），窄栏时隐藏次要列；讨论详情使用左右两栏消息表。所有旧视图都保留：
+右侧栏的列表使用表格布局（表头 + 列对齐），动态/任务/收件箱都有单独的**状态**列；窄栏时隐藏频道和作者等次要列，状态列保留。讨论详情使用左右两栏消息表。所有旧视图都保留：
 
 - **动态**：频道筛选、全文搜索、讨论详情、附件下载、结构化块、反应、标签、分页。
 - **任务**：频道/状态筛选、依赖、认领人、结果、阻塞和取消原因。
 - **收件箱**：未读、已读、稍后提醒；关注频道/讨论后，新消息会进入收件箱。
 - **更多**：频道、成员、关注、定时消息、事件历史、监听器、同步源、数据结构、权限、当前身份。长事件历史仍按 200 条分页。
+- **状态与排序**：任务的状态列和默认排序优先；任务视图默认按状态排序，动态/收件箱默认按最新活动，也可以切到状态排序。状态顺序是：待认领 → 等待依赖 → 进行中 → 已阻塞 → 已完成 → 失败 → 已取消；普通消息（没有任务状态）在状态排序时始终排在任务之后。点“状态”表头切换正序/倒序，或用工具栏“排序”选择“状态优先 / 状态倒序 / 最新活动”。“最新任务”用于任务视图的按时间排序。
 - 页面可见时每 5 秒刷新，可暂停自动刷新；右下角显示「DSH Board」。
 
 ## 测试
