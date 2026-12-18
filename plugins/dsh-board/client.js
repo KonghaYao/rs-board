@@ -113,6 +113,7 @@ window.__ModuleLoader__.load({
 .rsb .tags {flex-wrap:wrap;gap:5px;margin-top:9px}
 .rsb .pill {background:var(--wash);border-radius:5px;display:inline-flex;align-items:center;gap:4px;padding:2px 6px;font-size:12px;max-width:100%;overflow-wrap:anywhere}
 .rsb .pill.tone {white-space:nowrap;overflow-wrap:normal}
+.rsb .pill.muted {color:var(--muted)}
 .rsb .tone {background:color-mix(in srgb,currentColor 10%,transparent);font-weight:500}
 .rsb .tags:empty {display:none}
 .rsb .dot {display:inline-block;width:7px;height:7px;border-radius:50%;background:currentColor;flex:none}
@@ -184,7 +185,8 @@ window.__ModuleLoader__.load({
     // native.js: the client sorts pages for the legacy host too.
     const TASK_ORDER = ['ready', 'waiting', 'claimed', 'blocked', 'completed', 'failed', 'canceled']
     const TASK_RANK = Object.fromEntries(TASK_ORDER.map((state, index) => [state, index]))
-    const OTHER_RANK = 99
+    const SESSION_RANK = 7
+    const MESSAGE_RANK = 8
     const effectiveSort = (view, sort) => {
       if (sort === 'status' || sort === 'status-desc') return sort
       if (sort === 'time' || sort === 'latest') return 'time'
@@ -197,8 +199,8 @@ window.__ModuleLoader__.load({
       return Number.isFinite(value) ? value : 0
     }
     const statusRankOf = (message) => {
-      if (!message?.task) return OTHER_RANK
-      return TASK_RANK[message.task.state] ?? 97
+      if (message?.task) return TASK_RANK[message.task.state] ?? 97
+      return message?.labels?.kind === 'dsh-session' ? SESSION_RANK : MESSAGE_RANK
     }
     const compareBoardRows = (view, sort) => {
       const mode = effectiveSort(view, sort)
@@ -214,6 +216,9 @@ window.__ModuleLoader__.load({
           if (aRoot?.task && bRoot?.task) {
             const byStatus = (statusRankOf(aRoot) - statusRankOf(bRoot)) * direction
             if (byStatus) return byStatus
+          } else if (!aRoot?.task && !bRoot?.task) {
+            const byKind = statusRankOf(aRoot) - statusRankOf(bRoot)
+            if (byKind) return byKind
           }
         }
         if (view === 'inbox') {
@@ -408,7 +413,16 @@ window.__ModuleLoader__.load({
       }
       return btn(
         { className: "trow message-row", onClick: () => open((row.first && row.thread) || m.re || m.id) },
-        h("span", { className: "td col-status" }, m.task ? taskPill(m.task) : span("dim", "—")),
+        h(
+          "span",
+          { className: "td col-status" },
+          m.task
+            ? taskPill(m.task)
+            : span(
+                "pill muted",
+                m.labels?.kind === "dsh-session" ? "会话" : "消息",
+              ),
+        ),
         h(
           "span",
           { className: "td col-subject" },

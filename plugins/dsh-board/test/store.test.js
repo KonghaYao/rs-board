@@ -203,11 +203,16 @@ test('status sorting groups task states and keeps ordinary threads last', async 
 
   await store.inboxAction({ action: 'follow', channel: 'work' })
   const normal = await store.postMessage({ channel: 'work', text: 'ordinary thread', as: 'qa' })
+  await store.ensureSessionRoot({ sessionId: 'sort-session', title: 'Sort session', channel: 'work' })
   const threadStates = store
     .read({ view: 'threads', sort: 'status' })
-    .threads.map((row) => row.message.task?.state || 'ordinary')
-  assert.equal(threadStates.at(-1), 'ordinary')
-  assert.equal(threadStates.filter((state) => state === 'ordinary').length, 1)
+    .threads.map((row) => {
+      if (row.message.task) return row.message.task.state
+      return row.message.labels?.kind === 'dsh-session' ? 'session' : 'message'
+    })
+  assert.equal(threadStates.at(-1), 'message')
+  assert.ok(threadStates.indexOf('session') < threadStates.indexOf('message'))
+  assert.equal(threadStates.filter((state) => state === 'message').length, 1)
   const inbox = store.read({ view: 'inbox', sort: 'status' }).items
   assert.equal(inbox.at(-1).first.id, normal.id)
 })

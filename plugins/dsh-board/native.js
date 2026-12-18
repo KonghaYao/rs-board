@@ -36,7 +36,8 @@ const TERMINAL_STATES = new Set(['completed', 'failed', 'canceled'])
 const TASK_STATES = new Set(['ready', 'waiting', 'claimed', 'blocked', 'completed', 'failed', 'canceled'])
 const TASK_STATUS_ORDER = ['ready', 'waiting', 'claimed', 'blocked', 'completed', 'failed', 'canceled']
 const TASK_STATUS_RANK = new Map(TASK_STATUS_ORDER.map((status, index) => [status, index]))
-const OTHER_STATUS_RANK = 99
+const SESSION_STATUS_RANK = 7
+const MESSAGE_STATUS_RANK = 8
 
 const ISO = (value) => new Date(value).toISOString()
 const array = (value) => (Array.isArray(value) ? value : [])
@@ -54,8 +55,10 @@ const normalizeSort = (view, sort) => {
 }
 const rowRoot = (row) => row.first || row.message
 const rowActivity = (row) => row.last?.createdAt || rowRoot(row)?.createdAt || ''
-const statusRank = (message) =>
-  message?.task ? (TASK_STATUS_RANK.get(message.task.state) ?? 97) : OTHER_STATUS_RANK
+const statusRank = (message) => {
+  if (message?.task) return TASK_STATUS_RANK.get(message.task.state) ?? 97
+  return message?.labels?.kind === 'dsh-session' ? SESSION_STATUS_RANK : MESSAGE_STATUS_RANK
+}
 const sortBoardRows = (rows, view, sort) => {
   const effective = normalizeSort(view, sort)
   const statusMode = effective === 'status' || effective === 'status-desc'
@@ -70,6 +73,9 @@ const sortBoardRows = (rows, view, sort) => {
       if (aRoot?.task && bRoot?.task) {
         const byStatus = (statusRank(aRoot) - statusRank(bRoot)) * direction
         if (byStatus) return byStatus
+      } else if (!aRoot?.task && !bRoot?.task) {
+        const byKind = statusRank(aRoot) - statusRank(bRoot)
+        if (byKind) return byKind
       }
     }
     if (view === 'inbox') {
