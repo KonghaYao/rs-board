@@ -8,7 +8,7 @@
 
 ```toml
 [dependencies]
-rs-board = { git = "https://github.com/KonghaYao/rs-board", tag = "v0.90.0", features = ["local"] }
+rs-board = { git = "https://github.com/KonghaYao/rs-board", tag = "v0.91.0", features = ["local"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
@@ -58,7 +58,7 @@ async fn main() -> Result<()> {
 
 ## 注入自己的存储后端
 
-本节使用当前源码的 `local` 功能。上面的 `v0.90.0` 标签还没有这些接口。完整实现与失败测试见 [tests/backend.rs](../tests/backend.rs)。
+完整实现与失败测试见 [tests/backend.rs](../tests/backend.rs)。
 
 宿主为每块逻辑板构造一个实现 `rs_board::Backend` 的实例。多个实例可以连接同一个数据库。在实例构造时绑定对应的板，给状态、事件、附件和宿主记录的键都加上相同的作用域。数据库路径、表结构和进程间协调由宿主选择。
 
@@ -176,6 +176,6 @@ cargo run -p rs-board --features inspector --example host
 
 ```sh
 mise run consumer
-python3 scripts/check_consumer.py --tag v0.90.0
+python3 scripts/check_consumer.py --tag v0.91.0
 python3 scripts/check_consumer.py --postgres
 ```
