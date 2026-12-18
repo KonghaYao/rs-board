@@ -1,6 +1,10 @@
 //! A transaction locks one board, then commits its materialized view and new events together.
 //! The event log is append-only. Values handed to a failed transaction never become visible.
+mod backend;
 mod legacy;
+#[doc(hidden)]
+pub use backend::EmbeddedStore;
+pub use backend::{Backend, BoardTx, ChangeSet, StoredBoard};
 use board_core::{Error, Event, Result, State};
 #[cfg(feature = "postgres")]
 use postgres::{Client, NoTls, types::Json};
@@ -16,7 +20,7 @@ fn io(e: impl std::fmt::Display) -> Error {
     Error::new(500, "no_store", e.to_string())
 }
 
-enum Backend {
+enum Builtin {
     Memory(HashMap<String, Vec<u8>>),
     Sqlite {
         db: Connection,
@@ -32,7 +36,7 @@ enum Backend {
 // postgres::Client owns its own runtime. A final handle can be dropped by
 // an async HTTP worker, so finish the connection on a blocking thread.
 #[cfg(feature = "postgres")]
-impl Drop for Backend {
+impl Drop for Builtin {
     fn drop(&mut self) {
         if let Self::Pg { db, .. } = self
             && let Some(client) = db.take()
@@ -43,11 +47,19 @@ impl Drop for Backend {
 }
 
 struct Inner {
-    backend: Backend,
+    backend: Builtin,
     state: State,
 }
 #[derive(Clone)]
-pub struct Store(Arc<Mutex<Inner>>);
+pub struct Store(Arc<dyn Driver>);
+
+// Keep the host transaction type out of clients and the HTTP server.
+type Apply<'a> = Box<dyn FnOnce(&mut State) -> Result<()> + 'a>;
+trait Driver: Send + Sync {
+    fn apply(&self, run: Apply<'_>) -> Result<()>;
+    fn put(&self, key: &str, bytes: &[u8]) -> Result<()>;
+    fn get(&self, key: &str) -> Result<Vec<u8>>;
+}
 
 const SQLITE: &str = r#"
 PRAGMA journal_mode=WAL;
@@ -77,32 +89,73 @@ fn persistent<T>(state: &mut State, write: impl FnOnce(&State) -> Result<T>) -> 
 fn encode(state: &mut State) -> Result<Vec<u8>> {
     persistent(state, |snapshot| serde_json::to_vec(snapshot).map_err(io))
 }
-// The prefix of the log is immutable. Transfer it to the candidate while
-// applying the command. A failed command or commit only drops its appended
-// suffix, without copying the entire event history on every request.
+// Move the immutable log prefix into a draft instead of cloning it. Keep
+// the old snapshot available until the backend has confirmed its commit.
+struct Candidate<'a> {
+    base: &'a mut State,
+    next: State,
+    prefix: usize,
+    published: bool,
+}
+
+impl<'a> Candidate<'a> {
+    fn new(base: &'a mut State) -> Self {
+        let events = std::mem::take(&mut base.events);
+        let prefix = events.len();
+        let mut next = base.clone();
+        next.events = events;
+        Self {
+            base,
+            next,
+            prefix,
+            published: false,
+        }
+    }
+
+    fn stage(&mut self, write: impl FnOnce(&mut State, &[Event]) -> Result<()>) -> Result<()> {
+        let log = std::mem::take(&mut self.next.events);
+        let result = if log.len() < self.prefix
+            || self.next.seq != log.len() as u64
+            || log[self.prefix..]
+                .iter()
+                .enumerate()
+                .any(|(i, event)| !event_matches(event, (self.prefix + i + 1) as u64))
+        {
+            Err(io("invalid board event sequence"))
+        } else if log.len() != self.prefix || self.next != *self.base {
+            write(&mut self.next, &log[self.prefix..])
+        } else {
+            Ok(())
+        };
+        self.next.events = log;
+        result
+    }
+
+    fn publish(mut self) {
+        *self.base = std::mem::take(&mut self.next);
+        self.published = true;
+    }
+}
+
+impl Drop for Candidate<'_> {
+    fn drop(&mut self) {
+        if !self.published {
+            self.next.events.truncate(self.prefix);
+            self.base.events = std::mem::take(&mut self.next.events);
+        }
+    }
+}
+
 fn update<T>(
     state: &mut State,
     apply: impl FnOnce(&mut State) -> Result<T>,
     commit: impl FnOnce(&mut State, &[Event]) -> Result<()>,
 ) -> Result<T> {
-    let mut log = std::mem::take(&mut state.events);
-    let old_len = log.len();
-    let mut next = state.clone();
-    next.events = log;
-    let output = apply(&mut next);
-    log = std::mem::take(&mut next.events);
-    let result = output.and_then(|out| {
-        if log.len() != old_len || next != *state {
-            commit(&mut next, &log[old_len..])?;
-            *state = next;
-        }
-        Ok(out)
-    });
-    if result.is_err() {
-        log.truncate(old_len);
-    }
-    state.events = log;
-    result
+    let mut candidate = Candidate::new(state);
+    let output = apply(&mut candidate.next)?;
+    candidate.stage(commit)?;
+    candidate.publish();
+    Ok(output)
 }
 
 fn refresh(state: &mut State, mut current: State) {
@@ -110,6 +163,10 @@ fn refresh(state: &mut State, mut current: State) {
         current.extra.messages["typing"] = typing.take();
     }
     *state = current;
+}
+
+fn event_matches(event: &Event, seq: u64) -> bool {
+    event.id == event.cursor && event.cursor == seq.to_string()
 }
 
 fn sequence(event: &Event) -> Result<i64> {
@@ -133,14 +190,14 @@ fn sqlite_load(db: &Connection) -> Result<State> {
     Ok(state)
 }
 impl Store {
-    fn from_backend(backend: Backend) -> Self {
+    fn from_backend(backend: Builtin) -> Self {
         Self(Arc::new(Mutex::new(Inner {
             backend,
             state: State::default(),
         })))
     }
     pub fn memory() -> Self {
-        Self::from_backend(Backend::Memory(HashMap::new()))
+        Self::from_backend(Builtin::Memory(HashMap::new()))
     }
     pub fn sqlite(dir: impl AsRef<Path>) -> Result<Self> {
         let dir = dir.as_ref();
@@ -160,7 +217,7 @@ impl Store {
         db.busy_timeout(Duration::from_secs(5)).map_err(io)?;
         db.execute_batch(SQLITE).map_err(io)?;
         legacy::import(&mut db, &dir.join("local/board/attachments"))?;
-        Ok(Self::from_backend(Backend::Sqlite {
+        Ok(Self::from_backend(Builtin::Sqlite {
             db,
             files: dir.join("local/board/attachments"),
             revision: -1,
@@ -182,17 +239,50 @@ impl Store {
             .map_err(io)?;
         setup.batch_execute(POSTGRES).map_err(io)?;
         setup.commit().map_err(io)?;
-        Ok(Self::from_backend(Backend::Pg {
+        Ok(Self::from_backend(Builtin::Pg {
             db: Some(db),
             revision: -1,
         }))
     }
+    /// Raw state access. Existing events are immutable. Use State::emit to
+    /// append new records. Normal SDK commands avoid copying this prefix.
     pub fn transaction<T>(&self, apply: impl FnOnce(&mut State) -> Result<T>) -> Result<T> {
-        let mut inner = self.0.lock().map_err(io)?;
+        self.apply_commands(|state| {
+            let prefix = state.events.clone();
+            let result = apply(state);
+            if !state.events.starts_with(&prefix) {
+                state.events = prefix;
+                return result.and(Err(io("cannot edit committed events")));
+            }
+            result
+        })
+    }
+
+    /// Internal board-server path for commands that only append via State::emit.
+    #[doc(hidden)]
+    pub fn apply_commands<T>(&self, apply: impl FnOnce(&mut State) -> Result<T>) -> Result<T> {
+        let mut output = None;
+        self.0.apply(Box::new(|state| {
+            output = Some(apply(state)?);
+            Ok(())
+        }))?;
+        output.ok_or_else(|| io("store skipped transaction"))
+    }
+    pub fn put(&self, key: &str, bytes: &[u8]) -> Result<()> {
+        self.0.put(key, bytes)
+    }
+    pub fn get(&self, key: &str) -> Result<Vec<u8>> {
+        self.0.get(key)
+    }
+}
+
+impl Driver for Mutex<Inner> {
+    fn apply(&self, apply: Apply<'_>) -> Result<()> {
+        let mut inner = self.lock().map_err(io)?;
         let Inner { backend, state } = &mut *inner;
         match backend {
-            Backend::Memory(_) => update(state, apply, |_, _| Ok(())),
-            Backend::Sqlite { db, revision, .. } => {
+            Builtin::Memory(_) => update(state, apply, |_, _| Ok(())),
+            Builtin::Sqlite { db, revision, .. } => {
                 let tx = db
                     .transaction_with_behavior(TransactionBehavior::Immediate)
                     .map_err(io)?;
@@ -227,7 +317,7 @@ impl Store {
                 })
             }
             #[cfg(feature = "postgres")]
-            Backend::Pg { db, revision } => {
+            Builtin::Pg { db, revision } => {
                 let mut tx = db.as_mut().unwrap().transaction().map_err(io)?;
                 let current: i64 = tx
                     .query_one(
@@ -274,18 +364,18 @@ impl Store {
             }
         }
     }
-    pub fn put(&self, key: &str, bytes: &[u8]) -> Result<()> {
-        let mut db = self.0.lock().map_err(io)?;
+    fn put(&self, key: &str, bytes: &[u8]) -> Result<()> {
+        let mut db = self.lock().map_err(io)?;
         match &mut db.backend {
-            Backend::Memory(files) => {
+            Builtin::Memory(files) => {
                 files.insert(key.into(), bytes.into());
             }
-            Backend::Sqlite { files, .. } => {
+            Builtin::Sqlite { files, .. } => {
                 std::fs::create_dir_all(&files).map_err(io)?;
                 std::fs::write(files.join(key), bytes).map_err(io)?;
             }
             #[cfg(feature = "postgres")]
-            Backend::Pg { db, .. } => {
+            Builtin::Pg { db, .. } => {
                 db.as_mut()
                     .unwrap()
                     .execute("INSERT INTO board_files VALUES($1,$2)", &[&key, &bytes])
@@ -294,13 +384,13 @@ impl Store {
         }
         Ok(())
     }
-    pub fn get(&self, key: &str) -> Result<Vec<u8>> {
-        let mut db = self.0.lock().map_err(io)?;
+    fn get(&self, key: &str) -> Result<Vec<u8>> {
+        let mut db = self.lock().map_err(io)?;
         let bytes = match &mut db.backend {
-            Backend::Memory(files) => files.get(key).cloned(),
-            Backend::Sqlite { files, .. } => std::fs::read(files.join(key)).ok(),
+            Builtin::Memory(files) => files.get(key).cloned(),
+            Builtin::Sqlite { files, .. } => std::fs::read(files.join(key)).ok(),
             #[cfg(feature = "postgres")]
-            Backend::Pg { db, .. } => db
+            Builtin::Pg { db, .. } => db
                 .as_mut()
                 .unwrap()
                 .query_opt("SELECT body FROM board_files WHERE id=$1", &[&key])
@@ -390,6 +480,34 @@ mod tests {
         })
         .unwrap();
     }
+    #[test]
+    fn raw_edits_cannot_damage_committed_history() {
+        let store = Store::memory();
+        exercise(store.clone());
+        for edit in 0..4 {
+            let result = store.transaction(|s| {
+                match edit {
+                    0 => s.events.clear(),
+                    1 => s.events[0].id.clear(),
+                    2 => s.seq += 1,
+                    _ => {
+                        s.emit("write", json!({}), None);
+                        s.events[1].cursor = "99".into();
+                    }
+                }
+                Ok(())
+            });
+            assert!(result.is_err());
+            store
+                .transaction(|s| {
+                    assert_eq!((s.seq, s.events.len()), (1, 1));
+                    assert_eq!(s.events[0].id, "1");
+                    Ok(())
+                })
+                .unwrap();
+        }
+    }
+
     #[test]
     fn writers() {
         let d = tempfile::tempdir().unwrap();

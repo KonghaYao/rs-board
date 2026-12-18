@@ -237,6 +237,21 @@ impl Client {
         })
     }
 
+    /// Build a request for [`crate::Commands::execute`] with the same local
+    /// principal, normalized profile and path as this client's ordinary calls.
+    /// This does not perform any I/O. Never forward untrusted requests as-is.
+    pub fn local_request(&self, method: &str, path: &str) -> Result<Request> {
+        match &self.0 {
+            Transport::Local { identity, .. } => identity.request(method, path),
+            Transport::Http(_) => Err(BoardError::new(
+                400,
+                "not_local",
+                "a board transaction requires a local client",
+            )
+            .into()),
+        }
+    }
+
     /// Open a persistent directory without binding a socket.
     pub async fn sqlite(dir: impl AsRef<std::path::Path>) -> Result<Self> {
         Ok(Self::local(LocalBoard::open_sqlite(dir).await?))

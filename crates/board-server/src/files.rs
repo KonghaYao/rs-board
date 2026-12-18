@@ -138,7 +138,7 @@ async fn write_attachment(
     data: Bytes,
 ) -> Result<Attachment> {
     spawn_blocking(move || {
-        let ok = board.store.transaction(|s| {
+        let ok = board.store.apply_commands(|s| {
             Ok(board_access::summary(s, &r)
                 .as_object()
                 .into_iter()
@@ -154,7 +154,7 @@ async fn write_attachment(
             return Err(Error::new(403, "forbidden", "cannot upload here"));
         }
         board.store.put(&meta.id, &data)?;
-        board.store.transaction(|s| {
+        board.store.apply_commands(|s| {
             s.extra.uploaded_by[&meta.id] = json!(r.principal());
             s.attachments.insert(meta.id.clone(), meta.clone());
             Ok(meta)

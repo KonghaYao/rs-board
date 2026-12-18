@@ -56,6 +56,35 @@ async fn main() -> Result<()> {
 
 宿主使用 SQLx 0.9 的 SQLite 驱动时，可以保留自己的连接池。Board 用 `rusqlite 0.32.1` 管理独立的数据目录，两者链接同一份 `libsqlite3-sys 0.30.1`。应用可以在自己的表中保存 Board 返回的消息或任务 ID，读取时调用 `client.thread(&id).await?`。两边各自提交事务，不共享数据库连接。完整的[运行示例](../acceptance/rust-consumer/src/main.rs)展示了如何保存任务 ID，再重开 Board 查询任务。
 
+## 注入自己的存储后端
+
+本节使用当前源码的 `local` 功能。上面的 `v0.90.0` 标签还没有这些接口。完整实现与失败测试见 [tests/backend.rs](../tests/backend.rs)。
+
+宿主为每块逻辑板构造一个实现 `rs_board::Backend` 的实例。多个实例可以连接同一个数据库。在实例构造时绑定对应的板，给状态、事件、附件和宿主记录的键都加上相同的作用域。数据库路径、表结构和进程间协调由宿主选择。
+
+1. `Backend::transaction` 提供一个一致的读写视图。把同一事务借给 SDK 的 `BoardTx` 和宿主的 `Host<'tx>`。没有宿主数据时可用 `()`。闭包只调用一次，成功后提交，失败时回滚。仅修改宿主记录也要提交。
+2. `BoardTx::revision` 返回当前板的单调版本。首次读取和版本变化时，`load` 在本次事务内读取 `StoredBoard`，包括快照和按序号从 1 开始的完整事件日志。空板用 `StoredBoard::default()`。直接保存 SDK 生成的字节。
+3. `stage` 校验期望版本，用 `ChangeSet` 替换快照、追加事件，返回严格递增的新版本。并发写入时须串行化或拒绝版本冲突。提交成功后 SDK 才发布新缓存和唤醒订阅者。提交结果不明时使用原请求 ID 核对，SDK 不自动重试闭包。
+4. 普通客户端的附件上传和下载通过后端的 `put`、`get` 读写，默认返回不支持。附件字节和元数据可能分步写入，宿主应考虑未完成上传的清理。
+
+下例使用测试里的 `TestBackend`，它将可变的回执列表作为宿主句柄。普通客户端和事务入口共用缓存。在 Tokio 中把同步的 `transact` 放在阻塞线程上执行。
+
+```rust
+let board = EmbeddedBoard::new(TestBackend::default());
+let client = Client::local_as(board.local(), "local:user:ada", Some("builder"));
+let request = client.local_request("POST", "/messages")?
+    .with_body(json!({"channel":"builds", "text":"构建完成", "id":"build-42"}));
+board.transact(|commands, receipts| {
+    let reply = commands.execute(&request)?;
+    if !receipts.iter().any(|id| id == "build-42") {
+        receipts.push("build-42".into());
+    }
+    Ok(reply)
+})?;
+```
+
+事务入口只接受宿主已授权的本地请求。建议用 `Client::local_request` 复用身份、profile 和路径处理。事务内可顺序发布证据、结算任务、创建下一批任务和写入回执。任何命令报错都会中止事务，即使宿主捕获了该错误。宿主自己的写入错误也要用 `?` 返回。禁止在闭包内重入同一块板或等待外部操作。长轮询、远端 provider、附件传输和输入状态广播使用事务外的普通客户端。一个板的所有视图共用一个后台 worker。
+
 ## 消息与附件
 
 以下片段均在返回 `rs_board::Result` 的异步函数中使用，`board` 为已创建的 `Client`。

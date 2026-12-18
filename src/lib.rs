@@ -34,9 +34,11 @@ pub use board_client as http;
 #[cfg(feature = "inspector")]
 pub use board_inspector as inspector;
 #[cfg(feature = "local")]
-pub use board_server::{self as server, Board as LocalBoard, Worker, local_router};
+pub use board_server::{
+    self as server, Board as LocalBoard, Commands, EmbeddedBoard, Worker, local_router,
+};
 #[cfg(feature = "local")]
-pub use board_store::{self as store, Store};
+pub use board_store::{self as store, Backend, BoardTx, ChangeSet, Store, StoredBoard};
 
 #[cfg(feature = "client")]
 mod client;

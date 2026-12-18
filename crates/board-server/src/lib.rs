@@ -10,6 +10,7 @@ use axum::{
 };
 use board_core::{Error, Request, Result, State, VERSION};
 use board_store::Store;
+pub use embedded::{Commands, EmbeddedBoard};
 use identity::Identity;
 pub use identity::profile_name;
 use serde_json::{Value, json};
@@ -23,6 +24,7 @@ use tokio::{
     sync::{Notify, oneshot},
     task::{JoinHandle, spawn_blocking},
 };
+mod embedded;
 mod files;
 mod identity;
 mod watch;
@@ -169,27 +171,37 @@ impl Board {
     }
     // All commands, including binary reads, see the same deadlines and trigger
     // the same observers. Keep the result typed until the protocol boundary.
+    fn apply_command<T>(
+        s: &mut State,
+        r: &Request,
+        apply: impl FnOnce(&mut State) -> Result<T>,
+    ) -> Result<(T, bool)> {
+        let start = s.seq;
+        board_tasks::tick(s);
+        board_messages::tick(s);
+        let result = apply(s)?;
+        if s.seq > start {
+            board_sync::observe(s, r, start)?;
+            watch::observe(s, start);
+        }
+        let changed = s.seq != start || r.method == "POST" && r.path != "/tasks/claim";
+        Ok((result, changed))
+    }
     fn transaction<T>(
         &self,
         r: &Request,
         apply: impl FnOnce(&mut State) -> Result<T>,
     ) -> Result<T> {
-        let (result, changed) = self.store.transaction(|s| {
-            let start = s.seq;
-            board_tasks::tick(s);
-            board_messages::tick(s);
-            let result = apply(s)?;
-            if s.seq > start {
-                board_sync::observe(s, r, start)?;
-                watch::observe(s, start);
-            }
-            let changed = s.seq != start || r.method == "POST" && r.path != "/tasks/claim";
-            Ok((result, changed))
-        })?;
+        let committed = self
+            .store
+            .apply_commands(|s| Self::apply_command(s, r, apply))?;
+        Ok(self.publish(committed))
+    }
+    fn publish<T>(&self, (result, changed): (T, bool)) -> T {
         if changed {
             self.changed.notify_waiters()
         }
-        Ok(result)
+        result
     }
     /// Execute one command synchronously on a blocking thread.
     /// Use [`Self::request`] in an async application, including for long polls.
@@ -201,7 +213,7 @@ impl Board {
         {
             let mut incoming = self
                 .store
-                .transaction(|s| board_sync::Webhook::read(s, r, key))?;
+                .apply_commands(|s| board_sync::Webhook::read(s, r, key))?;
             incoming.prepare(|id, bytes| self.store.put(id, bytes))?;
             Some(incoming)
         } else {
@@ -223,7 +235,8 @@ impl Board {
         })?;
         if let Some(read) = provider_read {
             return read.execute(r, |resolved| {
-                self.store.transaction(|s| board_sync::handle(s, resolved))
+                self.store
+                    .apply_commands(|s| board_sync::handle(s, resolved))
             });
         }
         Ok(typing.map_or(result, board_sync::Typing::send))
@@ -307,6 +320,20 @@ impl Board {
         self.background(std::future::pending::<()>()).await;
     }
 
+    fn background_step(&self) -> Result<()> {
+        let committed = self.store.apply_commands(|s| {
+            let ((), ticked) = Self::apply_command(s, &Request::default(), |_| Ok(()))?;
+            Ok((board_sync::lease(s), ticked))
+        })?;
+        if let Some(job) = self.publish(committed) {
+            let outcome = board_sync::deliver_with_files(&job, |id| self.store.get(id));
+            self.store
+                .apply_commands(|s| board_sync::settle(s, &job, outcome))?;
+            self.changed.notify_waiters();
+        }
+        Ok(())
+    }
+
     async fn background(&self, stopped: impl Future) {
         tokio::pin!(stopped);
         let mut timer = tokio::time::interval(Duration::from_millis(500));
@@ -318,28 +345,8 @@ impl Board {
                 _ = &mut stopped => return,
                 _ = timer.tick() => {}
             }
-            let db = self.store.clone();
-            let changed = self.changed.clone();
-            let task = spawn_blocking(move || -> Result<()> {
-                let job = db.transaction(|s| {
-                    let start = s.seq;
-                    board_tasks::tick(s);
-                    board_messages::tick(s);
-                    if start != s.seq {
-                        board_sync::observe(s, &Request::default(), start)?;
-                        watch::observe(s, start);
-                        changed.notify_waiters();
-                    }
-                    Ok(board_sync::lease(s))
-                })?;
-                if let Some(job) = job {
-                    let outcome = board_sync::deliver_with_files(&job, |id| db.get(id));
-                    db.transaction(|s| board_sync::settle(s, &job, outcome))?;
-                    changed.notify_waiters();
-                }
-                Ok(())
-            })
-            .await;
+            let board = self.clone();
+            let task = spawn_blocking(move || board.background_step()).await;
             match task {
                 Ok(Ok(())) => (),
                 Ok(Err(e)) => eprintln!("board: {e}"),
