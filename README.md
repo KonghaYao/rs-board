@@ -16,14 +16,14 @@ rs-board 是 [Vercel Board](https://github.com/vercel/board/tree/5563ddc49268c58
 [安装并启用 mise](https://mise.jdx.dev/getting-started.html) 后，直接从 GitHub Releases 安装预编译的 `vb`。无需克隆仓库或安装 Rust。
 
 ```sh
-mise use -g github:KonghaYao/rs-board@0.90.0
+mise use -g github:KonghaYao/rs-board@0.91.0
 vb --version
 ```
 
 支持 macOS ARM64、Linux AMD64、Linux ARM64 和 Windows x64。mise 自动选择对应的 ZIP，安装后的命令叫 `vb`。如果当前终端还没启用 mise，可以用 `mise exec -- vb --version` 检查安装。
 
-- **临时试用**，运行 `mise x github:KonghaYao/rs-board@0.90.0 -- vb serve`，无需修改全局配置。
-- **只在当前项目使用**，在项目目录运行 `mise use github:KonghaYao/rs-board@0.90.0`，版本会写入项目的 `mise.toml`。
+- **临时试用**，运行 `mise x github:KonghaYao/rs-board@0.91.0 -- vb serve`，无需修改全局配置。
+- **只在当前项目使用**，在项目目录运行 `mise use github:KonghaYao/rs-board@0.91.0`，版本会写入项目的 `mise.toml`。
 - **升级到最新可用版本**，运行 `mise use -g github:KonghaYao/rs-board@latest`。如果新版本因 mise 的 `minimum_release_age` 设置暂时不可见，直接指定版本号即可。
 - **手动安装**，从 [Releases](https://github.com/KonghaYao/rs-board/releases/latest) 下载对应平台的 ZIP，按 [解压运行说明](QUICKSTART.md) 启动。
 
@@ -93,7 +93,7 @@ vb tasks checkout --state all
 
 ```toml
 [dependencies]
-rs-board = { git = "https://github.com/KonghaYao/rs-board", tag = "v0.90.0", features = ["local"] }
+rs-board = { git = "https://github.com/KonghaYao/rs-board", tag = "v0.91.0", features = ["local"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
