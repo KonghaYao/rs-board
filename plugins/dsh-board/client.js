@@ -65,6 +65,9 @@ window.__ModuleLoader__.load({
 .rsb .col-channel,.rsb .col-author {white-space:nowrap}
 .rsb .col-more {text-align:center;padding-inline:4px}
 .rsb .col-status {white-space:nowrap}
+.rsb .col-owner,.rsb .col-channel,.rsb .col-author {white-space:nowrap}
+.rsb .owner-cell {display:flex;flex-direction:column;gap:2px;min-width:0}
+.rsb .owner-cell .channel {max-width:100%}
 .rsb .sorthead {display:inline-flex;align-items:center;justify-content:flex-start;gap:2px;min-height:18px;padding:0;background:transparent;color:inherit;font-size:inherit;font-weight:inherit;line-height:inherit;white-space:nowrap}
 .rsb .sorthead.active {color:var(--ink)}
 .rsb .sorthead:hover:not(:disabled) {background:var(--wash)}
@@ -77,9 +80,9 @@ window.__ModuleLoader__.load({
 .rsb .row-actions {display:flex;align-items:center;gap:4px;min-width:0;flex-wrap:wrap}
 .rsb .row-actions .cut {flex:1;min-width:0}
 .rsb .thread-author .channel {max-width:100%}
-.rsb .table-threads {--cols:minmax(0,1fr) 96px 104px 92px 64px}
-.rsb .table-tasks {--cols:minmax(0,1fr) 96px 96px 64px}
-.rsb .table-inbox {--cols:minmax(0,1fr) 96px 104px 92px 64px}
+.rsb .table-threads {--cols:92px minmax(0,1fr) 160px 64px}
+.rsb .table-tasks {--cols:92px minmax(0,1fr) 160px 64px}
+.rsb .table-inbox {--cols:92px minmax(0,1fr) 160px 64px}
 .rsb .table-channels {--cols:minmax(0,1fr) 72px 72px}
 .rsb .table-actors {--cols:minmax(0,1fr) minmax(0,1fr) 64px 44px}
 .rsb .table-follows {--cols:60px minmax(0,1fr) 64px 44px}
@@ -128,10 +131,8 @@ window.__ModuleLoader__.load({
  .rsb .bar select {width:54px}
  .rsb .bar select.active {width:76px}
  .rsb .bar .active:after {bottom:-4px}
- .rsb .table-threads,.rsb .table-inbox {--cols:minmax(0,1fr) 92px 58px}
- .rsb .table-tasks {--cols:minmax(0,1fr) 92px 58px}
- .rsb .table-threads .col-channel,.rsb .table-inbox .col-channel,.rsb .table-tasks .col-channel,
- .rsb .table-threads .col-author,.rsb .table-inbox .col-author {display:none}
+ .rsb .table-threads,.rsb .table-inbox,.rsb .table-tasks {--cols:92px minmax(0,1fr) 58px}
+ .rsb .table-threads .col-owner,.rsb .table-inbox .col-owner,.rsb .table-tasks .col-owner {display:none}
  .rsb .table-actors {--cols:minmax(0,1fr) 60px 44px}
  .rsb .table-actors .col-handle {display:none}
  .rsb .table-follows {--cols:52px minmax(0,1fr) 44px}
@@ -407,6 +408,7 @@ window.__ModuleLoader__.load({
       }
       return btn(
         { className: "trow message-row", onClick: () => open((row.first && row.thread) || m.re || m.id) },
+        h("span", { className: "td col-status" }, m.task ? taskPill(m.task) : span("dim", "—")),
         h(
           "span",
           { className: "td col-subject" },
@@ -419,14 +421,21 @@ window.__ModuleLoader__.load({
           ),
           pills.length > 0 && h("span", { className: "sub" }, ...pills),
         ),
-        h("span", { className: "td col-channel" }, h("span", { className: "channel cut" }, "# " + m.channel)),
-        view !== "tasks" &&
+        h(
+          "span",
+          { className: "td col-owner" },
           h(
             "span",
-            { className: "td col-author" },
-            h("span", { className: "author-cell" }, face(name, colorOf(name)), h("span", { className: "who cut" }, name)),
+            { className: "owner-cell" },
+            h(
+              "span",
+              { className: "author-cell" },
+              face(name, colorOf(name)),
+              h("span", { className: "who cut" }, name),
+            ),
+            h("span", { className: "channel cut" }, "# " + m.channel),
           ),
-        h("span", { className: "td col-status" }, m.task ? taskPill(m.task) : span("dim", "—")),
+        ),
         h(
           "span",
           { className: "td col-time" },
@@ -441,24 +450,22 @@ window.__ModuleLoader__.load({
       const columns =
         view === "tasks"
           ? [
-              ["任务", "subject"],
-              ["频道", "channel"],
               ["状态", "status"],
+              ["任务", "subject"],
+              ["作者 / 频道", "owner"],
               ["时间", "time"],
             ]
           : view === "inbox"
             ? [
-                ["消息", "subject"],
-                ["频道", "channel"],
-                ["作者", "author"],
                 ["状态", "status"],
+                ["消息", "subject"],
+                ["作者 / 频道", "owner"],
                 ["时间", "time"],
               ]
             : [
-                ["主题", "subject"],
-                ["频道", "channel"],
-                ["作者", "author"],
                 ["状态", "status"],
+                ["主题", "subject"],
+                ["作者 / 频道", "owner"],
                 ["时间", "time"],
               ]
       const statusMark = effective === "status" ? " ↑" : effective === "status-desc" ? " ↓" : ""
