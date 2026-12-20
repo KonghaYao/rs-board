@@ -85,10 +85,8 @@ jobs:
         if: matrix.platform == 'linux-amd64'
         run: mise run consumer
       - run: mise run package
-      - name: Test the DSH plugin with the native Board executable
+      - name: Test the DSH plugin
         shell: bash
-        env:
-          DSH_BOARD_TEST_BIN: target/${{ matrix.target }}/release/${{ runner.os == 'Windows' && 'vb.exe' || 'vb' }}
         run: mise exec node@24 -- node --test plugins/dsh-board/test/*.test.js
       - name: Upload tested release files
         if: inputs.release

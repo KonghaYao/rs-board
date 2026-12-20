@@ -3,8 +3,7 @@
 // per-record storage domain. Run this before enabling the native Board, or
 // while the Board is stopped. The domain refuses to open mixed old/new files.
 
-import { access, mkdir, readFile, writeFile } from 'node:fs/promises'
-import { constants } from 'node:fs'
+import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { snapshotToTables } from '../snapshot.js'
@@ -40,12 +39,15 @@ if (!snapshotPath) {
 }
 
 const domainDir = join(resolve(storageRoot), 'dsh_board')
+let existing = []
 try {
-  await access(join(domainDir, 'meta', 'state.json'), constants.F_OK)
-  console.error(`Refusing to overwrite an existing Board domain: ${join(domainDir, 'meta', 'state.json')}`)
+  existing = await readdir(domainDir)
+} catch (error) {
+  if (error.code !== 'ENOENT') throw error
+}
+if (existing.length > 0) {
+  console.error(`Refusing to overwrite an existing Board domain: ${domainDir}`)
   process.exit(1)
-} catch {
-  // New domain: expected for the one-time migration.
 }
 
 const snapshot = JSON.parse(await readFile(resolve(snapshotPath), 'utf8'))

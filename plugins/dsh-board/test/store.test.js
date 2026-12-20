@@ -17,7 +17,7 @@ class Table {
   }
 }
 
-function makeStore() {
+function makeStore(clock) {
   const tables = Object.fromEntries(BOARD_TABLES.map((name) => [name, new Table()]))
   let tick = 0
   const store = createBoardStore({
@@ -32,7 +32,7 @@ function makeStore() {
       profile: null,
       can: {},
     },
-    now: () => new Date(Date.UTC(2026, 11, 18, 6, 0, tick++)),
+    now: clock || (() => new Date(Date.UTC(2026, 11, 18, 6, 0, tick++))),
     uuid: () => `thread-${tick}`,
   })
   return { store, tables }
@@ -108,6 +108,28 @@ test('tasks enforce claims, results and dependency readiness', async () => {
   assert.ok(store.read({ view: 'events' }).events.some((event) => event.type === 'task.ready'))
 })
 
+test('expired claims show as ready and can be reclaimed', async () => {
+  let at = Date.UTC(2026, 11, 18, 7, 0, 0)
+  const { store } = makeStore(() => new Date(at))
+  await store.init()
+  const task = await store.createTask({ channel: 'work', text: 'lease task', as: 'qa' })
+  await store.taskAction({ action: 'claim', id: task.id, as: 'qa' })
+  at += 16 * 60_000
+
+  const stale = store.read({ view: 'tasks' }).tasks[0].message
+  assert.equal(stale.task.state, 'ready')
+  assert.equal(stale.task.claim, null)
+
+  await assert.rejects(
+    store.taskAction({ action: 'complete', id: task.id, as: 'qa', result: 'late' }),
+    /只有认领者/,
+  )
+  const reclaimed = await store.taskAction({ action: 'claim', id: task.id, as: 'fixer' })
+  assert.equal(reclaimed.task.state, 'claimed')
+  assert.equal(reclaimed.task.claim.actor, 'local:user:tester+fixer')
+  assert.ok(store.read({ view: 'events' }).events.some((event) => event.type === 'task.expired'))
+})
+
 test('session mirroring is deduplicated and follows title edits', async () => {
   const { store } = makeStore()
   await store.init()
@@ -169,6 +191,53 @@ test('legacy schedules fire once through the native scheduler', async () => {
   assert.equal(fired.schedule.state, 'completed')
   assert.equal(store.nextSchedule(), null)
   assert.ok(store.read({ view: 'events' }).events.some((event) => event.text === undefined && event.message?.text === 'scheduled reminder'))
+})
+
+test('repeated schedules align to the next future occurrence', async () => {
+  const { store, tables } = makeStore()
+  await store.init()
+  const schedules = tables.schedules.get('all')
+  schedules.s2 = {
+    id: 's2',
+    channel: 'general',
+    text: 'repeat reminder',
+    first: '2026-12-18T07:00:00.000Z',
+    next: '2026-12-18T07:00:00.000Z',
+    every: 60_000,
+    state: 'pending',
+    sent: 0,
+    by: { profile: 'dsh' },
+  }
+  await tables.schedules.put('all', schedules)
+  const fired = await store.fireSchedule('s2', Date.parse('2026-12-18T07:05:00.000Z'))
+  assert.equal(fired.message.text, 'repeat reminder')
+  assert.equal(fired.schedule.state, 'pending')
+  assert.equal(fired.schedule.next, '2026-12-18T07:06:00.000Z')
+  assert.equal(fired.schedule.sent, 1)
+})
+
+test('schedules with a missing target are canceled instead of retried immediately', async () => {
+  const { store, tables } = makeStore()
+  await store.init()
+  const schedules = tables.schedules.get('all')
+  schedules.s9 = {
+    id: 's9',
+    channel: 'general',
+    text: 'missing target',
+    re: '999',
+    first: '2026-12-18T07:00:00.000Z',
+    next: '2026-12-18T07:00:00.000Z',
+    state: 'pending',
+    sent: 0,
+    by: { profile: 'dsh' },
+  }
+  await tables.schedules.put('all', schedules)
+  const fired = await store.fireSchedule('s9', Date.parse('2026-12-18T07:00:00.000Z'))
+  assert.equal(fired.message, null)
+  assert.equal(fired.schedule.state, 'canceled')
+  assert.equal(fired.schedule.next, null)
+  assert.equal(fired.schedule.canceled.reason, 'dropped')
+  assert.equal(store.nextSchedule(), null)
 })
 
 test('status sorting groups task states and keeps ordinary threads last', async () => {

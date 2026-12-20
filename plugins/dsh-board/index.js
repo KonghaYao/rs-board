@@ -24,7 +24,6 @@ const BOARD_VIEWS = [
   'schedules',
   'events',
   'watchers',
-  'syncs',
   'schemas',
   'grants',
   'me',
@@ -32,7 +31,6 @@ const BOARD_VIEWS = [
   'attachment',
 ]
 const TASK_STATES = ['ready', 'waiting', 'claimed', 'blocked', 'completed', 'failed', 'canceled']
-const BOARD_TOOL_NAMES = ['board_inbox', 'board_post', 'board_read', 'board_task']
 const TASK_ACTIONS = ['claim', 'complete', 'block', 'cancel', 'release', 'needs']
 const INBOX_ACTIONS = ['list', 'add', 'remove', 'mark', 'unread', 'snooze', 'unsnooze', 'follow', 'unfollow']
 
@@ -82,9 +80,7 @@ export async function apply(ctx) {
         const query = Object.fromEntries(new URL(request.url).searchParams)
         const headers = { 'cache-control': 'no-store' }
         try {
-          const result = store.read(query)
-          if (query.view === 'status') result.tools = BOARD_TOOL_NAMES
-          return Response.json(result, { headers })
+          return Response.json(store.read(query), { headers })
         } catch (error) {
           return Response.json({ error: error.message }, { status: 400, headers })
         }
@@ -114,7 +110,7 @@ export async function apply(ctx) {
       'Read the DSH Board, the local message/task/inbox board shared by the DSH user and agents. ' +
       'Start with view "threads" or "tasks", then open a thread with view "thread" and its id. ' +
       'Use "inbox" for the local user inbox, "search" through the threads view text filter, and ' +
-      'the other views for channels, actors, follows, schedules, events, watchers, syncs, schemas, grants, me, status or an attachment. ' +
+      'the other views for channels, actors, follows, schedules, events, watchers, schemas, grants, me, status or an attachment. ' +
       'threads, tasks and inbox can be ordered by "time" or by task state with "status"/"status-desc"; the tasks view defaults to status.',
     parameters: {
       view: { type: 'string', required: true, enum: BOARD_VIEWS, description: 'Board view to read.' },
@@ -271,7 +267,7 @@ export async function apply(ctx) {
         enum: INBOX_ACTIONS,
         description: 'Inbox action.',
       },
-      thread: { type: 'string', description: 'Thread root message id.' },
+      thread: { type: 'string', description: 'Thread root message id (the `thread` on an inbox item, not a discussion UUID returned by board_post/board_task).' },
       channel: { type: 'string', description: 'Channel for follow/unfollow.' },
       until: { type: 'string', description: 'Snooze time: ISO instant or 1h/2d duration.' },
       kind: {
@@ -428,6 +424,8 @@ export async function apply(ctx) {
         await store.fireSchedule(schedule.id)
       } catch (error) {
         warn(`schedule ${schedule.id} failed`, error)
+        if (!closed) timer = setTimeout(armSchedule, 60_000)
+        return
       }
       armSchedule()
     }, delay)

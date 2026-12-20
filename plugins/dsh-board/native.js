@@ -322,6 +322,23 @@ export function createBoardStore({
     }
   }
 
+  function claimExpired(task, at = currentMs()) {
+    return (
+      task?.state === 'claimed' &&
+      Boolean(task.claim?.until) &&
+      Date.parse(task.claim.until) <= at
+    )
+  }
+
+  function effectiveTaskMessage(message) {
+    if (!claimExpired(message?.task)) return message
+    return {
+      ...message,
+      task: { ...message.task, state: 'ready', claim: null },
+      labels: { ...object(message.labels), 'board.task': 'ready' },
+    }
+  }
+
   function addTasksNeedsState(task, needs) {
     task.needs = needs
     if (TERMINAL_STATES.has(task.state) || task.state === 'blocked') return task.state
@@ -465,10 +482,6 @@ export function createBoardStore({
       }
     },
 
-    get state() {
-      return state
-    },
-
     async postMessage({
       channel,
       text,
@@ -599,11 +612,18 @@ export function createBoardStore({
         const task = { ...message.task }
         const context = actorFor(as)
         const actorId = context.by.actor
-        const previous = task.state
+        let previous = task.state
+        if (claimExpired(task)) {
+          task.claim = null
+          writeTaskState(message, task, 'ready')
+          await t.messages.put(message.id, message)
+          await pushEvent('task.expired', { epoch: task.epoch }, context.eventActor, message)
+          await saveState()
+          previous = 'ready'
+        }
         switch (action) {
           case 'claim': {
             if (task.state !== 'ready') throw new Error(`任务状态 ${task.state} 不能认领`)
-            if (task.claim && Date.parse(task.claim.until) > currentMs()) throw new Error('任务已被认领')
             task.claim = { actor: actorId, until: ISO(currentMs() + LEASE_MS) }
             writeTaskState(message, task, 'claimed')
             await pushEvent('task.claimed', { by: task.claim }, context.eventActor, message)
@@ -672,7 +692,7 @@ export function createBoardStore({
       })
     },
 
-    async inboxAction({ action, thread, channel, as, unread, until }) {
+    async inboxAction({ action, thread, channel, unread, until }) {
       return enqueue(async () => {
         const now = nowIso()
         const items = inboxItems()
@@ -716,9 +736,6 @@ export function createBoardStore({
         if (action === 'add') {
           await updateInbox(target, { unread: unread ? 1 : 0, reasons: ['added'] })
           return { thread: target.id }
-        }
-        if (action === 'list') {
-          return { items: Object.values(items) }
         }
         throw new Error(`未知收件箱动作：${action}`)
       })
@@ -901,13 +918,14 @@ export function createBoardStore({
       const limit = Math.max(1, Math.min(200, Number(query.limit) || 50))
       switch (view) {
         case 'status':
-          return { native: true, profile: '' }
+          return { native: true }
         case 'threads': {
           const channel = cleanChannel(query.channel)
           const text = typeof query.text === 'string' ? query.text.trim().toLowerCase() : ''
           const roots = [...t.messages.entries()]
             .map(([, message]) => message)
             .filter((message) => !message.re && !message.deleted)
+            .map(effectiveTaskMessage)
             .map((root) => summary(root))
             .filter((row) => {
               if (channel && !(row.message.channel === channel || row.message.channel.startsWith(`${channel}/`))) {
@@ -928,7 +946,7 @@ export function createBoardStore({
         }
         case 'thread': {
           const message = messageById(query.id)
-          const root = rootOf(message)
+          const root = effectiveTaskMessage(rootOf(message))
           return {
             message: root,
             replies: threadMessages(root)
@@ -962,6 +980,7 @@ export function createBoardStore({
           const rows = [...t.messages.entries()]
             .map(([, message]) => message)
             .filter((message) => message.task && !message.deleted)
+            .map(effectiveTaskMessage)
             .filter((message) => !channel || message.channel === channel || message.channel.startsWith(`${channel}/`))
             .filter((message) => {
               const taskState = message.task.state
@@ -982,7 +1001,7 @@ export function createBoardStore({
               const root = t.messages.get(String(item.thread))
               if (!root) return null
               const last = lastVisibleMessage(root)
-              return { ...item, first: root, last }
+              return { ...item, first: effectiveTaskMessage(root), last }
             })
             .filter(Boolean)
             .filter((item) => {
@@ -1029,8 +1048,6 @@ export function createBoardStore({
           const last = Math.max(1, Math.min(100, Number(query.last) || 100))
           return { events: rows.slice(-last), cursor: String(state.seq) }
         }
-        case 'syncs':
-          return { sources: [], syncs: [], managed: false }
         case 'schemas':
           return { schemas: array(collection('schemas')) }
         case 'watchers':
@@ -1044,13 +1061,6 @@ export function createBoardStore({
       }
     },
 
-    async addAttachment({ id, data, type, name }) {
-      return enqueue(async () => {
-        const key = String(id || uuid())
-        await t.attachments.put(key, { data, type, name })
-        return key
-      })
-    },
 
     async fireSchedule(id, atMs = null) {
       return enqueue(async () => {
@@ -1061,36 +1071,51 @@ export function createBoardStore({
         const due = Date.parse(schedule.next || schedule.first || 0)
         if (!Number.isFinite(due) || due > nowMs) return null
         const context = actorFor(schedule.by?.profile || 'dsh')
+        let target = null
+        if (schedule.re) {
+          try {
+            target = rootOf(messageById(schedule.re))
+          } catch {
+            schedule.next = null
+            schedule.state = 'canceled'
+            schedule.canceled = { by: context.by, reason: 'dropped' }
+            schedules[id] = schedule
+            await saveCollection('schedules', schedules)
+            return { schedule, message: null }
+          }
+        }
         const idMessage = nextMessageId()
         const message = makeMessage({
           id: idMessage,
-          channel: schedule.channel,
+          channel: target?.channel || schedule.channel,
           text: schedule.text,
-          re: schedule.re || null,
-          thread: schedule.thread || uuid(),
+          re: target?.id || null,
+          thread: target?.thread || schedule.thread || uuid(),
           labels: object(schedule.labels),
           by: context.by,
           author: context.author,
           createdAt: ISO(nowMs),
           origin: 'schedule',
         })
-        if (schedule.re) {
-          const target = rootOf(messageById(schedule.re))
-          message.thread = target.thread
-          message.channel = target.channel
-          message.re = target.id
-        }
         await t.messages.put(message.id, message)
         schedule.sent = (Number(schedule.sent) || 0) + 1
         schedule.last = ISO(nowMs)
         if (schedule.every) {
-          const next = new Date(due + Number(schedule.every)).toISOString()
-          const until = schedule.until ? Date.parse(schedule.until) : Infinity
-          const times = schedule.times == null ? Infinity : Number(schedule.times)
-          schedule.next = next
-          if (schedule.sent >= times || Date.parse(next) > until) {
-            schedule.state = 'completed'
+          const every = Number(schedule.every)
+          if (!Number.isFinite(every) || every <= 0) {
             schedule.next = null
+            schedule.state = 'canceled'
+            schedule.canceled = { by: context.by, reason: 'invalid-every' }
+          } else {
+            const periods = Math.max(1, Math.floor(Math.max(0, nowMs - due) / every) + 1)
+            const next = new Date(due + every * periods).toISOString()
+            const until = schedule.until ? Date.parse(schedule.until) : Infinity
+            const times = schedule.times == null ? Infinity : Number(schedule.times)
+            schedule.next = next
+            if (schedule.sent >= times || Date.parse(next) > until) {
+              schedule.state = 'completed'
+              schedule.next = null
+            }
           }
         } else {
           schedule.next = null

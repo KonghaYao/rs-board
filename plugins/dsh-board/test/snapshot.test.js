@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { execFileSync } from 'node:child_process'
-import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { execFileSync, spawnSync } from 'node:child_process'
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -101,4 +101,20 @@ test('the legacy import script writes per-record DSH documents', () => {
   assert.equal(schedules.record.s1.channel, 'general')
   const state = JSON.parse(readFileSync(join(storages, 'dsh_board', 'meta', 'state.json'), 'utf8'))
   assert.equal(state.record.seq, 3)
+})
+
+test('the legacy import script refuses a partially existing Board domain', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'dsh-board-migration-partial-'))
+  const snapshotFile = join(dir, 'snapshot.json')
+  writeFileSync(snapshotFile, JSON.stringify(snapshot))
+  const storages = join(dir, 'storages')
+  mkdirSync(join(storages, 'dsh_board', 'messages'), { recursive: true })
+  writeFileSync(join(storages, 'dsh_board', 'messages', 'orphan.json'), '{}\n')
+  const script = fileURLToPath(new URL('../scripts/import-legacy-snapshot.mjs', import.meta.url))
+  const result = spawnSync(process.execPath, [script, snapshotFile, '--storages', storages], {
+    encoding: 'utf8',
+  })
+  assert.notEqual(result.status, 0)
+  assert.match(result.stderr, /Refusing to overwrite an existing Board domain/)
+  assert.equal(readdirSync(join(storages, 'dsh_board', 'messages')).length, 1)
 })

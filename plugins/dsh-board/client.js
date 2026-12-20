@@ -25,7 +25,7 @@ window.__ModuleLoader__.load({
 .rsb button:hover:not(:disabled),.rsb select:hover,.rsb-launch:hover,.rsb summary:hover {background:var(--dsw-alias-interactive-bg-hover,var(--wash))}
 .rsb :focus-visible,.rsb-launch:focus-visible {outline:2px solid var(--blue,var(--dsw-alias-state-business-primary,#4d76ef));outline-offset:-2px}
 .rsb svg,.rsb-launch svg {flex:none}
-.rsb .line,.rsb .bar,.rsb .tools,.rsb .meta,.rsb footer,.rsb .tags {display:flex;align-items:center;gap:8px;min-width:0}
+.rsb .bar,.rsb .tools,.rsb footer,.rsb .tags {display:flex;align-items:center;gap:8px;min-width:0}
 .rsb .grow {flex:1;min-width:0}
 .rsb .cut {white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
 .rsb .bar {padding:2px 14px 0;gap:5px;border-bottom:.5px solid var(--line);min-height:41px;flex-shrink:0}
@@ -62,10 +62,10 @@ window.__ModuleLoader__.load({
 .rsb .td.col-time {display:flex;flex-direction:column;align-items:flex-end;gap:1px}
 .rsb .th.col-time {text-align:right}
 .rsb .th.col-threads,.rsb .td.col-threads,.rsb .th.col-messages,.rsb .td.col-messages {text-align:right}
-.rsb .col-channel,.rsb .col-author {white-space:nowrap}
+.rsb .col-channel {white-space:nowrap}
 .rsb .col-more {text-align:center;padding-inline:4px}
 .rsb .col-status {white-space:nowrap}
-.rsb .col-owner,.rsb .col-channel,.rsb .col-author {white-space:nowrap}
+.rsb .col-owner,.rsb .col-channel {white-space:nowrap}
 .rsb .owner-cell {display:flex;flex-direction:column;gap:2px;min-width:0}
 .rsb .owner-cell .channel {max-width:100%}
 .rsb .sorthead {display:inline-flex;align-items:center;justify-content:flex-start;gap:2px;min-height:18px;padding:0;background:transparent;color:inherit;font-size:inherit;font-weight:inherit;line-height:inherit;white-space:nowrap}
@@ -92,7 +92,6 @@ window.__ModuleLoader__.load({
 .rsb .table-schemas {--cols:minmax(0,1fr) 48px 58px minmax(0,1fr) 44px}
 .rsb .table-grants {--cols:48px minmax(0,1fr) minmax(0,1fr) 44px}
 .rsb .table-me {--cols:minmax(0,1fr) minmax(0,1fr) 60px minmax(0,1fr) 44px}
-.rsb .table-syncs {--cols:minmax(0,1fr) 44px}
 .rsb .thread-table {--cols:150px minmax(0,1fr)}
 .rsb .thread-row {display:grid;grid-template-columns:var(--cols);border-bottom:.5px solid var(--line)}
 .rsb .thread-meta {display:flex;align-items:flex-start;gap:8px;min-width:0;padding:10px 8px 10px 14px;border-right:.5px solid var(--line)}
@@ -103,13 +102,11 @@ window.__ModuleLoader__.load({
 .rsb .thread-content .tags {margin-top:6px}
 .rsb .thread-content details {margin-top:6px}
 .rsb .thread-content .file {margin-top:6px}
-.rsb .meta,.rsb footer,.rsb .dim,.rsb .tags {font-size:12px;color:var(--muted)}
-.rsb .meta {line-height:1.5;gap:7px}
+.rsb footer,.rsb .dim,.rsb .tags {font-size:12px;color:var(--muted)}
 .rsb .who {color:var(--ink);font-weight:550}
 .rsb .face {flex:none;display:grid;place-items:center;border-radius:50%;width:23px;height:23px;font-size:11px;font-weight:650;background:color-mix(in srgb,currentColor 12%,transparent)}
 .rsb .channel {color:var(--blue);max-width:43%}
 .rsb .body {display:block;white-space:pre-wrap;word-break:break-word;font-size:var(--dsh-content-font-size,14px);line-height:1.65;margin:7px 0 0;user-select:text}
-.rsb .preview {display:-webkit-box;-webkit-line-clamp:4;-webkit-box-orient:vertical;overflow:hidden}
 .rsb .tags {flex-wrap:wrap;gap:5px;margin-top:9px}
 .rsb .pill {background:var(--wash);border-radius:5px;display:inline-flex;align-items:center;gap:4px;padding:2px 6px;font-size:12px;max-width:100%;overflow-wrap:anywhere}
 .rsb .pill.tone {white-space:nowrap;overflow-wrap:normal}
@@ -164,7 +161,6 @@ window.__ModuleLoader__.load({
       schedules: '定时消息',
       events: '事件',
       watchers: '监听器',
-      syncs: '同步源',
       schemas: '数据结构',
       grants: '权限',
       me: '我的身份',
@@ -181,58 +177,10 @@ window.__ModuleLoader__.load({
       canceled: '已取消',
     }
 
-    // Status ordering matches the task-state filter. Keep this in sync with
-    // native.js: the client sorts pages for the legacy host too.
-    const TASK_ORDER = ['ready', 'waiting', 'claimed', 'blocked', 'completed', 'failed', 'canceled']
-    const TASK_RANK = Object.fromEntries(TASK_ORDER.map((state, index) => [state, index]))
-    const SESSION_RANK = 7
-    const MESSAGE_RANK = 8
     const effectiveSort = (view, sort) => {
       if (sort === 'status' || sort === 'status-desc') return sort
       if (sort === 'time' || sort === 'latest') return 'time'
       return view === 'tasks' ? 'status' : 'time'
-    }
-    const rowRoot = (row) => row.first || row.message
-    const rowActivity = (row) => row.last?.createdAt || rowRoot(row)?.createdAt || ''
-    const rowTime = (row) => {
-      const value = Date.parse(rowActivity(row))
-      return Number.isFinite(value) ? value : 0
-    }
-    const statusRankOf = (message) => {
-      if (message?.task) return TASK_RANK[message.task.state] ?? 97
-      return message?.labels?.kind === 'dsh-session' ? SESSION_RANK : MESSAGE_RANK
-    }
-    const compareBoardRows = (view, sort) => {
-      const mode = effectiveSort(view, sort)
-      const statusMode = mode === 'status' || mode === 'status-desc'
-      const direction = mode === 'status-desc' ? -1 : 1
-      return (a, b) => {
-        const aRoot = rowRoot(a)
-        const bRoot = rowRoot(b)
-        if (statusMode) {
-          // Non-task threads stay last in both directions. The status column
-          // is for grouping task state, not for mixing ordinary messages in.
-          if (Boolean(aRoot?.task) !== Boolean(bRoot?.task)) return aRoot?.task ? -1 : 1
-          if (aRoot?.task && bRoot?.task) {
-            const byStatus = (statusRankOf(aRoot) - statusRankOf(bRoot)) * direction
-            if (byStatus) return byStatus
-          } else if (!aRoot?.task && !bRoot?.task) {
-            const byKind = statusRankOf(aRoot) - statusRankOf(bRoot)
-            if (byKind) return byKind
-          }
-        }
-        if (view === 'inbox') {
-          return (
-            Date.parse(b.at || 0) - Date.parse(a.at || 0) ||
-            String(b.thread || '').localeCompare(String(a.thread || ''))
-          )
-        }
-        if (view === 'tasks') return Number(b.message?.id || 0) - Number(a.message?.id || 0)
-        return (
-          rowTime(b) - rowTime(a) ||
-          Number(b.message?.id || b.first?.id || 0) - Number(a.message?.id || a.first?.id || 0)
-        )
-      }
     }
     const palette = [
       'var(--dsw-alias-state-business-primary, #416ed6)',
@@ -393,7 +341,7 @@ window.__ModuleLoader__.load({
       return result
     }
 
-    function MessageTableRow({ view, item, row, open }) {
+    function MessageTableRow({ item, row, open }) {
       const m = item
       const name = author(m)
       const files = m.attachments || []
@@ -512,7 +460,6 @@ window.__ModuleLoader__.load({
         rows.map((row, i) =>
           h(MessageTableRow, {
             key: row.cursor || row.thread || row.message?.id || row.first?.id || i,
-            view,
             item: row.first || row.message,
             row,
             open,
@@ -745,14 +692,6 @@ window.__ModuleLoader__.load({
             { cls: "kind", label: "类型", render: (item) => (item.kind === "person" ? "用户" : "Agent") },
             { cls: "actor", label: "主体", render: (item) => collapse(item.actor || item.principal || "") },
           ]
-        case "syncs":
-          return [
-            {
-              cls: "source",
-              label: "同步源",
-              render: (item) => collapse(item.key || item.platform || JSON.stringify(item)),
-            },
-          ]
         default:
           return [
             {
@@ -831,10 +770,6 @@ window.__ModuleLoader__.load({
       if (!data) return []
       if (q.view === 'me') return [data]
       const rows = data[q.view] || data.items || []
-      if (q.view === 'syncs') return data.sources || []
-      if (q.view === 'threads' || q.view === 'tasks' || q.view === 'inbox') {
-        return [...rows].sort(compareBoardRows(q.view, q.sort))
-      }
       return q.view === 'events' && q.kind !== 'history' ? [...rows].reverse() : rows
     }
     function nextPage(data, q) {
@@ -1135,12 +1070,7 @@ window.__ModuleLoader__.load({
           h(
             'span',
             { className: 'cut', title: status?.native ? 'DSH 原生 Board' : undefined },
-            failure
-              ? '连接异常'
-              : status
-                ? (status.native ? 'DSH Board' : status.managed ? '本机 Board' : 'Board') +
-                  (status.profile ? ' · ' + status.profile : '')
-                : 'Board',
+            failure ? '连接异常' : status ? 'DSH Board' : 'Board',
           ),
           span('grow'),
           data && time(response.time),
