@@ -1,4 +1,6 @@
-//! An authoritative, append-only SQLite dataset behind an Axum router.
+//! An authoritative SQLite dataset with a bounded incremental history.
+mod snapshot;
+pub const DEFAULT_RETENTION: i64 = 4096;
 
 use crate::{Change, Commit, MAX_CHANGES_BYTES, Open, Page, Push, Receipt, Schema, store};
 use anyhow::{Context, Result, ensure};
@@ -29,6 +31,7 @@ struct Dataset {
     db: Arc<Mutex<Connection>>,
     permits: Arc<Semaphore>,
     cookie: i64,
+    retention: i64,
     name: String,
     epoch: String,
     schema: Schema,
@@ -44,6 +47,18 @@ impl Server {
         dataset: &str,
         token: &str,
     ) -> Result<Self> {
+        Self::with_retention(path, schema, dataset, token, DEFAULT_RETENTION)
+    }
+
+    /// Retain this many incremental commits plus one boundary anchor.
+    pub fn with_retention(
+        path: impl AsRef<Path>,
+        schema: Schema,
+        dataset: &str,
+        token: &str,
+        retention: i64,
+    ) -> Result<Self> {
+        ensure!(retention > 0, "retention must be positive");
         ensure!(
             token.len() >= 16 && token.bytes().all(|b| b.is_ascii_graphic()),
             "expected a bearer token of at least 16 printable ASCII characters without spaces"
@@ -70,6 +85,23 @@ impl Server {
         )?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         store::check_version(&tx, cookie)?;
+        tx.execute_batch(snapshot::DDL)?;
+        // Legacy receipts did not record their base. Keep them until all
+        // possible legacy bases have aged out of the window.
+        if !tx
+            .prepare("SELECT 1 FROM pragma_table_info('_sync_receipts') WHERE name='base'")?
+            .exists([])?
+        {
+            tx.execute_batch(
+                "ALTER TABLE _sync_receipts ADD COLUMN base INTEGER NOT NULL DEFAULT 0;",
+            )?;
+            tx.execute("UPDATE _sync_receipts SET base=?", [head(&tx)?.0])?;
+        }
+        tx.execute_batch(
+            "CREATE INDEX IF NOT EXISTS _sync_receipt_expiry ON _sync_receipts(base)",
+        )?;
+        let cookie = tx.query_row("PRAGMA main.schema_version", [], |r| r.get(0))?;
+        compact(&tx, head(&tx)?.0, retention)?;
         tx.execute(
             "INSERT INTO _sync_server VALUES(1, ?) ON CONFLICT DO NOTHING",
             [Uuid::new_v4().to_string()],
@@ -84,6 +116,7 @@ impl Server {
             db: Arc::new(Mutex::new(db)),
             permits: Arc::new(Semaphore::new(32)),
             cookie,
+            retention,
             name: dataset.to_owned(),
             epoch,
             digest: schema.digest(),
@@ -98,6 +131,7 @@ impl Server {
             .route("/open", post(open))
             .route("/push", post(push))
             .route("/changes", get(changes))
+            .route("/snapshot", get(snapshot::snapshot))
             .layer(DefaultBodyLimit::max(MAX_CHANGES_BYTES + 2048))
             .route_layer(middleware::from_fn_with_state(self.clone(), authorize))
             .with_state(self.clone());
@@ -167,14 +201,55 @@ fn anchor_at(db: &Connection, seq: i64) -> Result<String> {
     )
 }
 
-async fn open(State(s): State<Server>) -> Result<Json<Open>, StatusCode> {
-    let (head, anchor) = s.clone().run(|db| head(db)).await?;
-    Ok(Json(Open {
-        epoch: s.0.epoch.clone(),
-        schema: s.0.digest.clone(),
-        head,
-        anchor,
-    }))
+// Sequence zero is only a valid base while the entire prefix is retained.
+// A larger retention setting after restart cannot resurrect a discarded prefix.
+fn floor(db: &Connection) -> Result<i64> {
+    Ok(db
+        .query_row(
+            "SELECT CASE WHEN body='' THEN seq ELSE 0 END FROM _sync_commits ORDER BY seq LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?
+        .unwrap_or(0))
+}
+
+fn compact(db: &Connection, head: i64, retention: i64) -> Result<()> {
+    let cutoff = head - retention;
+    if cutoff <= 0 {
+        return Ok(());
+    }
+    // The empty body marks a boundary, including at sequence one.
+    db.execute("DELETE FROM _sync_commits WHERE seq<?", [cutoff])?;
+    db.execute(
+        "UPDATE _sync_commits SET body='' WHERE seq=? AND body<>''",
+        [cutoff],
+    )?;
+    db.execute("DELETE FROM _sync_versions WHERE seq<=?", [cutoff])?;
+    db.execute("DELETE FROM _sync_receipts WHERE base<?", [cutoff])?;
+    if db.execute("DELETE FROM _sync_pin WHERE seq<?", [cutoff])? > 0 {
+        db.execute("DELETE FROM _sync_shadow", [])?;
+    }
+    Ok(())
+}
+
+async fn open(State(s): State<Server>) -> Result<impl axum::response::IntoResponse, StatusCode> {
+    let ((head, anchor), floor) = s
+        .clone()
+        .run(|db| {
+            let tx = db.transaction()?;
+            Ok((head(&tx)?, floor(&tx)?))
+        })
+        .await?;
+    Ok((
+        [("x-sync-floor", floor.to_string())],
+        Json(Open {
+            epoch: s.0.epoch.clone(),
+            schema: s.0.digest.clone(),
+            head,
+            anchor,
+        }),
+    ))
 }
 
 async fn push(State(s): State<Server>, Json(p): Json<Push>) -> Result<Json<Receipt>, StatusCode> {
@@ -189,8 +264,8 @@ async fn push(State(s): State<Server>, Json(p): Json<Push>) -> Result<Json<Recei
     {
         return Err(StatusCode::BAD_REQUEST);
     }
-    let cookie = s.0.cookie;
-    s.run(move |db| submit(db, cookie, p))
+    let shared = s.0.clone();
+    s.run(move |db| submit(db, &shared, p))
         .await?
         .map(Json)
         .ok_or(StatusCode::CONFLICT)
@@ -198,12 +273,12 @@ async fn push(State(s): State<Server>, Json(p): Json<Push>) -> Result<Json<Recei
 
 // None indicates an invalid request (changed operation or impossible base).
 // Application conflicts are durable receipts, even if a later write restores the value.
-fn submit(db: &mut Connection, cookie: i64, p: Push) -> Result<Option<Receipt>> {
+fn submit(db: &mut Connection, server: &Dataset, p: Push) -> Result<Option<Receipt>> {
     let digest = Sha256::digest(serde_json::to_vec(&p)?);
     let mut tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    store::check_version(&tx, cookie)?;
+    store::check_version(&tx, server.cookie)?;
     let (through, _) = head(&tx)?;
-    if p.base > through || p.anchor != anchor_at(&tx, p.base)? {
+    if p.base < floor(&tx)? || p.base > through || p.anchor != anchor_at(&tx, p.base)? {
         return Ok(None);
     }
     let existing = tx
@@ -226,8 +301,13 @@ fn submit(db: &mut Connection, cookie: i64, p: Push) -> Result<Option<Receipt>> 
         seq: None,
         conflict: None,
     };
+    snapshot::expire(&tx)?;
+    let pinned = tx.prepare_cached("SELECT 1 FROM _sync_pin")?.exists([])?;
     let data = tx.savepoint()?;
     for change in &p.changes {
+        if pinned {
+            snapshot::preserve(&data, &server.schema, change)?;
+        }
         if !apply(&data, change, p.base, seq)? {
             receipt.conflict = Some(format!(
                 "concurrent change or preimage mismatch in {}:{}",
@@ -257,14 +337,18 @@ fn submit(db: &mut Connection, cookie: i64, p: Push) -> Result<Option<Receipt>> 
         receipt.seq = Some(seq);
     }
     tx.execute(
-        "INSERT INTO _sync_receipts VALUES (?,?,?,?)",
+        "INSERT INTO _sync_receipts VALUES (?,?,?,?,?)",
         params![
             p.replica,
             p.op,
             &digest[..],
-            serde_json::to_string(&receipt)?
+            serde_json::to_string(&receipt)?,
+            p.base
         ],
     )?;
+    if receipt.seq.is_some() {
+        compact(&tx, seq, server.retention)?;
+    }
     tx.commit()?;
     Ok(Some(receipt))
 }
@@ -327,7 +411,7 @@ async fn changes(
 }
 
 fn page(db: &Connection, range: Range) -> Result<Option<Page>> {
-    if range.after < 0 || range.after > range.through || range.through > head(db)?.0 {
+    if range.after < floor(db)? || range.after > range.through || range.through > head(db)?.0 {
         return Ok(None);
     }
     let previous = anchor_at(db, range.after)?;
@@ -410,11 +494,10 @@ mod tests {
             "CREATE TEMP TRIGGER fail BEFORE INSERT ON _sync_receipts
              BEGIN SELECT RAISE(ABORT, 'simulated storage failure'); END;",
         )?;
-        let cookie = db.query_row("PRAGMA main.schema_version", [], |r| r.get(0))?;
-        assert!(submit(&mut db, cookie, p.clone()).is_err());
+        assert!(submit(&mut db, &s.0, p.clone()).is_err());
         assert_eq!(head(&db)?.0, 0);
         db.execute_batch("DROP TRIGGER fail")?;
-        let receipt = submit(&mut db, s.0.cookie, p.clone())?.unwrap();
+        let receipt = submit(&mut db, &s.0, p.clone())?.unwrap();
         assert_eq!(receipt.seq, Some(1));
         drop(db);
         drop(s);
@@ -422,13 +505,10 @@ mod tests {
         let reopened = server(&path)?;
         assert_eq!(reopened.0.epoch, p.epoch);
         let mut db = reopened.0.db.try_lock().unwrap();
-        assert_eq!(
-            submit(&mut db, reopened.0.cookie, p.clone())?,
-            Some(receipt)
-        );
+        assert_eq!(submit(&mut db, &reopened.0, p.clone())?, Some(receipt));
         let mut tampered = p;
         tampered.changes[0].id = "other".into();
-        assert!(submit(&mut db, reopened.0.cookie, tampered)?.is_none());
+        assert!(submit(&mut db, &reopened.0, tampered)?.is_none());
         assert_eq!(head(&db)?.0, 1);
         Ok(())
     }
@@ -438,11 +518,11 @@ mod tests {
         let s = server(Path::new(":memory:"))?;
         let mut db = s.0.db.try_lock().unwrap();
         let first = operation(&s, &db, 0, vec![insert("one")]);
-        assert_eq!(submit(&mut db, s.0.cookie, first)?.unwrap().seq, Some(1));
+        assert_eq!(submit(&mut db, &s.0, first)?.unwrap().seq, Some(1));
         let valid = operation(&s, &db, 1, vec![insert("two")]);
         let mut diverged = valid.clone();
         diverged.anchor = Uuid::new_v4().to_string();
-        assert!(submit(&mut db, s.0.cookie, diverged)?.is_none());
+        assert!(submit(&mut db, &s.0, diverged)?.is_none());
         let page = page(
             &db,
             Range {
@@ -456,7 +536,7 @@ mod tests {
         assert_eq!(page.previous, valid.anchor);
         assert_eq!(page.anchor, valid.anchor);
         db.execute_batch("CREATE INDEX drift ON notes(color)")?;
-        assert!(submit(&mut db, s.0.cookie, valid).is_err());
+        assert!(submit(&mut db, &s.0, valid).is_err());
         assert_eq!(head(&db)?.0, 1);
         let count: i64 = db.query_row("SELECT count(*) FROM _sync_receipts", [], |r| r.get(0))?;
         assert_eq!(count, 1);
@@ -469,7 +549,7 @@ mod tests {
         let mut db = s.0.db.try_lock().unwrap();
         let mut push = |base, change| -> Result<Option<i64>> {
             let op = operation(&s, &db, base, vec![change]);
-            Ok(submit(&mut db, s.0.cookie, op)?.unwrap().seq)
+            Ok(submit(&mut db, &s.0, op)?.unwrap().seq)
         };
         assert_eq!(push(0, insert("n"))?, Some(1));
         assert_eq!(push(1, patch("title", "A", "B"))?, Some(2));
@@ -488,13 +568,53 @@ mod tests {
             5,
             vec![insert("new"), patch("color", "blue", "red")],
         );
-        let conflict = submit(&mut db, s.0.cookie, stale.clone())?.unwrap();
+        let conflict = submit(&mut db, &s.0, stale.clone())?.unwrap();
         assert!(conflict.conflict.is_some());
         // A partial rollback would leave the first insert or its clock behind.
         let fresh = operation(&s, &db, 7, vec![insert("new")]);
-        assert_eq!(submit(&mut db, s.0.cookie, fresh)?.unwrap().seq, Some(8));
-        assert_eq!(submit(&mut db, s.0.cookie, stale)?, Some(conflict));
+        assert_eq!(submit(&mut db, &s.0, fresh)?.unwrap().seq, Some(8));
+        assert_eq!(submit(&mut db, &s.0, stale)?, Some(conflict));
         assert_eq!(head(&db)?.0, 8);
+        Ok(())
+    }
+
+    #[test]
+    fn compaction_keeps_boundary_aba_guards_and_expires_tombstones() -> Result<()> {
+        let s = Server::with_retention(
+            ":memory:",
+            Schema::notes(),
+            "notes",
+            "only-for-test-fixtures",
+            2,
+        )?;
+        let mut db = s.0.db.try_lock().unwrap();
+        let first = operation(&s, &db, 0, vec![insert("n")]);
+        submit(&mut db, &s.0, first.clone())?;
+        let stale = operation(&s, &db, 1, vec![patch("title", "A", "new")]);
+        for (base, change) in [(1, patch("title", "A", "B")), (2, patch("title", "B", "A"))] {
+            let p = operation(&s, &db, base, vec![change]);
+            submit(&mut db, &s.0, p)?;
+        }
+        assert_eq!(floor(&db)?, 1);
+        assert!(submit(&mut db, &s.0, first)?.is_none());
+        assert!(submit(&mut db, &s.0, stale)?.unwrap().conflict.is_some());
+        let delete = operation(&s, &db, 3, vec![insert("n").inverse()]);
+        submit(&mut db, &s.0, delete)?;
+        for base in 4..=5 {
+            let p = operation(&s, &db, base, vec![insert(&base.to_string())]);
+            submit(&mut db, &s.0, p)?;
+        }
+        assert_eq!(floor(&db)?, 4);
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM _sync_versions WHERE id='n'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )?,
+            0
+        );
+        let fresh = operation(&s, &db, 4, vec![insert("n")]);
+        assert_eq!(submit(&mut db, &s.0, fresh)?.unwrap().seq, Some(7));
         Ok(())
     }
 }

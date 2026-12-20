@@ -1,6 +1,9 @@
 //! Single-dataset server with a trusted local manifest. Defaults to Notes.
 use anyhow::{Context, Result, ensure};
-use sqlite_sync::{Schema, server::Server};
+use sqlite_sync::{
+    Schema,
+    server::{DEFAULT_RETENTION, Server},
+};
 use std::{env, io::Write, net::SocketAddr};
 use tokio::net::TcpListener;
 
@@ -21,7 +24,12 @@ async fn main() -> Result<()> {
         Some(file) => serde_json::from_reader(std::fs::File::open(file)?)?,
         None => Schema::notes(),
     };
-    let server = Server::open(path, schema, &dataset, &token)?;
+    let retention = env::var("SYNC_RETAIN_COMMITS")
+        .ok()
+        .map(|s| s.parse())
+        .transpose()?
+        .unwrap_or(DEFAULT_RETENTION);
+    let server = Server::with_retention(path, schema, &dataset, &token, retention)?;
     let listener = TcpListener::bind(addr).await?;
     println!("http://{}", listener.local_addr()?);
     std::io::stdout().flush()?;

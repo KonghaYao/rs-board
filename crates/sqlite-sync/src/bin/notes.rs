@@ -3,10 +3,13 @@ use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OpenFlags};
 use serde::Serialize;
 use serde_json::json;
-use sqlite_sync::{MAX_CHANGES, MAX_CHANGES_BYTES, Schema, client::Client};
-use std::env;
+use sqlite_sync::{Row, Schema, client::Client};
+use std::{
+    env,
+    io::{self, Write},
+};
 
-const USAGE: &str = "usage: notes DATABASE add ID TITLE BODY COLOR | set ID FIELD VALUE | delete ID | import SOURCE_DB | list | status | conflicts | dismiss OP | sync BASE_URL";
+const USAGE: &str = "usage: notes DATABASE add ID TITLE BODY COLOR | set ID FIELD VALUE | delete ID | import SOURCE_DB | list | status | conflicts | dismiss OP | sync BASE_URL | reseed BASE_URL";
 const ADD: &str = "INSERT INTO notes(id,title,body,color) VALUES(?,?,?,?)";
 
 #[derive(Serialize)]
@@ -32,6 +35,27 @@ fn read(path: &str, mut consume: impl FnMut(Note) -> Result<()>) -> Result<()> {
     Ok(())
 }
 
+// Stream JSON arrays so inspecting a large replica or draft queue does
+// not require constructing the entire response in memory.
+fn array<T: Serialize>(
+    walk: impl FnOnce(&mut dyn FnMut(T) -> Result<()>) -> Result<()>,
+) -> Result<()> {
+    let mut out = io::BufWriter::new(io::stdout().lock());
+    out.write_all(b"[")?;
+    let mut first = true;
+    walk(&mut |item| {
+        if !first {
+            out.write_all(b",")?;
+        }
+        first = false;
+        serde_json::to_writer(&mut out, &item)?;
+        Ok(())
+    })?;
+    out.write_all(b"]\n")?;
+    out.flush()?;
+    Ok(())
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();
@@ -50,22 +74,16 @@ async fn main() -> Result<()> {
         }
         ("import", [source]) => {
             // An explicit, insert-only batch. Never interpret absent rows as deletes.
-            let op = client.write(|tx| {
-                let mut stmt = tx.prepare(ADD)?;
-                let mut count = 0;
-                let mut bytes = 0;
-                read(source, |n| {
-                    count += 1;
-                    bytes += n.id.len() + n.title.len() + n.body.len() + n.color.len();
-                    ensure!(
-                        count <= MAX_CHANGES && bytes <= MAX_CHANGES_BYTES,
-                        "source exceeds one import transaction"
-                    );
-                    stmt.execute((n.id, n.title, n.body, n.color))?;
-                    Ok(())
-                })
+            let db = Connection::open_with_flags(source, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            let mut stmt = db.prepare("SELECT id,title,body,color FROM notes ORDER BY id")?;
+            let source = stmt.query_map([], |r| {
+                let mut row = Row::new();
+                for field in ["title", "body", "color"] {
+                    row.insert(field.to_owned(), Some(r.get::<_, String>(field)?));
+                }
+                Ok((r.get::<_, String>(0)?, row))
             })?;
-            json!({"op":op})
+            json!(client.import("notes", source.map(|r| r.map_err(Into::into)))?)
         }
         ("set", [id, field, value]) => {
             ensure!(
@@ -94,19 +112,16 @@ async fn main() -> Result<()> {
             })?;
             json!({"op":op})
         }
-        ("list", []) => {
-            let mut notes = Vec::new();
-            read(path, |n| {
-                notes.push(n);
-                Ok(())
-            })?;
-            json!(notes)
-        }
+        ("list", []) => return array(|consume| read(path, consume)),
         ("status", []) => json!(client.status()?),
-        ("conflicts", []) => json!(client.conflicts()?),
+        ("conflicts", []) => return array(|consume| client.visit_conflicts(consume)),
         ("dismiss", [op]) => {
             client.dismiss(op)?;
             json!(client.status()?)
+        }
+        ("reseed", [url]) => {
+            let token = env::var("SYNC_TOKEN").context("set SYNC_TOKEN")?;
+            json!(client.reseed(url, &token).await?)
         }
         ("sync", [url]) => {
             let token = env::var("SYNC_TOKEN").context("set SYNC_TOKEN")?;
