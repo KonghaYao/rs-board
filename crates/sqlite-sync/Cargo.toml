@@ -1,0 +1,23 @@
+[package]
+name = "sqlite-sync"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Experimental local-first SQLite replication with a standalone Notes example"
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+hex.workspace = true
+reqwest.workspace = true
+rusqlite = { workspace = true, features = ["hooks"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "sync", "time"] }
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
