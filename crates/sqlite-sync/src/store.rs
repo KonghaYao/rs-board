@@ -9,7 +9,7 @@ use rusqlite::{
 };
 use std::{path::Path, time::Duration};
 
-fn quote(name: &str) -> String {
+pub(crate) fn quote(name: &str) -> String {
     debug_assert!(valid_name(name));
     format!(r#""{name}""#)
 }
@@ -257,7 +257,7 @@ pub(crate) fn capture(
     Ok(changes)
 }
 
-fn read_row<'a>(
+pub(crate) fn read_row<'a>(
     db: &Connection,
     table: &str,
     id: &str,

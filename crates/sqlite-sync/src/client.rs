@@ -1,11 +1,16 @@
 //! A single-dataset replica. The application reads its own SQLite tables, and
 //! sends all shared writes through [Client::write].
+mod import;
+mod reconcile;
+mod snapshot;
 use crate::{Change, Commit, MAX_CHANGES_BYTES, Open, Page, Push, Receipt, Schema, store};
 use anyhow::{Context, Result, ensure};
+pub use import::Import;
+use reconcile::reconcile;
 use reqwest::{RequestBuilder, Url};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior::Immediate};
 use serde::{Serialize, de::DeserializeOwned};
-use std::{collections::HashMap, path::Path, time::Duration};
+use std::{path::Path, time::Duration};
 use uuid::Uuid;
 
 pub struct Client {
@@ -53,6 +58,15 @@ impl Client {
             );
             CREATE UNIQUE INDEX IF NOT EXISTS _sync_single_flight ON _sync_outbox((1))
                 WHERE frozen IS NOT NULL;
+            CREATE TABLE IF NOT EXISTS _sync_download(page TEXT NOT NULL);
+            CREATE TEMP TABLE _sync_touched(
+                tbl TEXT NOT NULL,id TEXT NOT NULL,col TEXT NOT NULL,seq INTEGER NOT NULL,
+                PRIMARY KEY(tbl,id,col)
+            ) WITHOUT ROWID;
+            CREATE TEMP TABLE _sync_indexed(op TEXT PRIMARY KEY) WITHOUT ROWID;
+            CREATE TEMP TABLE _sync_keys(
+                tbl TEXT NOT NULL,id TEXT NOT NULL, PRIMARY KEY(tbl,id)
+            ) WITHOUT ROWID;
             CREATE TEMP TABLE _sync_stage(page TEXT NOT NULL);",
         )?;
         let tx = db.transaction_with_behavior(Immediate)?;
@@ -108,19 +122,28 @@ impl Client {
     }
 
     pub fn conflicts(&self) -> Result<Vec<Conflict>> {
+        let mut conflicts = Vec::new();
+        self.visit_conflicts(|conflict| {
+            conflicts.push(conflict);
+            Ok(())
+        })?;
+        Ok(conflicts)
+    }
+
+    /// Visit one quarantined operation at a time, even after a large offline import.
+    pub fn visit_conflicts(&self, mut visit: impl FnMut(Conflict) -> Result<()>) -> Result<()> {
         let mut stmt = self.db.prepare(
             "SELECT op,reason,changes FROM _sync_outbox WHERE reason IS NOT NULL ORDER BY serial",
         )?;
         let mut rows = stmt.query([])?;
-        let mut conflicts = vec![];
         while let Some(row) = rows.next()? {
-            conflicts.push(Conflict {
+            visit(Conflict {
                 op: row.get(0)?,
                 reason: row.get(1)?,
                 changes: serde_json::from_str(&row.get::<_, String>(2)?)?,
-            });
+            })?;
         }
-        Ok(conflicts)
+        Ok(())
     }
 
     /// Forget a quarantined draft. To resolve it with a new edit, use write().
@@ -142,14 +165,47 @@ impl Client {
     /// server. Even a successful push stays pending until its exact commit lands.
     pub async fn sync(&mut self, base_url: &str, token: &str) -> Result<Status> {
         let remote = Remote::new(base_url, &self.dataset, token)?;
-        let budget = self.status()?.pending.max(1);
-        let mut open = remote.open().await?;
+        let status = self.status()?;
+        let budget = status.pending.max(1);
+        let (mut open, floor) = remote.open().await?;
         ensure!(
             open.schema == self.schema.digest(),
             "remote schema mismatch"
         );
-        for _ in 0..budget {
-            let (cursor, frozen) = self.freeze(&open)?;
+        if let Some(floor) = floor {
+            if status.cursor == 0 && status.pending == 0 && (floor > 0 || open.head >= 64) {
+                return self.bootstrap(&remote, &open, floor, false).await;
+            }
+            ensure!(
+                status.cursor >= floor,
+                "incremental history expired (oldest base {floor}); local data preserved. Verify the server and use reseed to quarantine pending edits"
+            );
+        }
+        self.db
+            .execute_batch("DELETE FROM temp._sync_keys; DELETE FROM temp._sync_indexed;")?;
+        // A new push based on the oldest readable position could trim its
+        // own predecessor. Catch up first, without changing any frozen retry.
+        let mut boundary =
+            status.pending > 0 && floor == Some(status.cursor) && open.head > status.cursor;
+        let mut remaining = budget;
+        while remaining > 0 {
+            let defer = boundary && remaining == budget;
+            let (cursor, frozen) = self.freeze(&open, defer)?;
+            if defer && frozen.is_none() && cursor.seq < open.head {
+                remote
+                    .stage(
+                        &mut self.db,
+                        &self.schema,
+                        &cursor,
+                        &mut open,
+                        &Outcome::Pull,
+                    )
+                    .await?;
+                self.integrate(&cursor, &open, &Outcome::Pull)?;
+                boundary = false;
+                continue;
+            }
+            remaining -= 1;
             let result = match frozen {
                 None => Outcome::Pull,
                 Some(body) => {
@@ -160,7 +216,7 @@ impl Client {
                         (Some(seq), None) if seq > cursor.seq => Outcome::Accepted(push, seq),
                         (None, Some(reason)) if !reason.is_empty() => {
                             // A competing edit could have landed since /open.
-                            let latest = remote.open().await?;
+                            let (latest, _) = remote.open().await?;
                             ensure!(
                                 latest.epoch == open.epoch
                                     && latest.schema == open.schema
@@ -189,7 +245,7 @@ impl Client {
     }
 
     // Only the queue head can be in flight. Persist its exact request before I/O.
-    fn freeze(&mut self, open: &Open) -> Result<(Cursor, Option<String>)> {
+    fn freeze(&mut self, open: &Open, defer: bool) -> Result<(Cursor, Option<String>)> {
         let tx = self.db.transaction_with_behavior(Immediate)?;
         store::check_version(&tx, self.cookie)?;
         let (cursor, epoch): (Cursor, Option<String>) =
@@ -218,6 +274,10 @@ impl Client {
             |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?)),
         ).optional()?;
         let body = if let Some((op, changes, frozen)) = head {
+            if defer && frozen.is_none() && cursor.seq < open.head {
+                tx.commit()?;
+                return Ok((cursor, None));
+            }
             let push = Push {
                 epoch: open.epoch.clone(),
                 schema: open.schema.clone(),
@@ -271,7 +331,7 @@ impl Client {
             && open.head == cursor.seq + 1
         {
             tx.execute("DELETE FROM _sync_outbox WHERE op=?1", [&push.op])?;
-        } else {
+        } else if !reconcile::disjoint(&tx, result)? {
             reconcile(&tx, &self.schema, result)?;
         }
         tx.execute(
@@ -319,100 +379,6 @@ impl Outcome {
     }
 }
 
-struct Pending {
-    op: String,
-    changes: Vec<Change>,
-}
-
-fn reconcile(db: &Connection, schema: &Schema, result: &Outcome) -> Result<()> {
-    let mut stmt =
-        db.prepare("SELECT op,changes FROM _sync_outbox WHERE reason IS NULL ORDER BY serial")?;
-    let mut rows = stmt.query([])?;
-    let mut pending = Vec::new();
-    while let Some(row) = rows.next()? {
-        let changes: Vec<Change> = serde_json::from_str(&row.get::<_, String>(1)?)?;
-        schema.check(&changes)?;
-        pending.push(Pending {
-            op: row.get(0)?,
-            changes,
-        });
-    }
-    if let Some(op) = result.op() {
-        ensure!(
-            pending.first().is_some_and(|p| &p.op == op),
-            "unexpected queue head"
-        );
-    }
-    for edit in pending.iter().rev() {
-        for change in edit.changes.iter().rev() {
-            ensure!(
-                store::apply(db, &change.inverse())?,
-                "cannot undo local edit"
-            );
-        }
-    }
-    let mut blocked = match result {
-        Outcome::Rejected(_, reason) => Some((0, reason.clone())),
-        Outcome::Accepted(push, _) => {
-            db.execute("DELETE FROM _sync_outbox WHERE op=?1", [&push.op])?;
-            pending.remove(0);
-            None
-        }
-        Outcome::Pull => None,
-    };
-    // Limit overlap checks to pending edits on the incoming row.
-    let mut touched = HashMap::new();
-    for (i, edit) in pending.iter().enumerate() {
-        for c in &edit.changes {
-            touched
-                .entry((&c.table, &c.id))
-                .or_insert_with(Vec::new)
-                .push((i, c));
-        }
-    }
-    let mut pages = db.prepare("SELECT page FROM temp._sync_stage ORDER BY rowid")?;
-    for page in pages.query_map([], |r| r.get::<_, String>(0))? {
-        for commit in serde_json::from_str::<Page>(&page?)?.commits {
-            let echo = result.is_echo(&commit)?;
-            for change in &commit.changes {
-                ensure!(store::apply(db, change)?, "remote preimage mismatch");
-                // Check every intervening write, even when a value was changed
-                // and then changed back. Only our acknowledged edit is exempt.
-                if !echo && let Some(edits) = touched.get(&(&change.table, &change.id)) {
-                    let end = blocked.as_ref().map_or(pending.len(), |(index, _)| *index);
-                    if let Some(&(i, _)) = edits
-                        .iter()
-                        .take_while(|(i, _)| *i < end)
-                        .find(|(_, c)| c.overlaps(change))
-                    {
-                        blocked = Some((i, format!("overlap with commit {}", commit.seq)));
-                    }
-                }
-            }
-        }
-    }
-    for (i, edit) in pending.iter().enumerate() {
-        if let Some((start, reason)) = &blocked
-            && i >= *start
-        {
-            let reason = if i == *start {
-                reason.clone()
-            } else {
-                format!("depends on {}", pending[*start].op)
-            };
-            db.execute(
-                "UPDATE _sync_outbox SET reason=?1,frozen=NULL WHERE op=?2",
-                (reason, &edit.op),
-            )?;
-        } else {
-            for change in &edit.changes {
-                ensure!(store::apply(db, change)?, "cannot replay local edit");
-            }
-        }
-    }
-    Ok(())
-}
-
 struct Remote<'a> {
     http: reqwest::Client,
     base: String,
@@ -447,10 +413,23 @@ impl<'a> Remote<'a> {
         })
     }
 
-    async fn open(&self) -> Result<Open> {
-        let open: Open = self
-            .json(self.http.post(format!("{}/open", self.base)))
+    async fn open(&self) -> Result<(Open, Option<i64>)> {
+        let response = self
+            .http
+            .post(format!("{}/open", self.base))
+            .bearer_auth(self.token)
+            .send()
             .await?;
+        let floor = response
+            .headers()
+            .get("x-sync-floor")
+            .map(|v| Ok::<_, anyhow::Error>(v.to_str()?.parse::<i64>()?))
+            .transpose()?;
+        let open: Open = Self::decode(response, 4096).await?;
+        ensure!(
+            floor.is_none_or(|v| (0..=open.head).contains(&v)),
+            "invalid history floor"
+        );
         ensure!(
             !open.epoch.is_empty() && open.epoch.len() <= 128,
             "invalid epoch"
@@ -460,7 +439,7 @@ impl<'a> Remote<'a> {
                 || (open.head > 0 && Uuid::try_parse(&open.anchor).is_ok()),
             "invalid remote anchor"
         );
-        Ok(open)
+        Ok((open, floor))
     }
 
     async fn push(&self, body: String) -> Result<Receipt> {
@@ -535,7 +514,14 @@ impl<'a> Remote<'a> {
     }
 
     async fn json<T: DeserializeOwned>(&self, request: RequestBuilder) -> Result<T> {
-        let mut response = request.bearer_auth(self.token).send().await?;
+        let response = request.bearer_auth(self.token).send().await?;
+        Self::decode(response, 32 * (MAX_CHANGES_BYTES + 1024)).await
+    }
+
+    async fn decode<T: DeserializeOwned>(
+        mut response: reqwest::Response,
+        limit: usize,
+    ) -> Result<T> {
         ensure!(
             response.status().is_success(),
             "sync HTTP {}",
@@ -543,10 +529,7 @@ impl<'a> Remote<'a> {
         );
         let mut body = vec![];
         while let Some(chunk) = response.chunk().await? {
-            ensure!(
-                body.len() + chunk.len() <= 32 * (MAX_CHANGES_BYTES + 1024),
-                "response too large"
-            );
+            ensure!(body.len() + chunk.len() <= limit, "response too large");
             body.extend_from_slice(&chunk);
         }
         serde_json::from_slice(&body).context("invalid sync JSON")
@@ -585,16 +568,16 @@ mod tests {
         let mut b = Client::open(&path, Schema::notes(), "notes")?;
         enqueue(&mut a)?;
         let server = origin();
-        let (cursor, body) = a.freeze(&server)?;
-        assert!(b.freeze(&origin()).is_err());
-        assert_eq!(body, b.freeze(&server)?.1);
+        let (cursor, body) = a.freeze(&server, false)?;
+        assert!(b.freeze(&origin(), false).is_err());
+        assert_eq!(body, b.freeze(&server, false)?.1);
         let rejected = Outcome::Rejected(serde_json::from_str(&body.unwrap())?, "conflict".into());
         b.integrate(&cursor, &server, &rejected)?;
         enqueue(&mut b)?;
-        let new = b.freeze(&server)?;
+        let new = b.freeze(&server, false)?;
         // A late reply has the right cursor but belongs to the previous draft.
         assert!(a.integrate(&cursor, &server, &rejected).is_err());
-        assert_eq!(a.freeze(&server)?, new);
+        assert_eq!(a.freeze(&server, false)?, new);
         assert_eq!((a.status()?.pending, a.status()?.conflicts), (1, 1));
         Ok(())
     }
@@ -604,7 +587,7 @@ mod tests {
         let mut client = Client::open(":memory:", Schema::notes(), "notes")?;
         enqueue(&mut client)?;
         let server = origin();
-        let frozen = client.freeze(&server)?;
+        let frozen = client.freeze(&server, false)?;
         let push: Push = serde_json::from_str(frozen.1.as_ref().unwrap())?;
         let echo = Commit {
             seq: 1,
@@ -639,7 +622,7 @@ mod tests {
             ..server.clone()
         };
         assert!(client.integrate(&frozen.0, &latest, &ack).is_err());
-        assert_eq!(client.freeze(&server)?, frozen);
+        assert_eq!(client.freeze(&server, false)?, frozen);
         let title: String =
             client
                 .db

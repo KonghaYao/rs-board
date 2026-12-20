@@ -210,3 +210,32 @@ pub struct Page {
     pub through: i64,
     pub commits: Vec<Commit>,
 }
+
+pub(crate) const SNAPSHOT_ROWS: usize = 2048;
+pub(crate) const SNAPSHOT_BYTES: usize = 1024 * 1024;
+// Independent patches can grow each of the 48 columns up to the change limit.
+pub(crate) const MAX_SNAPSHOT_PAGE: usize = 49 * MAX_CHANGES_BYTES;
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Snapshot {
+    pub epoch: String,
+    pub seq: i64,
+    pub anchor: String,
+    pub table: String,
+    pub after: String,
+    pub rows: Vec<(String, Row)>,
+    pub done: bool,
+}
+
+impl Snapshot {
+    pub fn digest(&self) -> Result<String> {
+        Ok(hex::encode(Sha256::digest(serde_json::to_vec(self)?)))
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct SnapshotPage {
+    pub data: Snapshot,
+    pub checksum: String,
+}
