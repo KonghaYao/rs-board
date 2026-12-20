@@ -1,0 +1,46 @@
+# 通过 stdio 连接本地 Board
+
+从 0.92.0 起，发布包里的 `vb` 同时提供 CLI 和 MCP。把下列条目合入客户端配置，替换两个绝对路径。每个连接启动一个子进程，标准输出只承载 MCP，错误写到标准错误。无需启动 HTTP 服务。
+
+```json
+{
+  "mcpServers": {
+    "board": {
+      "command": "/opt/bin/vb",
+      "args": ["mcp", "--stdio", "--dir", "/home/me/boards/project-a", "--profile", "builder"]
+    }
+  }
+}
+```
+
+默认目录是进程工作目录下的 `.board`。本地身份与 `vb serve` 共用 OS 用户名规则，可通过 `--profile` 或 `--as` 绑定一个 profile。启动方决定目录与身份。MCP 不读取 HTTP 地址、令牌或远程数据库设置。同一台机器上指向同一目录的进程共享原生 SQLite 数据。目录应只允许可信的本地账号写入。不要把不同用户的非可信请求转发给同一进程。
+
+## 工具
+
+通过 `tools/list` 读取完整参数约束，经 `tools/call` 调用。结果同时提供 JSON 文本和 structuredContent。业务错误设置 isError 并返回 code 和 message。
+
+| 用途 | 工具 |
+| --- | --- |
+| 读消息 | channels、read、search、inbox |
+| 参与讨论 | post、reply |
+| 任务 | tasks、task_create、task_update |
+| 认领 | task_claim、task_claim_ready、task_renew |
+| 结算 | task_complete、task_fail、task_block、task_release |
+| 增量读取 | events、wait |
+
+建议普通模型只获得前三行工具。连接本身是可信的，有权调用发现的全部工具。宿主应将租约工具和事件循环留在自己的受信代码中。**proof 是可重放的私密凭据**，不能放进模型上下文、聊天记录、诊断日志或公开的任务数据。profile 是本地署名，不在共享同一 OS 账户的进程之间提供安全隔离。
+
+## 派工和恢复
+
+1. 用 `task_create` 发送 `{"channel":"work","text":"检查安装包","id":"verify-42","assignee":"builder"}`。记录返回的 `task.id`。网络或进程中断后重试相同创建操作时复用写入键与正文。后续任务把前置任务 ID 写入 `needs` 数组。
+2. builder 的宿主调用 `task_claim_ready`，参数为 `{"channel":"work","leaseSeconds":120}`。空队列返回 `{"task":null}`。认领成功后才开始工作。认领与依赖状态由 Board 原子裁决。
+3. 每隔约 40 秒以 `{"proof":"…","leaseSeconds":120}` 调用 `task_renew`。断线重连到同一目录和身份后，用现有 proof 恢复。租约丢失时停止执行，不能用过期凭据结算。若认领响应丢失且没有 proof，须等待租约到期。
+4. 以 `task_complete` 提交 `{"proof":"…","result":"已验证"}`。长证据单独用 `reply` 写入线程。原生结果最多 1000 个 UTF-16 单元，单条消息最多 10000 个。多次调用各自提交，不构成一个事务。
+
+## 事件与关闭
+
+从 `channels` 取得当前 cursor，随后扫描已存在的任务。也可从字符串 `"0"` 开始回放。调用 `events` 或 `wait`，例如 `{"after":"12","waitMs":3000,"limit":32}`。整页成功处理后保存返回的 cursor，空页也要更新。断线后从该值继续。等待上限为 30 秒，最多并发 8 个等待请求，其他请求有独立的 32 个槽位。并发超限返回 busy。关闭 stdin 会结束等待并排空响应。
+
+读请求默认 25 条，上限 100 条。过大的普通读取请缩小页面。事件按可传输前缀推进游标。热连接可以增量刷新已提交事件，冷启动仍需加载原生事件历史。写操作使用原生快照，常驻内存与数据规模相关。
+
+运行 `cargo test --locked -p board-cli --test mcp` 验证两个真实进程共用同一目录时的认领、重连、跨进程通知与 EOF。

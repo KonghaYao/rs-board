@@ -56,13 +56,15 @@ pub struct Store(Arc<dyn Driver>);
 // Keep the host transaction type out of clients and the HTTP server.
 type Apply<'a> = Box<dyn FnOnce(&mut State) -> Result<()> + 'a>;
 trait Driver: Send + Sync {
+    fn cache_matches(&self, _check: &dyn Fn(&State) -> bool) -> Result<bool> {
+        Ok(false)
+    }
     fn apply(&self, run: Apply<'_>) -> Result<()>;
     fn put(&self, key: &str, bytes: &[u8]) -> Result<()>;
     fn get(&self, key: &str) -> Result<Vec<u8>>;
 }
 
 const SQLITE: &str = r#"
-PRAGMA journal_mode=WAL;
 CREATE TABLE IF NOT EXISTS board_state (id INTEGER PRIMARY KEY, revision INTEGER NOT NULL, body BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS board_events (seq INTEGER PRIMARY KEY, body BLOB NOT NULL);
 INSERT OR IGNORE INTO board_state VALUES (1,0,x'7b7d');
@@ -173,21 +175,56 @@ fn sequence(event: &Event) -> Result<i64> {
     event.cursor.parse().map_err(io)
 }
 
-fn sqlite_load(db: &Connection) -> Result<State> {
+// SQLite may return BUSY immediately when two new connections race to
+// switch journal modes. Retry only this idempotent setup step, never commands.
+fn enable_wal(db: &Connection) -> Result<()> {
+    let mut delays = [5, 10, 20, 40, 80, 160, 320].into_iter();
+    loop {
+        match db.execute_batch("PRAGMA journal_mode=WAL;") {
+            Ok(()) => return Ok(()),
+            Err(error) => match (error.sqlite_error_code(), delays.next()) {
+                (Some(rusqlite::ErrorCode::DatabaseBusy), Some(ms)) => {
+                    std::thread::sleep(Duration::from_millis(ms));
+                }
+                _ => return Err(io(error)),
+            },
+        }
+    }
+}
+
+// The snapshot is mutable, but committed events are append-only. Another
+// process changing the revision should not force decoding the whole log again.
+fn sqlite_refresh(db: &Connection, state: &mut State) -> Result<()> {
     let body: Vec<u8> = db
         .query_row("SELECT body FROM board_state WHERE id=1", [], |r| r.get(0))
         .map_err(io)?;
-    let mut state: State = serde_json::from_slice(&body).map_err(io)?;
-    let mut stmt = db
-        .prepare("SELECT body FROM board_events ORDER BY seq")
-        .map_err(io)?;
-    let events = stmt.query_map([], |r| r.get::<_, Vec<u8>>(0)).map_err(io)?;
-    for e in events {
-        state
-            .events
-            .push(serde_json::from_slice(&e.map_err(io)?).map_err(io)?)
+    let mut next: State = serde_json::from_slice(&body).map_err(io)?;
+    if !next.events.is_empty() {
+        return Err(io("snapshot contains board events"));
     }
-    Ok(state)
+    let mut stmt = db
+        .prepare_cached("SELECT seq, body FROM board_events WHERE seq > ?1 ORDER BY seq")
+        .map_err(io)?;
+    let mut rows = stmt.query([state.seq]).map_err(io)?;
+    let mut expected = state.seq;
+    while let Some(row) = rows.next().map_err(io)? {
+        let seq: u64 = row.get(0).map_err(io)?;
+        let event: Event =
+            serde_json::from_slice(&row.get::<_, Vec<u8>>(1).map_err(io)?).map_err(io)?;
+        expected += 1;
+        if seq != expected || !event_matches(&event, expected) {
+            return Err(io("invalid board event sequence"));
+        }
+        next.events.push(event);
+    }
+    if expected != next.seq {
+        return Err(io("incomplete board event log"));
+    }
+    // Do not take the cached prefix until every fallible read has succeeded.
+    state.events.append(&mut next.events);
+    next.events = std::mem::take(&mut state.events);
+    refresh(state, next);
+    Ok(())
 }
 impl Store {
     fn from_backend(backend: Builtin) -> Self {
@@ -215,6 +252,7 @@ impl Store {
         }
         let mut db = Connection::open(dir.join("local.db")).map_err(io)?;
         db.busy_timeout(Duration::from_secs(5)).map_err(io)?;
+        enable_wal(&db)?;
         db.execute_batch(SQLITE).map_err(io)?;
         legacy::import(&mut db, &dir.join("local/board/attachments"))?;
         Ok(Self::from_backend(Builtin::Sqlite {
@@ -244,6 +282,13 @@ impl Store {
             revision: -1,
         }))
     }
+    /// Read-only hint for idle server polls. A true result only applies at
+    /// the instant of this check. Writes must still use a transaction.
+    #[doc(hidden)]
+    pub fn cache_matches(&self, check: impl Fn(&State) -> bool) -> Result<bool> {
+        self.0.cache_matches(&check)
+    }
+
     /// Raw state access. Existing events are immutable. Use State::emit to
     /// append new records. Normal SDK commands avoid copying this prefix.
     pub fn transaction<T>(&self, apply: impl FnOnce(&mut State) -> Result<T>) -> Result<T> {
@@ -276,7 +321,21 @@ impl Store {
     }
 }
 
+fn sqlite_revision(db: &Connection) -> Result<i64> {
+    db.prepare_cached("SELECT revision FROM board_state WHERE id=1")
+        .and_then(|mut query| query.query_row([], |r| r.get(0)))
+        .map_err(io)
+}
+
 impl Driver for Mutex<Inner> {
+    fn cache_matches(&self, check: &dyn Fn(&State) -> bool) -> Result<bool> {
+        let inner = self.lock().map_err(io)?;
+        let Builtin::Sqlite { db, revision, .. } = &inner.backend else {
+            return Ok(false);
+        };
+        Ok(*revision >= 0 && *revision == sqlite_revision(db)? && check(&inner.state))
+    }
+
     fn apply(&self, apply: Apply<'_>) -> Result<()> {
         let mut inner = self.lock().map_err(io)?;
         let Inner { backend, state } = &mut *inner;
@@ -286,13 +345,9 @@ impl Driver for Mutex<Inner> {
                 let tx = db
                     .transaction_with_behavior(TransactionBehavior::Immediate)
                     .map_err(io)?;
-                let current: i64 = tx
-                    .query_row("SELECT revision FROM board_state WHERE id=1", [], |r| {
-                        r.get(0)
-                    })
-                    .map_err(io)?;
+                let current = sqlite_revision(&tx)?;
                 if *revision != current {
-                    refresh(state, sqlite_load(&tx)?);
+                    sqlite_refresh(&tx, state)?;
                     *revision = current;
                 }
                 update(state, apply, |next, events| {
@@ -506,6 +561,78 @@ mod tests {
                 })
                 .unwrap();
         }
+    }
+
+    #[test]
+    fn external_commits_keep_cached_prefix_and_only_add_complete_suffixes() {
+        let dir = tempfile::tempdir().unwrap();
+        let reader = Store::sqlite(dir.path()).unwrap();
+        let writer = Store::sqlite(dir.path()).unwrap();
+        let append = |n| {
+            writer
+                .transaction(|s| {
+                    for _ in 0..n {
+                        s.emit("write", json!({}), None);
+                    }
+                    Ok(())
+                })
+                .unwrap();
+        };
+        assert!(!reader.cache_matches(|_| true).unwrap());
+        append(10);
+        let first = reader
+            .apply_commands(|s| Ok(s.events[0].cursor.as_ptr()))
+            .unwrap();
+        assert!(reader.cache_matches(|s| s.seq == 10).unwrap());
+        append(2);
+        assert!(!reader.cache_matches(|_| true).unwrap());
+        // Simulate an incomplete external commit. A failed reload must not
+        // publish the first of the two new rows into the committed cache.
+        let db = Connection::open(dir.path().join("local.db")).unwrap();
+        db.execute("UPDATE board_events SET seq=13 WHERE seq=12", [])
+            .unwrap();
+        assert!(reader.apply_commands(|_| Ok(())).is_err());
+        db.execute("UPDATE board_events SET seq=12 WHERE seq=13", [])
+            .unwrap();
+        reader
+            .apply_commands(|s| {
+                assert_eq!(s.events[0].cursor.as_ptr(), first);
+                assert_eq!((s.seq, s.events.len()), (12, 12));
+                assert!(
+                    s.events
+                        .iter()
+                        .enumerate()
+                        .all(|(i, event)| event_matches(event, i as u64 + 1))
+                );
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn simultaneous_first_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let barrier = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    barrier.wait();
+                    let db = Store::sqlite(dir.path()).unwrap();
+                    db.transaction(|state| {
+                        state.emit("write", json!({}), None);
+                        Ok(())
+                    })
+                    .unwrap();
+                });
+            }
+        });
+        Store::sqlite(dir.path())
+            .unwrap()
+            .transaction(|state| {
+                assert_eq!(state.seq, 8);
+                Ok(())
+            })
+            .unwrap();
     }
 
     #[test]

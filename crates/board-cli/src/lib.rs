@@ -333,6 +333,20 @@ impl Args {
         }
         #[cfg(feature = "standalone")]
         match self.cmd.as_str() {
+            "mcp" => {
+                ensure!(self.has("stdio"), "vb mcp requires --stdio");
+                ensure!(
+                    !self.has("url") && !self.has("avatar") && !self.has("json"),
+                    "vb mcp accepts only local stdio options"
+                );
+                ensure!(
+                    !(self.has("profile") && self.has("as")),
+                    "choose --profile or --as"
+                );
+                let profile = self.get("profile").or_else(|| self.get("as"));
+                let dir = PathBuf::from(self.get("dir").unwrap_or(".board"));
+                return board_mcp::serve(&dir, profile).await.map(|_| 0);
+            }
             "serve" => return self.serve().await.map(|_| 0),
             "hook" => return Ok(0),
             "hooks" => return hooks::uninstall(self).map(|_| 0),

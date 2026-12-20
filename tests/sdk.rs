@@ -225,3 +225,61 @@ async fn oversized_attachments_have_a_board_status_in_both_modes() -> anyhow::Re
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn independent_sqlite_clients_observe_external_writes_and_fence_stale_proofs()
+-> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    // Independent stores and Notify instances, as in two stdio processes.
+    let a = Client::sqlite(dir.path()).await?.as_profile("a");
+    let b = Client::sqlite(dir.path()).await?.as_profile("b");
+    let cursor = a.events("0", Duration::ZERO).await?.cursor;
+    let mut waiting = Box::pin(a.events(&cursor, Duration::from_secs(10)));
+    assert!(
+        timeout(Duration::from_millis(50), &mut waiting)
+            .await
+            .is_err()
+    );
+    let task = b.create_task("work", "only once").await?;
+    let page = timeout(Duration::from_secs(3), waiting).await??;
+    assert!(
+        page.events
+            .iter()
+            .any(|e| e.message.as_ref().is_some_and(|m| m.id == task.id))
+    );
+    assert!(
+        a.events(&page.cursor, Duration::ZERO)
+            .await?
+            .events
+            .is_empty()
+    );
+
+    let (left, right) = tokio::join!(a.claim_ready("work"), b.claim_ready("work"));
+    let (first, other) = match (left?, right?) {
+        (Some(claim), None) => (claim, &b),
+        (None, Some(claim)) => (claim, &a),
+        _ => panic!("independent connections must not double-claim"),
+    };
+    let proof = first.proof().clone();
+    first.release().await?;
+    let second = other.claim_ready("work").await?.unwrap();
+    assert!(second.epoch() > first.epoch());
+    let restarted = Client::sqlite(dir.path()).await?;
+    let stale = restarted
+        .resume_claim(proof, Duration::from_secs(60))
+        .await
+        .unwrap_err();
+    assert_eq!(stale.code(), Some("claim_lost"));
+    second.complete("ok").await?;
+    assert_eq!(
+        restarted
+            .thread(&task.id)
+            .await?
+            .message
+            .task
+            .unwrap()
+            .state,
+        TaskState::Completed
+    );
+    Ok(())
+}

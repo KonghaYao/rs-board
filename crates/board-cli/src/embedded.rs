@@ -217,10 +217,12 @@ pub async fn vb(
         if options.refuse.iter().any(|v| v == word) {
             return reject(unavailable(format!("{word} isn't available here.")));
         }
-        if matches!(word, "whoami" | "serve" | "inspect" | "hook" | "hooks")
-            && !words
-                .iter()
-                .any(|s| matches!(s.as_str(), "--help" | "-h" | "help"))
+        if matches!(
+            word,
+            "whoami" | "mcp" | "serve" | "inspect" | "hook" | "hooks"
+        ) && !words
+            .iter()
+            .any(|s| matches!(s.as_str(), "--help" | "-h" | "help"))
         {
             return reject(unavailable(format!(
                 "{word} isn't available in-process: it's about the machine vb runs on."
@@ -242,7 +244,7 @@ pub async fn vb(
         }
         if matches!(
             a.cmd.as_str(),
-            "whoami" | "serve" | "inspect" | "hook" | "hooks"
+            "whoami" | "mcp" | "serve" | "inspect" | "hook" | "hooks"
         ) || options.refuse.contains(&a.cmd)
         {
             return reject(unavailable(format!(
