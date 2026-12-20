@@ -8,7 +8,9 @@ mise exec -- rustup target add x86_64-unknown-linux-musl
 VB_TARGET=x86_64-unknown-linux-musl mise run package
 ```
 
-[CI](../.github/workflows/ci.yml) 由分支推送、拉取请求、手动运行及可复用工作流调用触发。每台 runner 都会执行 Rust 格式、Clippy、工作区单元与集成测试、文档测试、可选组件构建、发布构建、解压后实测。普通 CI 不创建 Release。
+[CI](../.github/workflows/ci.yml) 在拉取请求、推送到 `main` 和手动运行时检查四个平台。功能分支通过拉取请求触发检查，避免一次提交重复执行。每台 runner 都执行 Rust 格式检查、Clippy、工作区测试、文档测试、可选特性检查及 DSH 插件测试。Linux AMD64 还会运行独立的 SDK 消费应用。
+
+[Release](../.github/workflows/release.yml) 在推送 `v*` 标签时以 `release: true` 调用同一个工作流。仅此时安装 Linux musl 工具链、构建发布版 `vb`、打包 ZIP、解压实测并上传以下产物。
 
 | Runner | Rust 目标 | 产物 |
 | --- | --- | --- |
