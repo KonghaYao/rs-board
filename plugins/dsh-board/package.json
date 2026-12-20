@@ -1,8 +1,8 @@
 {
   "name": "dsh-rs-board",
   "private": true,
-  "version": "0.1.0",
-  "description": "Board · 在 DeepSeek Harness 右侧查看消息、任务、收件箱和频道",
+  "version": "0.2.0",
+  "description": "Board · DSH 原生会话镜像、消息、任务与收件箱",
   "license": "Apache-2.0",
   "type": "module",
   "main": "./index.js",
@@ -12,6 +12,16 @@
     "./package.json": "./package.json",
     "./cordis.patch.yml": "./cordis.patch.yml"
   },
+  "files": [
+    "index.js",
+    "domain.js",
+    "native.js",
+    "snapshot.js",
+    "client.js",
+    "cordis.patch.yml",
+    "README.md",
+    "scripts"
+  ],
   "dsh": {
     "bundle": { "patch": "./cordis.patch.yml" },
     "client": {

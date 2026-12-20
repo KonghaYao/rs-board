@@ -42,3 +42,11 @@ run = "python scripts/package_release.py"
 description = "Use the native CLI as both client and server"
 depends = ["build"]
 run = "python acceptance/native.py"
+
+[tasks.notes-dogfood]
+description = "Run the SQLite SDK tests and three native Notes clients against syncd"
+run = [
+  "cargo test --locked -p sqlite-sync",
+  "cargo build --locked -p sqlite-sync --bins",
+  "python acceptance/sqlite_notes.py",
+]

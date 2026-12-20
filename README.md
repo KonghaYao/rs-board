@@ -170,6 +170,7 @@ async fn acknowledge(id: &str) -> anyhow::Result<()> {
 | [服务端示例](crates/board-server/examples/local.rs) · [网页挂载示例](crates/board-inspector/examples/mount.rs) | 在自己的应用里启动 API 或嵌入网页 |
 | [核心类型](crates/board-core) · [0.87 接口迁移](docs/model.md) · [存储](crates/board-store) · [权限](crates/board-access) | 事件、持久化、授权和收件箱 |
 | [消息](crates/board-messages) · [任务](crates/board-tasks) · [同步](crates/board-sync) | 讨论、任务依赖、租约和平台对接 |
+| [SQLite 多端同步实验](docs/sqlite-sync.md) | 独立 Rust 客户端、服务端与 Notes 三端离线同步示例 |
 | [协议检查](crates/board-conformance) · [验收结果](ACCEPTANCE.md) · [复验步骤](acceptance/README.md) | 协议、命令行和浏览器的实测范围与差异 |
 
 ### 从源码构建
