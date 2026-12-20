@@ -2628,6 +2628,31 @@
     },
     {
       "group": "local",
+      "name": "mcp",
+      "description": "serve the local SQLite board over MCP standard input and output",
+      "arguments": [],
+      "options": [
+        {
+          "name": "stdio",
+          "type": "boolean",
+          "description": "use standard input and output (required)"
+        },
+        {
+          "name": "dir",
+          "type": "string",
+          "value": "dir",
+          "description": "local board directory (default: .board/)"
+        },
+        {
+          "name": "profile",
+          "type": "string",
+          "value": "profile",
+          "description": "bind this connection to a local profile"
+        }
+      ]
+    },
+    {
+      "group": "local",
       "name": "serve",
       "description": "run a board on this machine (127.0.0.1:4100) and open the inspector. Other commands reach it with --url or BOARD_URL. Its log lives in .board/ and you are local:user:<your OS user>",
       "arguments": [],

@@ -12,7 +12,7 @@ use board_core::{Error, Request, Result, State, VERSION};
 use board_store::Store;
 pub use embedded::{Commands, EmbeddedBoard};
 use identity::Identity;
-pub use identity::profile_name;
+pub use identity::{local_handle, profile_name};
 use serde_json::{Value, json};
 use std::{
     path::{Path, PathBuf},
@@ -241,12 +241,38 @@ impl Board {
         }
         Ok(typing.map_or(result, board_sync::Typing::send))
     }
-    async fn call(&self, r: &Request) -> Result<Value> {
+    // An idle SQLite poll should not lock out writers or clone the board.
+    // Always run normal ticks when a lease expires, a schedule/typing timer
+    // exists, or a provider still has outbound deliveries.
+    fn idle(s: &State) -> bool {
+        let now = board_core::millis();
+        s.extra.tasks.leases.values().all(|lease| lease.until > now)
+            && s.extra.messages["schedules"].is_null()
+            && s.extra.messages["typing"]
+                .as_array()
+                .is_none_or(Vec::is_empty)
+            && s.extra.sync["outbox"].as_array().is_none_or(Vec::is_empty)
+    }
+
+    async fn call(&self, r: &Request, repoll: bool) -> Result<Value> {
         let me = self.clone();
         let req = r.clone();
-        spawn_blocking(move || me.execute(&req))
-            .await
-            .map_err(internal)?
+        spawn_blocking(move || {
+            // First call always validates filters and permissions. Reuse an
+            // empty page only if both the cached cursor and SQL revision match.
+            if repoll
+                && req.path == "/events"
+                && let Some(after) = req.q("after")
+                && me
+                    .store
+                    .cache_matches(|s| s.seq.to_string() == after && Self::idle(s))?
+            {
+                return Ok(json!({"cursor":after,"events":[]}));
+            }
+            me.execute(&req)
+        })
+        .await
+        .map_err(internal)?
     }
     pub async fn request(&self, mut r: Request) -> Result<Value> {
         let wait = if r.path == "/tasks/claim" {
@@ -259,11 +285,13 @@ impl Board {
             return Err(bad("wait must be between 0 and 300 seconds"));
         }
         let deadline = Instant::now() + Duration::from_secs_f64(wait);
+        let mut repoll = false;
         loop {
             let notify = self.changed.notified();
             tokio::pin!(notify);
             notify.as_mut().enable();
-            let out = self.call(&r).await?;
+            let out = self.call(&r, repoll).await?;
+            repoll = true;
             let empty = match r.path.as_str() {
                 "/events" | "/me/inbox/events" => {
                     out["events"].as_array().is_some_and(|a| a.is_empty())
@@ -321,6 +349,9 @@ impl Board {
     }
 
     fn background_step(&self) -> Result<()> {
+        if self.store.cache_matches(Self::idle)? {
+            return Ok(());
+        }
         let committed = self.store.apply_commands(|s| {
             let ((), ticked) = Self::apply_command(s, &Request::default(), |_| Ok(()))?;
             Ok((board_sync::lease(s), ticked))
@@ -447,7 +478,7 @@ async fn respond(
         app.board.url.clone()
     };
     if path == "/" && method == Method::GET {
-        let mut d = app.board.call(&r).await?;
+        let mut d = app.board.call(&r, false).await?;
         d["url"] = json!(audience);
         d["audience"] = json!(audience);
         return Ok(Json(d).into_response());
@@ -732,6 +763,44 @@ fn mount(
 #[cfg(test)]
 mod worker_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn idle_poll_respects_local_and_external_changes_and_scheduled_writes()
+    -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let a = Board::open_sqlite(dir.path()).await?;
+        let b = Board::open_sqlite(dir.path()).await?;
+        let poll = Request::new("GET", "/events?after=0");
+        assert_eq!(a.call(&poll, false).await?["cursor"], "0");
+        assert!(a.store.cache_matches(Board::idle)?);
+        assert_eq!(a.call(&poll, true).await?["events"], json!([]));
+        a.post("dev", "local").await?;
+        let first = a.call(&poll, true).await?;
+        assert!(!first["events"].as_array().unwrap().is_empty());
+        let next = Request::new(
+            "GET",
+            &format!("/events?after={}", first["cursor"].as_str().unwrap()),
+        );
+        b.post("dev", "external").await?;
+        assert!(!a.store.cache_matches(Board::idle)?);
+        let second = a.call(&next, true).await?;
+        assert_eq!(second["events"][0]["message"]["text"], "external");
+        a.request(Request::new("POST", "/schedules").with_body(json!({
+            "channel":"dev", "text":"due", "in":"0s"
+        })))
+        .await?;
+        assert!(!a.store.cache_matches(Board::idle)?);
+        a.background_step()?;
+        let third = a.call(&next, true).await?;
+        assert!(
+            third["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|event| event["message"]["text"] == "due")
+        );
+        Ok(())
+    }
 
     #[tokio::test]
     async fn canceled_host_releases_its_background_worker() {

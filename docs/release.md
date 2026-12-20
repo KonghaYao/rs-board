@@ -19,6 +19,8 @@ VB_TARGET=x86_64-unknown-linux-musl mise run package
 | ubuntu-24.04-arm | aarch64-unknown-linux-musl | rs-board-linux-arm64.zip |
 | windows-2025 | x86_64-pc-windows-msvc | rs-board-windows-amd64.zip |
 
+打包会在解压后检查 `vb mcp --help`，多进程协议测试由 workspace 测试执行。
+
 ## 发版步骤
 
 1. 在主分支核对工作区版本和锁文件。等待待发布提交的四平台 CI 全部成功。

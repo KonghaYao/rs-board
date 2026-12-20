@@ -40,6 +40,7 @@ def main():
             archive.extractall(tmp)
         exe = Path(tmp) / name
         exe.chmod(0o755)
+        subprocess.run([str(exe), "mcp", "--help"], check=True)
         subprocess.run([sys.executable, "acceptance/native.py", str(exe)], check=True)
     print(hashlib.sha256(out.read_bytes()).hexdigest(), out.name)
 

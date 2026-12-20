@@ -11,9 +11,10 @@ required-features = ["standalone"]
 
 [features]
 default = ["standalone"]
-standalone = ["dep:board-server"]
+standalone = ["dep:board-server", "dep:board-mcp"]
 
 [dependencies]
+board-mcp = { path = "../board-mcp", optional = true }
 board-server = { path = "../board-server", optional = true }
 board-client = { path = "../board-client" }
 board-core = { path = "../board-core" }
