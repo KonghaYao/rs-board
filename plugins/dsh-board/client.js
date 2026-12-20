@@ -1,86 +1,159 @@
-// DSH supplies React, the tab registry and stylesheet lifecycle. No build step.
+// DSH supplies React and the tab registry. The plugin injects and removes its own styles. No build step.
 window.__ModuleLoader__.load({
   id: 'dsh-rs-board',
-  meta: () => ({
-    stylesheets: {
-      'board.css': {
-        text: () => `
+  factory(require) {
+    const { createElement: h, Fragment, useState, useRef, useEffect } = require('react')
+    const styles = `
 .rsb {
   --ink: var(--dsw-alias-label-primary, CanvasText);
-  --muted: var(--dsw-alias-label-secondary, GrayText);
-  --line: color-mix(in srgb, var(--ink) 10%, transparent);
+  --muted: var(--dsw-alias-label-tertiary, var(--dsw-alias-label-secondary, GrayText));
+  --line: var(--dsw-alias-border-l2, color-mix(in srgb, var(--ink) 10%, transparent));
   --wash: color-mix(in srgb, var(--ink) 4%, transparent);
-  --blue: light-dark(#315bd0,#91b4ff);
+  --blue: var(--dsw-alias-state-business-primary, var(--dsw-alias-link, light-dark(#4176e6,#91b4ff)));
   display:flex; flex-direction:column; width:100%; height:100%; min-height:0;
-  overflow:hidden; font-size:var(--dsh-content-font-size-secondary,13px); line-height:1.55;
+  overflow:hidden; font-size:13px; line-height:1.55;
   color:var(--ink); container-type:inline-size;
 }
 .rsb *, .rsb *::before {box-sizing:border-box}
 .rsb button,.rsb select,.rsb input,.rsb-launch {
-  color:inherit;font:inherit;border:0;border-radius:7px;background:transparent;min-width:0;
+  color:inherit;font:inherit;border:0;border-radius:var(--dsw-radius-sm, 8px);background:transparent;min-width:0;
 }
 .rsb button,.rsb select,.rsb summary,.rsb-launch {cursor:pointer}
 .rsb button,.rsb-launch {padding:5px 8px; display:flex; gap:6px; align-items:center;justify-content:center}
+.rsb-launch {font-size:13px;color:var(--dsw-alias-label-secondary,GrayText);--wash:color-mix(in srgb,CanvasText 4%,transparent)}
 .rsb button:disabled {cursor:default;opacity:.5}
 .rsb button:hover:not(:disabled),.rsb select:hover,.rsb-launch:hover,.rsb summary:hover {background:var(--dsw-alias-interactive-bg-hover,var(--wash))}
-.rsb :focus-visible,.rsb-launch:focus-visible {outline:2px solid var(--blue,#4d76ef);outline-offset:-2px}
+.rsb :focus-visible,.rsb-launch:focus-visible {outline:2px solid var(--blue,var(--dsw-alias-state-business-primary,#4d76ef));outline-offset:-2px}
 .rsb svg,.rsb-launch svg {flex:none}
-.rsb .line,.rsb .bar,.rsb .tools,.rsb .meta,.rsb footer,.rsb .tags {display:flex;align-items:center;gap:8px;min-width:0}
+.rsb .bar,.rsb .tools,.rsb footer,.rsb .tags {display:flex;align-items:center;gap:8px;min-width:0}
 .rsb .grow {flex:1;min-width:0}
 .rsb .cut {white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
-.rsb .bar {padding:2px 14px 0;gap:5px;border-bottom:1px solid var(--line);min-height:41px;flex-shrink:0}
+.rsb .bar {padding:2px 14px 0;gap:5px;border-bottom:.5px solid var(--line);min-height:41px;flex-shrink:0}
 .rsb .bar button,.rsb .bar select {white-space:nowrap;color:var(--muted);flex-shrink:0}
-.rsb .bar .active {color:var(--blue);font-weight:600;position:relative}
-.rsb .bar .active:after {content:"";position:absolute;height:2px;background:currentColor;bottom:-5px;left:6px;right:6px}
+.rsb .bar .active {color:var(--blue);font-weight:500;position:relative}
+.rsb .bar .active:after {content:"";position:absolute;height:2px;background:currentColor;bottom:-5px;left:6px;right:6px;border-radius:2px}
 .rsb .bar select {width:63px;padding:4px 2px}
 .rsb .bar select.active {width:90px}
-.rsb .tools {padding:12px 18px;border-bottom:1px solid var(--line);flex-shrink:0}
+.rsb .tools {padding:12px 18px;border-bottom:.5px solid var(--line);flex-shrink:0}
 .rsb .tools select,.rsb .search {background:var(--wash);border-radius:8px;min-width:0;height:32px;padding:0 8px}
 .rsb .tools select {max-width:52%;text-overflow:ellipsis}
 .rsb .search {color:var(--muted);flex:1;display:flex;gap:6px;align-items:center}
 .rsb input {width:100%;padding:0;color:var(--ink);outline:none}
 .rsb .search:focus-within {box-shadow:inset 0 0 0 1px var(--blue)}
 .rsb .scroll {min-height:0;overflow:auto;overscroll-behavior:contain;flex:1;scrollbar-width:thin}
-.rsb .item {display:block;width:100%;padding:15px 18px;border-bottom:1px solid var(--line);border-radius:0;text-align:start;overflow-wrap:anywhere}
-.rsb .meta,.rsb footer,.rsb .dim,.rsb .tags {font-size:12px;color:var(--muted)}
-.rsb .meta {line-height:1.5;gap:7px}
+.rsb .table {display:block;min-width:0}
+.rsb .thead,.rsb .trow {display:grid;grid-template-columns:var(--cols);align-items:start;column-gap:0}
+.rsb .thead {position:sticky;top:0;z-index:2;background:var(--dsw-alias-bg-base,Canvas);border-bottom:.5px solid var(--line);color:var(--muted);font-size:11px;font-weight:500;line-height:18px}
+.rsb .th,.rsb .td {min-width:0;padding:7px 8px;text-align:start;vertical-align:top}
+.rsb .th:first-child,.rsb .td:first-child {padding-left:14px}
+.rsb .th:last-child,.rsb .td:last-child {padding-right:14px}
+.rsb .td {line-height:1.45}
+.rsb .trow {width:100%;border-bottom:.5px solid var(--line);border-radius:0;background:transparent;color:inherit;font:inherit;text-align:start;cursor:default;padding:0;gap:0;justify-content:stretch}
+.rsb button.trow,.rsb .trow.clickable {cursor:pointer}
+.rsb .trow:hover {background:var(--dsw-alias-interactive-bg-hover)}
+.rsb .title-line {display:flex;align-items:center;gap:6px;min-width:0}
+.rsb .title {color:var(--ink);font-size:13px;line-height:20px}
+.rsb .sub {display:flex;flex-wrap:wrap;align-items:center;gap:3px 6px;margin-top:2px;font-size:11px;line-height:18px;color:var(--muted);min-width:0}
+.rsb .sub .pill {padding:1px 5px;font-size:11px}
+.rsb .reply {display:inline-flex;min-width:0;max-width:100%;color:var(--muted);font-size:11px;line-height:18px;border:0;padding:0;margin:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.rsb .author-cell {display:flex;align-items:center;gap:6px;min-width:0}
+.rsb .author-cell .face {width:20px;height:20px;font-size:10px}
+.rsb .col-time {white-space:nowrap;font-variant-numeric:tabular-nums}
+.rsb .td.col-time {display:flex;flex-direction:column;align-items:flex-end;gap:1px}
+.rsb .th.col-time {text-align:right}
+.rsb .th.col-threads,.rsb .td.col-threads,.rsb .th.col-messages,.rsb .td.col-messages {text-align:right}
+.rsb .col-channel {white-space:nowrap}
+.rsb .col-more {text-align:center;padding-inline:4px}
+.rsb .col-status {white-space:nowrap}
+.rsb .col-owner,.rsb .col-channel {white-space:nowrap}
+.rsb .owner-cell {display:flex;flex-direction:column;gap:2px;min-width:0}
+.rsb .owner-cell .channel {max-width:100%}
+.rsb .sorthead {display:inline-flex;align-items:center;justify-content:flex-start;gap:2px;min-height:18px;padding:0;background:transparent;color:inherit;font-size:inherit;font-weight:inherit;line-height:inherit;white-space:nowrap}
+.rsb .sorthead.active {color:var(--ink)}
+.rsb .sorthead:hover:not(:disabled) {background:var(--wash)}
+.rsb .thead .col-more {text-align:center}
+.rsb .link {color:var(--blue);font-size:11px;line-height:18px;min-height:18px;padding:0 2px;gap:4px;white-space:nowrap}
+.rsb .link:hover {background:var(--wash)}
+.rsb .tdetail {padding:10px 14px 12px;border-bottom:.5px solid var(--line);background:var(--wash);min-width:0}
+.rsb .tdetail pre {margin:0}
+.rsb .title.cut {display:block;flex:1}
+.rsb .row-actions {display:flex;align-items:center;gap:4px;min-width:0;flex-wrap:wrap}
+.rsb .row-actions .cut {flex:1;min-width:0}
+.rsb .thread-author .channel {max-width:100%}
+.rsb .table-threads {--cols:92px minmax(0,1fr) 160px 64px}
+.rsb .table-tasks {--cols:92px minmax(0,1fr) 160px 64px}
+.rsb .table-inbox {--cols:92px minmax(0,1fr) 160px 64px}
+.rsb .table-channels {--cols:minmax(0,1fr) 72px 72px}
+.rsb .table-actors {--cols:minmax(0,1fr) minmax(0,1fr) 64px 44px}
+.rsb .table-follows {--cols:60px minmax(0,1fr) 64px 44px}
+.rsb .table-schedules {--cols:100px minmax(0,1fr) 112px 44px}
+.rsb .table-events {--cols:108px 96px minmax(0,1fr) 64px 44px}
+.rsb .table-watchers {--cols:minmax(0,1fr) minmax(0,1fr) 64px 44px}
+.rsb .table-schemas {--cols:minmax(0,1fr) 48px 58px minmax(0,1fr) 44px}
+.rsb .table-grants {--cols:48px minmax(0,1fr) minmax(0,1fr) 44px}
+.rsb .table-me {--cols:minmax(0,1fr) minmax(0,1fr) 60px minmax(0,1fr) 44px}
+.rsb .thread-table {--cols:150px minmax(0,1fr)}
+.rsb .thread-row {display:grid;grid-template-columns:var(--cols);border-bottom:.5px solid var(--line)}
+.rsb .thread-meta {display:flex;align-items:flex-start;gap:8px;min-width:0;padding:10px 8px 10px 14px;border-right:.5px solid var(--line)}
+.rsb .thread-author {display:flex;flex-direction:column;gap:2px;min-width:0}
+.rsb .thread-author .dim {font-size:11px;line-height:16px}
+.rsb .thread-content {min-width:0;padding:10px 14px 12px 12px}
+.rsb .thread-content .body {margin:0}
+.rsb .thread-content .tags {margin-top:6px}
+.rsb .thread-content details {margin-top:6px}
+.rsb .thread-content .file {margin-top:6px}
+.rsb footer,.rsb .dim,.rsb .tags {font-size:12px;color:var(--muted)}
 .rsb .who {color:var(--ink);font-weight:550}
 .rsb .face {flex:none;display:grid;place-items:center;border-radius:50%;width:23px;height:23px;font-size:11px;font-weight:650;background:color-mix(in srgb,currentColor 12%,transparent)}
 .rsb .channel {color:var(--blue);max-width:43%}
-.rsb .body {display:block;white-space:pre-wrap;word-break:break-word;font-size:14px;line-height:1.65;margin:7px 0 0;user-select:text}
-.rsb .preview {display:-webkit-box;-webkit-line-clamp:4;-webkit-box-orient:vertical;overflow:hidden}
-.rsb .reply {border-left:2px solid var(--line);padding-left:9px;margin:9px 0 0;color:var(--muted);font-size:12px;display:block}
+.rsb .body {display:block;white-space:pre-wrap;word-break:break-word;font-size:var(--dsh-content-font-size,14px);line-height:1.65;margin:7px 0 0;user-select:text}
 .rsb .tags {flex-wrap:wrap;gap:5px;margin-top:9px}
 .rsb .pill {background:var(--wash);border-radius:5px;display:inline-flex;align-items:center;gap:4px;padding:2px 6px;font-size:12px;max-width:100%;overflow-wrap:anywhere}
+.rsb .pill.tone {white-space:nowrap;overflow-wrap:normal}
+.rsb .pill.muted {color:var(--muted)}
 .rsb .tone {background:color-mix(in srgb,currentColor 10%,transparent);font-weight:500}
 .rsb .tags:empty {display:none}
 .rsb .dot {display:inline-block;width:7px;height:7px;border-radius:50%;background:currentColor;flex:none}
 .rsb .empty {display:flex;min-height:145px;flex-direction:column;justify-content:center;gap:10px;align-items:center;text-align:center;padding:24px;color:var(--muted);overflow-wrap:anywhere}
-.rsb .warn {padding:10px 16px;color:light-dark(#aa450d,#ffc390);background:var(--wash);overflow-wrap:anywhere}
+.rsb .warn {padding:10px 16px;color:var(--dsw-alias-state-error-primary,light-dark(#aa450d,#ffc390));background:var(--wash);overflow-wrap:anywhere}
 .rsb .paging {display:flex;justify-content:center;padding:14px;gap:10px;align-items:center;color:var(--muted)}
 .rsb .file {font-size:12px;margin:7px 0;background:var(--wash);color:var(--blue);max-width:100%}
 .rsb details summary {list-style-position:inside;color:var(--muted);font-size:12px;margin-top:9px}
-.rsb pre {line-height:1.6;margin:7px 0;padding:10px 12px;white-space:pre-wrap;overflow-wrap:anywhere;font:12px/1.6 ui-monospace,monospace;background:var(--wash);border-radius:8px;user-select:text}
-.rsb footer {padding:8px 16px;gap:7px;flex-shrink:0;border-top:1px solid var(--line);font-size:11px}
+.rsb pre {line-height:1.6;margin:7px 0;padding:10px 12px;white-space:pre-wrap;overflow-wrap:anywhere;font-size:12px;font-family:var(--ds-font-family-code,ui-monospace,monospace);background:var(--wash);border-radius:8px;user-select:text}
+.rsb footer {padding:8px 16px;gap:7px;flex-shrink:0;border-top:.5px solid var(--line);font-size:11px}
 .rsb footer button {padding:1px 3px;font-size:11px}
 @container (max-width:365px) {
  .rsb .bar {gap:0;padding-inline:6px}
  .rsb .bar button {padding-inline:5px}
- .rsb .item,.rsb .tools {padding:12px}
+ .rsb .tools {padding:12px}
  .rsb .bar select {width:54px}
  .rsb .bar select.active {width:76px}
  .rsb .bar .active:after {bottom:-4px}
- .rsb .meta {gap:5px}
-}
-`,
-      },
-    },
-  }),
-  factory(require) {
-    const { createElement: h, Fragment, useState, useRef, useEffect } = require('react')
+ .rsb .table-threads,.rsb .table-inbox,.rsb .table-tasks {--cols:92px minmax(0,1fr) 58px}
+ .rsb .table-threads .col-owner,.rsb .table-inbox .col-owner,.rsb .table-tasks .col-owner {display:none}
+ .rsb .table-actors {--cols:minmax(0,1fr) 60px 44px}
+ .rsb .table-actors .col-handle {display:none}
+ .rsb .table-follows {--cols:52px minmax(0,1fr) 44px}
+ .rsb .table-follows .col-time {display:none}
+ .rsb .table-schedules {--cols:minmax(0,1fr) 56px 44px}
+ .rsb .table-schedules .col-channel {display:none}
+ .rsb .table-events {--cols:90px minmax(0,1fr) 56px 44px}
+ .rsb .table-events .col-channel {display:none}
+ .rsb .table-watchers {--cols:minmax(0,1fr) minmax(0,1fr) 44px}
+ .rsb .table-watchers .col-hash {display:none}
+ .rsb .table-schemas {--cols:minmax(0,1fr) 44px 44px}
+ .rsb .table-schemas .col-source,.rsb .table-schemas .col-desc {display:none}
+ .rsb .table-grants {--cols:48px minmax(0,1fr) 44px}
+ .rsb .table-grants .col-can {display:none}
+ .rsb .table-me {--cols:minmax(0,1fr) 60px 44px}
+ .rsb .table-me .col-handle,.rsb .table-me .col-actor {display:none}
+ .rsb .thread-table {--cols:104px minmax(0,1fr)}
+ .rsb .thread-meta {gap:6px;padding:8px}
+ .rsb .thread-content {padding:8px 10px}
+}`
     const views = {
-      threads: '动态',
       tasks: '任务',
+      threads: '动态',
       inbox: '收件箱',
       channels: '频道',
       actors: '成员',
@@ -88,7 +161,6 @@ window.__ModuleLoader__.load({
       schedules: '定时消息',
       events: '事件',
       watchers: '监听器',
-      syncs: '同步源',
       schemas: '数据结构',
       grants: '权限',
       me: '我的身份',
@@ -104,7 +176,19 @@ window.__ModuleLoader__.load({
       failed: '失败',
       canceled: '已取消',
     }
-    const palette = ['#416ed6', '#138973', '#a36c27', '#9155be', '#c85862']
+
+    const effectiveSort = (view, sort) => {
+      if (sort === 'status' || sort === 'status-desc') return sort
+      if (sort === 'time' || sort === 'latest') return 'time'
+      return view === 'tasks' ? 'status' : 'time'
+    }
+    const palette = [
+      'var(--dsw-alias-state-business-primary, #416ed6)',
+      'var(--dsw-alias-state-success-primary, #138973)',
+      'var(--dsw-alias-state-warn-primary, #a36c27)',
+      'var(--dsw-alias-state-done-primary, #9155be)',
+      'var(--dsw-alias-state-error-primary, #c85862)',
+    ]
     const tones = { ready: 0, completed: 1, waiting: 2, claimed: 3, blocked: 4, failed: 4 }
     const glyphs = {
       board: 'M4 4h16v16H4z M9 4v16 M14 9h3 M14 13h3',
@@ -208,136 +292,477 @@ window.__ModuleLoader__.load({
             .pop()
             .replace(/^local:user:/, '')
         : s?.profile || s?.actor
-    function Message({ message: m, row, open }) {
-      const name = author(m),
-        task = m.task,
-        replies = row?.replies,
-        end = row?.last
-      const color = palette[Array.from(name).reduce((n, c) => n + c.codePointAt(0), 0) % palette.length]
-      const tags = Object.entries(m.labels || {}).filter(([key]) => key !== 'board.task')
-      const files = m.attachments || []
-      const content = [
-        span(
-          'meta',
-          h('span', { className: 'face', style: { color } }, Array.from(name)[0]?.toUpperCase()),
-          span('who cut', name),
-          span('channel cut', '# ', m.channel),
-          span('grow'),
-          row?.unread > 0 && h('span', { className: 'dot', style: { color: 'var(--blue)' }, title: '未读' }),
-          time(m.createdAt),
-          span('dim', '#' + m.id),
-        ),
-        span(
-          'body' + (open ? ' preview' : ''),
-          m.deleted ? '消息已删除' : m.text || (files.length ? '' : '结构化消息'),
-        ),
-        span(
-          'tags',
-          task &&
-            h(
-              'span',
-              { className: 'pill tone', style: { color: palette[tones[task.state]] } },
-              span('dot'),
-              states[task.state] || task.state,
-            ),
-          task?.for && span('pill', '@' + user(task.for)),
-          tags.map(([key, value]) => h('span', { className: 'pill', key }, key + '=' + String(value))),
-          Object.entries(m.reactions || {}).map(([key, actors]) =>
-            h(
-              'span',
-              { key, className: 'pill', title: actors.join(', ') },
-              { thumbs_up: '👍', heart: '❤️', eyes: '👀', rocket: '🚀' }[key] || key,
-              ' ',
-              actors.length,
-            ),
-          ),
-          open && files.length > 0 && span('pill', icon('clip', 12), files.length + ' 个附件'),
-          replies > 0 && span('pill', icon('comment', 12), replies + ' 条回复'),
-          row?.unread > 0 && span('pill', row.unread + ' 条未读'),
-        ),
-      ]
-      if (open)
-        return btn(
-          { className: 'item', onClick: () => open((row.first && row.thread) || m.re || m.id) },
-          ...content,
-          end && end.id !== m.id && span('reply cut', author(end) + ' · ' + (end.text || '附件')),
-        )
+    const collapse = (value, max = 240) => {
+      const text = String(value ?? "").replace(/\s+/g, " ").trim()
+      return text.length > max ? text.slice(0, max - 1) + "…" : text
+    }
+    const colorOf = (name) =>
+      palette[Array.from(name).reduce((n, c) => n + c.codePointAt(0), 0) % palette.length]
+    const face = (name, color) =>
+      h("span", { className: "face", style: { color } }, Array.from(name)[0]?.toUpperCase())
+    const arrayOf = (value) => (Array.isArray(value) ? value : [])
+
+    function taskPill(task) {
+      if (!task) return null
       return h(
-        'article',
-        { className: 'item' },
-        ...content,
-        files.map((file) => h(File, { file, key: file.id })),
-        task &&
+        "span",
+        { className: "pill tone", style: { color: palette[tones[task.state]] } },
+        h("span", { className: "dot" }),
+        states[task.state] || task.state,
+      )
+    }
+    function reactionPill(key, actors) {
+      return h(
+        "span",
+        { key, className: "pill", title: actors.join(", ") },
+        { thumbs_up: "👍", heart: "❤️", eyes: "👀", rocket: "🚀" }[key] || key,
+        " ",
+        actors.length,
+      )
+    }
+    function messagePills(m, row, { list = false, includeTask = true } = {}) {
+      const result = []
+      if (includeTask && m.task) result.push(taskPill(m.task))
+      if (m.task?.for) result.push(span("pill", "@" + user(m.task.for)))
+      for (const [key, value] of Object.entries(m.labels || {})) {
+        if (key === "board.task") continue
+        result.push(h("span", { className: "pill", key }, key + "=" + String(value)))
+      }
+      for (const [key, actors] of Object.entries(m.reactions || {})) {
+        result.push(reactionPill(key, actors))
+      }
+      if (list) {
+        if ((m.attachments || []).length) {
+          result.push(span("pill", icon("clip", 12), (m.attachments || []).length + " 个附件"))
+        }
+        if (row?.replies > 0) result.push(span("pill", icon("comment", 12), row.replies + " 条回复"))
+        if (row?.unread > 0) result.push(span("pill", row.unread + " 条未读"))
+      }
+      return result
+    }
+
+    function MessageTableRow({ item, row, open }) {
+      const m = item
+      const name = author(m)
+      const files = m.attachments || []
+      const end = row?.last
+      const title = m.deleted
+        ? "消息已删除"
+        : collapse(m.text) || (files.length ? files[0].name : "结构化消息")
+      const pills = messagePills(m, row, { list: true, includeTask: false })
+      if (end && end.id !== m.id) {
+        pills.push(
           h(
-            'div',
-            { className: 'dim' },
-            [
-              task.claim?.by && '认领人 ' + user(task.claim.by),
-              task.needs?.length && '依赖 ' + task.needs.map((x) => '#' + x).join('、'),
-              task.result && '结果 ' + task.result,
-              task.reason && '原因 ' + task.reason,
-            ]
-              .filter(Boolean)
-              .join(' · '),
+            "span",
+            { className: "reply cut", key: "reply" },
+            "↳ " + author(end) + " · " + collapse(end.text || "附件"),
           ),
-        (m.blocks || []).map((b, i) => h('pre', { key: i }, JSON.stringify(b, null, 2))),
-        (m.links || []).map((link, i) =>
-          h('pre', { key: i }, typeof link === 'string' ? link : JSON.stringify(link, null, 2)),
+        )
+      }
+      return btn(
+        { className: "trow message-row", onClick: () => open((row.first && row.thread) || m.re || m.id) },
+        h(
+          "span",
+          { className: "td col-status" },
+          m.task
+            ? taskPill(m.task)
+            : span(
+                "pill muted",
+                m.labels?.kind === "dsh-session" ? "会话" : "消息",
+              ),
         ),
-        detail(m),
+        h(
+          "span",
+          { className: "td col-subject" },
+          h(
+            "span",
+            { className: "title-line" },
+            row?.unread > 0 &&
+              h("span", { className: "dot", style: { color: "var(--blue)" }, title: "未读" }),
+            h("span", { className: "title cut", title: String(m.text || "") }, title),
+          ),
+          pills.length > 0 && h("span", { className: "sub" }, ...pills),
+        ),
+        h(
+          "span",
+          { className: "td col-owner" },
+          h(
+            "span",
+            { className: "owner-cell" },
+            h(
+              "span",
+              { className: "author-cell" },
+              face(name, colorOf(name)),
+              h("span", { className: "who cut" }, name),
+            ),
+            h("span", { className: "channel cut" }, "# " + m.channel),
+          ),
+        ),
+        h(
+          "span",
+          { className: "td col-time" },
+          h("span", { className: "dim" }, time(end?.createdAt || m.createdAt)),
+          h("span", { className: "dim" }, "#" + m.id),
+        ),
       )
     }
 
-    function Record({ view, item, go, open }) {
-      if (view === 'inbox' || view === 'threads' || view === 'tasks') {
-        return h(Message, { message: item.first || item.message, row: item, open })
-      }
-      if (view === 'channels')
-        return btn(
-          { className: 'item', onClick: () => go({ view: 'threads', channel: item.path }) },
-          span(
-            'line',
-            span('channel cut', '# ' + item.path),
-            span('grow'),
-            span('dim', item.threads + ' 个主题 · ' + item.messages + ' 条消息'),
-          ),
-        )
-      const title =
-        item.type || item.name || item.channel || item.handle || item.key || item.id || item.thread
-      const description =
-        item.text ||
-        item.description ||
-        item.message?.text ||
-        item.platform ||
-        item.actor?.name ||
-        item.principals?.map((person) => person.handle || person.kind).join(' · ') ||
-        (item.handle ? '@' + item.handle : '')
+    function MessageTable({ view, rows, open, sort, onSort }) {
+      const effective = effectiveSort(view, sort)
+      const columns =
+        view === "tasks"
+          ? [
+              ["状态", "status"],
+              ["任务", "subject"],
+              ["作者 / 频道", "owner"],
+              ["时间", "time"],
+            ]
+          : view === "inbox"
+            ? [
+                ["状态", "status"],
+                ["消息", "subject"],
+                ["作者 / 频道", "owner"],
+                ["时间", "time"],
+              ]
+            : [
+                ["状态", "status"],
+                ["主题", "subject"],
+                ["作者 / 频道", "owner"],
+                ["时间", "time"],
+              ]
+      const statusMark = effective === "status" ? " ↑" : effective === "status-desc" ? " ↓" : ""
       return h(
-        'article',
-        { className: 'item' },
+        "div",
+        { className: "table table-" + view },
         h(
-          'div',
-          { className: 'line' },
-          h('strong', { className: 'cut' }, String(title || views[view])),
-          span('grow'),
-          span('dim', time(item.next || item.createdAt || item.at)),
+          "div",
+          { className: "thead" },
+          columns.map(([label, cls]) =>
+            cls === "status"
+              ? h(
+                  "span",
+                  { key: cls, className: "th col-status" },
+                  h(
+                    "button",
+                    {
+                      type: "button",
+                      className: "sorthead" + (effective.startsWith("status") ? " active" : ""),
+                      onClick: () => onSort(effective === "status" ? "status-desc" : "status"),
+                      title: "按状态排序（再点切换正序/倒序）",
+                      "aria-label": "按状态排序",
+                    },
+                    label + statusMark,
+                  ),
+                )
+              : h("span", { key: cls, className: "th col-" + cls }, label),
+          ),
         ),
-        description && h('div', { className: 'body' }, String(description)),
-        item.attachments?.map((file) => h(File, { file, key: file.id })),
-        item.channel &&
-          btn(
-            { className: 'channel', onClick: () => go({ view: 'threads', channel: item.channel }) },
-            '查看频道',
+        rows.map((row, i) =>
+          h(MessageTableRow, {
+            key: row.cursor || row.thread || row.message?.id || row.first?.id || i,
+            item: row.first || row.message,
+            row,
+            open,
+          }),
+        ),
+      )
+    }
+
+    function ThreadMessageRow({ message: m }) {
+      const name = author(m)
+      const files = m.attachments || []
+      const pills = messagePills(m, null)
+      return h(
+        "div",
+        { className: "thread-row" },
+        h(
+          "span",
+          { className: "td thread-meta" },
+          face(name, colorOf(name)),
+          h(
+            "span",
+            { className: "thread-author" },
+            h("span", { className: "who cut" }, name),
+            h("span", { className: "channel cut" }, "# " + m.channel),
+            h("span", { className: "dim" }, time(m.createdAt)),
+            h("span", { className: "dim" }, "#" + m.id),
           ),
-        (item.message?.id || item.thread) &&
-          btn(
+        ),
+        h(
+          "span",
+          { className: "td thread-content" },
+          h("span", { className: "body" }, m.deleted ? "消息已删除" : m.text || (files.length ? "" : "结构化消息")),
+          pills.length > 0 && h("span", { className: "tags" }, ...pills),
+          files.map((file) => h(File, { file, key: file.id })),
+          m.task &&
+            h(
+              "div",
+              { className: "dim" },
+              [
+                m.task.claim?.actor && "认领人 " + user(m.task.claim.actor),
+                m.task.needs?.length && "依赖 " + m.task.needs.map((x) => "#" + x).join("、"),
+                m.task.result && "结果 " + m.task.result,
+                (m.task.blocked?.reason || m.task.reason) &&
+                  "原因 " + (m.task.blocked?.reason || m.task.reason),
+              ]
+                .filter(Boolean)
+                .join(" · "),
+            ),
+          (m.blocks || []).map((b, i) => h("pre", { key: i }, JSON.stringify(b, null, 2))),
+          (m.links || []).map((link, i) =>
+            h("pre", { key: i }, typeof link === "string" ? link : JSON.stringify(link, null, 2)),
+          ),
+          detail(m),
+        ),
+      )
+    }
+
+    function ThreadTable({ messages }) {
+      return h(
+        "div",
+        { className: "table thread-table" },
+        h(
+          "div",
+          { className: "thead" },
+          h("span", { className: "th" }, "作者"),
+          h("span", { className: "th" }, "消息"),
+        ),
+        messages.map((message) => h(ThreadMessageRow, { key: message.id, message })),
+      )
+    }
+
+    function recordColumns(view, go, open) {
+      const channelLink = (item) =>
+        item.channel
+          ? btn(
+              {
+                className: "link",
+                onClick: (event) => {
+                  event.stopPropagation()
+                  go({ view: "threads", channel: item.channel })
+                },
+              },
+              "查看频道",
+            )
+          : null
+      const threadLink = (item) => {
+        const id = item.message?.re || item.message?.id || item.thread || item.re
+        return id
+          ? btn(
+              {
+                className: "link",
+                onClick: (event) => {
+                  event.stopPropagation()
+                  open(id)
+                },
+              },
+              "查看讨论",
+            )
+          : null
+      }
+      switch (view) {
+        case "channels":
+          return [
+            { cls: "path", label: "频道", render: (item) => h("span", { className: "channel cut" }, "# " + item.path) },
+            { cls: "threads", label: "主题", render: (item) => String(item.threads ?? "") },
+            { cls: "messages", label: "消息", render: (item) => String(item.messages ?? "") },
+          ]
+        case "actors":
+          return [
             {
-              className: 'channel',
-              onClick: () => open(item.message?.re || item.message?.id || item.thread),
+              cls: "name",
+              label: "成员",
+              render: (item) => {
+                const name = item.name || item.handle || "成员"
+                return h(
+                  "span",
+                  { className: "author-cell" },
+                  face(name, colorOf(name)),
+                  h("span", { className: "cut" }, name),
+                )
+              },
             },
-            '查看讨论',
-          ),
-        detail(item),
+            { cls: "handle", label: "句柄", render: (item) => (item.handle ? "@" + item.handle : "") },
+            { cls: "kind", label: "类型", render: (item) => (item.kind === "person" ? "用户" : "Agent") },
+          ]
+        case "follows":
+          return [
+            { cls: "type", label: "类型", render: (item) => (item.channel ? "频道" : "主题") },
+            {
+              cls: "target",
+              label: "目标",
+              render: (item) =>
+                h(
+                  "span",
+                  { className: "row-actions" },
+                  h("span", { className: "cut" }, item.channel ? "# " + item.channel : "#" + (item.thread || "")),
+                  channelLink(item),
+                  threadLink(item),
+                ),
+            },
+            { cls: "time", label: "时间", render: (item) => time(item.at) },
+          ]
+        case "schedules":
+          return [
+            {
+              cls: "channel",
+              label: "频道",
+              render: (item) => h("span", { className: "channel cut" }, "# " + item.channel),
+            },
+            {
+              cls: "content",
+              label: "内容",
+              render: (item) =>
+                h(
+                  "span",
+                  { className: "row-actions" },
+                  h("span", { className: "cut" }, collapse(item.text)),
+                  channelLink(item),
+                  threadLink(item),
+                ),
+            },
+            { cls: "next", label: "下次", render: (item) => time(item.next || item.first) },
+          ]
+        case "events":
+          return [
+            { cls: "type", label: "类型", render: (item) => collapse(item.type, 80) },
+            {
+              cls: "channel",
+              label: "频道",
+              render: (item) =>
+                item.message?.channel || item.payload?.channel
+                  ? "# " + (item.message?.channel || item.payload?.channel)
+                  : "",
+            },
+            {
+              cls: "content",
+              label: "内容",
+              render: (item) =>
+                h(
+                  "span",
+                  { className: "row-actions" },
+                  h(
+                    "span",
+                    { className: "cut" },
+                    collapse(item.message?.text || item.payload?.text || item.description || ""),
+                  ),
+                  channelLink(item),
+                  threadLink(item),
+                ),
+            },
+            { cls: "time", label: "时间", render: (item) => time(item.createdAt) },
+          ]
+        case "watchers":
+          return [
+            { cls: "owner", label: "所有者", render: (item) => collapse(item.owner || "", 80) },
+            {
+              cls: "watch",
+              label: "监听器",
+              render: (item) => collapse(JSON.stringify(item.watch || item), 160),
+            },
+            { cls: "hash", label: "哈希", render: (item) => collapse(item.hash || "", 12) },
+          ]
+        case "schemas":
+          return [
+            { cls: "name", label: "名称", render: (item) => collapse(item.name || item.id || "") },
+            { cls: "version", label: "版本", render: (item) => String(item.version ?? "") },
+            { cls: "source", label: "来源", render: (item) => (item.builtIn ? "内置" : "自定义") },
+            { cls: "desc", label: "描述", render: (item) => collapse(item.description || "") },
+          ]
+        case "grants":
+          return [
+            { cls: "id", label: "ID", render: (item) => collapse(item.id || "") },
+            {
+              cls: "principals",
+              label: "主体",
+              render: (item) =>
+                collapse(
+                  arrayOf(item.principals)
+                    .map((person) => person.handle || person.kind || JSON.stringify(person))
+                    .join(" · "),
+                  160,
+                ),
+            },
+            { cls: "can", label: "权限", render: (item) => collapse(JSON.stringify(item.can || {}), 120) },
+          ]
+        case "me":
+          return [
+            { cls: "name", label: "名称", render: (item) => collapse(item.name || "") },
+            { cls: "handle", label: "句柄", render: (item) => (item.handle ? "@" + item.handle : "") },
+            { cls: "kind", label: "类型", render: (item) => (item.kind === "person" ? "用户" : "Agent") },
+            { cls: "actor", label: "主体", render: (item) => collapse(item.actor || item.principal || "") },
+          ]
+        default:
+          return [
+            {
+              cls: "source",
+              label: views[view] || "数据",
+              render: (item) => collapse(item.name || item.thread || item.id || JSON.stringify(item)),
+            },
+          ]
+      }
+    }
+
+    function RecordTable({ view, rows, go, open }) {
+      const [expanded, setExpanded] = useState("")
+      const columns = recordColumns(view, go, open)
+      const withDetail = view !== "channels"
+      return h(
+        "div",
+        { className: "table table-" + view },
+        h(
+          "div",
+          { className: "thead" },
+          columns.map((column) => h("span", { key: column.cls, className: "th col-" + column.cls }, column.label)),
+          withDetail && h("span", { className: "th col-more" }, "详情"),
+        ),
+        rows.map((item, index) => {
+          const key = String(item.cursor || item.thread || item.id || item.path || item.handle || index)
+          const isExpanded = expanded === key
+          const clickable = view === "channels"
+          return h(
+            Fragment,
+            { key },
+            h(
+              "div",
+              {
+                className: "trow" + (clickable ? " clickable" : ""),
+                ...(clickable
+                  ? {
+                      role: "button",
+                      tabIndex: 0,
+                      onClick: () => go({ view: "threads", channel: item.path }),
+                      onKeyDown: (event) => {
+                        if (event.key === "Enter" || event.key === " ") {
+                          event.preventDefault()
+                          go({ view: "threads", channel: item.path })
+                        }
+                      },
+                    }
+                  : {}),
+              },
+              columns.map((column) =>
+                h("span", { key: column.cls, className: "td col-" + column.cls }, column.render(item)),
+              ),
+              withDetail &&
+                h(
+                  "span",
+                  { className: "td col-more" },
+                  btn(
+                    {
+                      className: "link",
+                      onClick: (event) => {
+                        event.stopPropagation()
+                        setExpanded(isExpanded ? "" : key)
+                      },
+                    },
+                    isExpanded ? "收起" : "详情",
+                  ),
+                ),
+            ),
+            isExpanded && h("div", { className: "tdetail" }, h("pre", null, JSON.stringify(item, null, 2))),
+          )
+        }),
       )
     }
 
@@ -345,10 +770,7 @@ window.__ModuleLoader__.load({
       if (!data) return []
       if (q.view === 'me') return [data]
       const rows = data[q.view] || data.items || []
-      if (q.view === 'syncs') return data.sources || []
-      return q.view === 'threads' || (q.view === 'events' && q.kind !== 'history')
-        ? [...rows].reverse()
-        : rows
+      return q.view === 'events' && q.kind !== 'history' ? [...rows].reverse() : rows
     }
     function nextPage(data, q) {
       if (!data) return
@@ -360,7 +782,7 @@ window.__ModuleLoader__.load({
 
     function BoardPanel({ useTabInfo }) {
       const { tab } = useTabInfo()
-      const [query, setQuery] = useState({ view: 'threads' })
+      const [query, setQuery] = useState({ view: 'tasks' })
       const [pages, setPages] = useState([])
       const [thread, setThread] = useState('')
       const [search, setSearch] = useState('')
@@ -377,6 +799,7 @@ window.__ModuleLoader__.load({
       const key = JSON.stringify(thread ? { view: 'thread', id: thread } : query)
       const data = response.key === key ? response.data : null
       const rows = thread ? [] : rowsOf(data, query)
+      const activeSort = effectiveSort(view, query.sort)
       const next = !thread && nextPage(data, query)
 
       function go(q) {
@@ -401,6 +824,12 @@ window.__ModuleLoader__.load({
         }
         restore.current = 0
         scroll.current.scrollTop = 0
+      }
+      function changeSort(value) {
+        setPages([])
+        setQuery({ ...query, sort: value, cursor: '' })
+        restore.current = 0
+        if (scroll.current) scroll.current.scrollTop = 0
       }
       useEffect(() => {
         if (!thread && data && scroll.current) {
@@ -478,6 +907,18 @@ window.__ModuleLoader__.load({
         select(label, query[field] || opts[0][0], opts, (value) =>
           go({ ...query, cursor: '', [field]: value }),
         )
+      const sortOptions =
+        view === 'tasks'
+          ? [
+              ['status', '状态优先'],
+              ['status-desc', '状态倒序'],
+              ['time', '最新任务'],
+            ]
+          : [
+              ['time', '最新活动'],
+              ['status', '状态优先'],
+              ['status-desc', '状态倒序'],
+            ]
       const hasChannel = ['threads', 'tasks', 'events', 'schedules'].includes(view)
       const isExtra = !primary.includes(view)
       return h(
@@ -550,6 +991,8 @@ window.__ModuleLoader__.load({
                 ['read', '已读'],
                 ['snoozed', '已稍后提醒'],
               ]),
+            (view === 'threads' || view === 'tasks' || view === 'inbox') &&
+              filter('排序', 'sort', sortOptions),
           ),
         h(
           'div',
@@ -566,36 +1009,26 @@ window.__ModuleLoader__.load({
             h(
               'div',
               { className: 'empty' },
-              status ? '读取中…' : '正在连接 Board，首次使用可能需要从 GitHub 下载 vb…',
+              status ? '读取中…' : '正在读取 Board…',
             ),
           data &&
             thread &&
             h(
               Fragment,
               null,
-              h(Message, { message: data.message }),
-              data.replies.map((m) => h(Message, { key: m.id, message: m })),
-              data.schedules?.map((item) => h(Record, { view: 'schedules', key: item.id, item, go, open })),
+              h(ThreadTable, { messages: [data.message, ...(data.replies || [])] }),
+              data.schedules?.length > 0 &&
+                h(RecordTable, { view: 'schedules', rows: data.schedules, go, open }),
             ),
           data &&
             !thread &&
             h(
               Fragment,
               null,
-              !rows.length &&
-                view === 'threads' &&
-                !query.text &&
-                !channel &&
-                h(
-                  'div',
-                  { className: 'item' },
-                  h(
-                    'span',
-                    { className: 'dim' },
-                    '把下面的 API 地址交给使用 vb 的 Agent，收到第一条消息后这里会自动更新。',
-                  ),
-                  h('pre', null, status?.url || 'http://127.0.0.1:4100/api/board'),
-                ),
+              rows.length > 0 &&
+                (view === 'threads' || view === 'tasks' || view === 'inbox'
+                  ? h(MessageTable, { view, rows, open, sort: activeSort, onSort: changeSort })
+                  : h(RecordTable, { view, rows, go, open })),
               !rows.length &&
                 h(
                   'div',
@@ -611,15 +1044,6 @@ window.__ModuleLoader__.load({
                   (channel || query.text || query.state || query.kind) &&
                     btn({ onClick: () => go({ view }) }, '清除筛选'),
                 ),
-              rows.map((item, i) =>
-                h(Record, {
-                  key: item.cursor || item.thread || item.message?.id || item.id || item.path || i,
-                  view,
-                  item,
-                  go,
-                  open,
-                }),
-              ),
               (next || pages.length > 0) &&
                 h(
                   'div',
@@ -635,17 +1059,18 @@ window.__ModuleLoader__.load({
           null,
           h('span', {
             className: 'dot',
-            style: { color: failure ? '#cf7856' : data ? '#17a472' : '#9198a3' },
+            style: {
+              color: failure
+                ? 'var(--dsw-alias-state-error-primary, #cf7856)'
+                : data
+                  ? 'var(--dsw-alias-state-success-primary, #17a472)'
+                  : 'var(--dsw-alias-state-idle-primary, #9198a3)',
+            },
           }),
           h(
             'span',
-            { className: 'cut', title: status?.url },
-            failure
-              ? '连接异常'
-              : status
-                ? (status.managed ? '本机 Board' : new URL(status.url).host) +
-                  (status.profile ? ' · ' + status.profile : '')
-                : 'Board',
+            { className: 'cut', title: status?.native ? 'DSH 原生 Board' : undefined },
+            failure ? '连接异常' : status ? 'DSH Board' : 'Board',
           ),
           span('grow'),
           data && time(response.time),
@@ -658,11 +1083,23 @@ window.__ModuleLoader__.load({
     }
 
     function Logo() {
-      return h('span', { style: { color: '#4678ee', display: 'inline-flex' } }, icon('board', 20))
+      return h(
+        'span',
+        { style: { color: 'var(--dsw-alias-state-business-primary, #4678ee)', display: 'inline-flex' } },
+        icon('board', 20),
+      )
     }
     return {
       inject: ['slots', 'sidebarRightTabs', 'sidebarRight'],
       apply(ctx) {
+        ctx.effect(() => {
+          const tag = document.createElement('style')
+          tag.dataset.plugin = 'dsh-rs-board'
+          tag.dataset.pluginCss = 'dsh-rs-board/board.css'
+          tag.textContent = styles
+          document.head.appendChild(tag)
+          return () => tag.remove()
+        })
         ctx.effect(() =>
           ctx.sidebarRightTabs.register({
             id: 'dsh-rs-board',
@@ -673,7 +1110,7 @@ window.__ModuleLoader__.load({
                 id: 'board',
                 order: 15,
                 title: () => 'Board',
-                description: () => '消息、任务与频道',
+                description: () => 'DSH 会话、任务与消息',
                 icon: Logo,
               },
             ],
@@ -706,7 +1143,7 @@ window.__ModuleLoader__.load({
                     'aria-label': '打开 Board',
                     onClick: () => ctx.sidebarRight.openTab('rs-board'),
                   },
-                  icon('board', 17),
+                  icon('board', 16),
                   'Board',
                 ),
             ),
