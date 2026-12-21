@@ -89,6 +89,7 @@ window.__ModuleLoader__.load({
 .rsb .table-schedules {--cols:100px minmax(0,1fr) 112px 44px}
 .rsb .table-events {--cols:108px 96px minmax(0,1fr) 64px 44px}
 .rsb .table-watchers {--cols:minmax(0,1fr) minmax(0,1fr) 64px 44px}
+.rsb .table-syncs {--cols:minmax(0,1fr) 44px}
 .rsb .table-schemas {--cols:minmax(0,1fr) 48px 58px minmax(0,1fr) 44px}
 .rsb .table-grants {--cols:48px minmax(0,1fr) minmax(0,1fr) 44px}
 .rsb .table-me {--cols:minmax(0,1fr) minmax(0,1fr) 60px minmax(0,1fr) 44px}
@@ -161,6 +162,7 @@ window.__ModuleLoader__.load({
       schedules: '定时消息',
       events: '事件',
       watchers: '监听器',
+      syncs: '同步源',
       schemas: '数据结构',
       grants: '权限',
       me: '我的身份',
@@ -662,6 +664,14 @@ window.__ModuleLoader__.load({
             },
             { cls: "hash", label: "哈希", render: (item) => collapse(item.hash || "", 12) },
           ]
+        case "syncs":
+          return [
+            {
+              cls: "source",
+              label: "同步源",
+              render: (item) => collapse(item.key || item.platform || JSON.stringify(item)),
+            },
+          ]
         case "schemas":
           return [
             { cls: "name", label: "名称", render: (item) => collapse(item.name || item.id || "") },
@@ -770,6 +780,7 @@ window.__ModuleLoader__.load({
       if (!data) return []
       if (q.view === 'me') return [data]
       const rows = data[q.view] || data.items || []
+      if (q.view === 'syncs') return data.sources || []
       return q.view === 'events' && q.kind !== 'history' ? [...rows].reverse() : rows
     }
     function nextPage(data, q) {
@@ -1040,7 +1051,9 @@ window.__ModuleLoader__.load({
                       ? channel
                         ? '这个频道还没有消息'
                         : '这个板上还没有消息'
-                      : '暂无' + views[view],
+                      : view === 'syncs'
+                        ? '单机 DSH 原生 Board 没有外部同步源；旧 Board 的 syncs 数据未迁移'
+                        : '暂无' + views[view],
                   (channel || query.text || query.state || query.kind) &&
                     btn({ onClick: () => go({ view }) }, '清除筛选'),
                 ),

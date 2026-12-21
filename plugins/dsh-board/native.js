@@ -1048,6 +1048,8 @@ export function createBoardStore({
           const last = Math.max(1, Math.min(100, Number(query.last) || 100))
           return { events: rows.slice(-last), cursor: String(state.seq) }
         }
+        case 'syncs':
+          return { sources: [], syncs: [], managed: false }
         case 'schemas':
           return { schemas: array(collection('schemas')) }
         case 'watchers':
