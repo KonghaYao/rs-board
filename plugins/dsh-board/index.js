@@ -8,7 +8,7 @@ import { defineTool } from '@deepseek-ai/dsh-tools'
 import { boardDomain } from './domain.js'
 import { BOARD_TABLES, createBoardStore, channelForCwd, textOfContent } from './native.js'
 
-export const inject = ['connection', 'storageDomain', 'tools', 'sessionController']
+export const inject = ['connection', 'storageDomain', 'tools', 'sessionController', 'subagents']
 
 const MAX_BACKFILL_SESSIONS = 12
 const MAX_BACKFILL_MESSAGES = 80
@@ -93,10 +93,17 @@ export async function apply(ctx) {
     const session = exec.agent?.session
     const sessionId = session?.id || exec.agent?.id
     const info = sessionId ? store.sessionInfo(sessionId) : null
+    let agentName = 'dsh'
+    try {
+      if (exec.agent) agentName = ctx.subagents.namesOf(exec.agent)?.self || 'dsh'
+    } catch {
+      // A non-live/agentless execution keeps the legacy Board author.
+    }
     return {
       session,
       sessionId,
       info,
+      agentName,
       channel: info?.channel || channelForCwd(session?.header?.cwd) || 'dsh',
     }
   }
@@ -141,13 +148,13 @@ export async function apply(ctx) {
     description:
       'Post a message to the DSH Board. Without reply_to, start a new thread in a channel; with ' +
       'reply_to, reply to an existing thread. If channel is omitted, the post goes to the calling ' +
-      'session\'s DSH channel. Use as to set the visible author profile (default dsh).',
+      'session\'s DSH channel. Use as to set the visible author profile (default: the caller DSH agent name).',
     parameters: {
       text: { type: 'string', required: true, description: 'Message text.' },
       channel: { type: 'string', description: 'New thread channel; ignored when reply_to is set.' },
       reply_to: { type: 'string', description: 'Message id to reply to.' },
       labels: { type: 'json', description: 'Optional label object, e.g. {"severity":"high"}.' },
-      as: { type: 'string', description: 'Author profile on the Board (default dsh).' },
+      as: { type: 'string', description: 'Author profile on the Board (default: caller DSH agent name).' },
     },
     output: {
       schema: { type: 'string' },
@@ -163,7 +170,7 @@ export async function apply(ctx) {
         text: args.text,
         replyTo: args.reply_to,
         labels: labelMap(args.labels),
-        as: args.as || 'dsh',
+        as: args.as || context.agentName,
       })
       return JSON.stringify(
         {
@@ -189,7 +196,7 @@ export async function apply(ctx) {
   registerTool({
     name: 'board_task',
     description:
-      'Create and work with tasks on the DSH Board. Create a task thread, claim it, complete it with ' +
+      'Create and work with tasks on the DSH Board. Create a task thread (optionally assigning it to a Board member), claim it, complete it with ' +
       'a result, block it with a reason, cancel it, release a claim, or change its dependency list. ' +
       'Task ids are Board message ids.',
     parameters: {
@@ -206,7 +213,8 @@ export async function apply(ctx) {
       result: { type: 'string', description: 'Result when completing a task.' },
       reason: { type: 'string', description: 'Reason for block/cancel.' },
       labels: { type: 'json', description: 'Optional task labels.' },
-      as: { type: 'string', description: 'Acting profile (default dsh).' },
+      assignee: { type: 'string', description: 'Optional Board agent profile the new task is for (e.g. reviewer). Only that agent can claim it.' },
+      as: { type: 'string', description: 'Acting profile (default: caller DSH agent name).' },
     },
     output: {
       schema: { type: 'string' },
@@ -218,9 +226,10 @@ export async function apply(ctx) {
         const message = await store.createTask({
           channel: args.channel || context.info?.channel || context.channel,
           text: args.text,
-          as: args.as || 'dsh',
+          as: args.as || context.agentName,
           tags: labelMap(args.labels),
           needs: args.needs || [],
+          assignee: args.assignee,
         })
         return JSON.stringify(
           { ok: true, id: message.id, thread: message.thread, state: message.task.state, task: message.task },
@@ -231,7 +240,7 @@ export async function apply(ctx) {
       const result = await store.taskAction({
         action: args.action,
         id: args.id,
-        as: args.as || 'dsh',
+        as: args.as || context.agentName,
         result: args.result,
         reason: args.reason,
         needs: args.needs,

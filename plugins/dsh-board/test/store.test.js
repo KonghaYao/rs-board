@@ -50,7 +50,8 @@ test('posts, replies and board views stay consistent', async () => {
   assert.equal(store.read({ view: 'thread', id: root.id }).replies.length, 1)
   assert.equal(store.read({ view: 'channels' }).channels[0].path, 'general')
   assert.equal(store.read({ view: 'channels' }).channels[0].messages, 2)
-  assert.equal(store.read({ view: 'actors' }).actors.length, 3)
+  assert.equal(store.read({ view: 'actors' }).actors.length, 2)
+  assert.ok(store.read({ view: 'actors' }).actors.every((actor) => actor.kind === 'agent'))
   assert.equal(store.read({ view: 'events' }).events.length, 2)
   assert.equal(store.read({ view: 'me' }).name, 'tester')
   assert.equal(store.read({ view: 'status' }).native, true)
@@ -129,6 +130,28 @@ test('expired claims show as ready and can be reclaimed', async () => {
   assert.equal(reclaimed.task.state, 'claimed')
   assert.equal(reclaimed.task.claim.actor, 'local:user:tester+fixer')
   assert.ok(store.read({ view: 'events' }).events.some((event) => event.type === 'task.expired'))
+})
+
+test('assigned tasks include the assignee and only the assignee can claim', async () => {
+  const { store } = makeStore()
+  await store.init()
+  const assigned = await store.createTask({
+    channel: 'work',
+    text: 'assigned task',
+    as: 'qa',
+    assignee: 'reviewer',
+  })
+  assert.equal(assigned.task.for, 'local:user:tester+reviewer')
+  const actors = store.read({ view: 'actors' }).actors
+  assert.ok(actors.some((actor) => actor.handle === 'tester/reviewer'))
+  assert.ok(actors.every((actor) => actor.kind === 'agent'))
+  await assert.rejects(
+    store.taskAction({ action: 'claim', id: assigned.id, as: 'qa' }),
+    /任务已指派给 reviewer/,
+  )
+  const claimed = await store.taskAction({ action: 'claim', id: assigned.id, as: 'reviewer' })
+  assert.equal(claimed.task.state, 'claimed')
+  assert.equal(claimed.task.claim.actor, 'local:user:tester+reviewer')
 })
 
 test('session mirroring is deduplicated and follows title edits', async () => {

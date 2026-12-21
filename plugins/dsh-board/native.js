@@ -436,12 +436,22 @@ export function createBoardStore({
       }
     }
     add(me.actor, me.kind, me.handle, me.name, me.avatar)
+    const addAssigned = (id) => {
+      if (typeof id !== 'string' || !id.startsWith(`${me.principal}+`)) return
+      const profile = id.slice(me.principal.length + 1)
+      if (!profile) return
+      const context = actorFor(profile)
+      add(id, context.author.kind, context.author.handle, context.author.name, context.author.avatar, context.author.via)
+    }
     for (const [, message] of t.messages.entries()) {
       const author = message.author || {}
       const by = message.by || {}
       const id = by.actor || (author.kind === 'person' ? by.principal : null)
-      if (!id) continue
-      add(id, author.kind || 'agent', author.handle, author.name, author.avatar, author.via)
+      if (id) add(id, author.kind || 'agent', author.handle, author.name, author.avatar, author.via)
+      if (message.task) {
+        addAssigned(message.task.for)
+        addAssigned(message.task.claim?.actor)
+      }
     }
     return [...actors.values()].sort((a, b) =>
       (a.name || '').localeCompare(b.name || '', 'zh-CN') || (a.handle || '').localeCompare(b.handle || ''),
@@ -555,19 +565,21 @@ export function createBoardStore({
       })
     },
 
-    async createTask({ channel, text, as, tags, needs = [], notify = true, createdAt }) {
+    async createTask({ channel, text, as, tags, needs = [], assignee, notify = true, createdAt }) {
       return enqueue(async () => {
         const body = cleanText(text)
         if (!body.trim()) throw new Error('任务内容不能为空')
         const ch = cleanChannel(channel)
         if (!ch) throw new Error('任务频道不能为空')
         const context = actorFor(as)
+        const assigned = typeof assignee === 'string' ? assignee.trim() : ''
+        const assigneeContext = assigned ? actorFor(assigned) : null
         const id = nextMessageId()
         const task = {
           state: 'ready',
           owner: state.me.principal,
           by: context.by.actor,
-          for: null,
+          for: assigneeContext ? assigneeContext.by.actor : null,
           assignedBy: context.eventActor,
           needs: [...needs],
           needsBy: null,
@@ -624,6 +636,9 @@ export function createBoardStore({
         switch (action) {
           case 'claim': {
             if (task.state !== 'ready') throw new Error(`任务状态 ${task.state} 不能认领`)
+            if (task.for && task.for !== actorId) {
+              throw new Error(`任务已指派给 ${String(task.for).split('+').pop()}`)
+            }
             task.claim = { actor: actorId, until: ISO(currentMs() + LEASE_MS) }
             writeTaskState(message, task, 'claimed')
             await pushEvent('task.claimed', { by: task.claim }, context.eventActor, message)
@@ -969,7 +984,7 @@ export function createBoardStore({
           return { channels: page, next: offset + limit < rows.length ? String(offset + limit) : null }
         }
         case 'actors': {
-          const rows = actorList()
+          const rows = actorList().filter((actor) => actor.kind === 'agent')
           const offset = Math.max(0, Number(query.cursor) || 0)
           const page = rows.slice(offset, offset + limit)
           return { actors: page, next: offset + limit < rows.length ? String(offset + limit) : null }

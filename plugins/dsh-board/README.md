@@ -54,7 +54,7 @@ $DSH_HOME/storages/dsh_board/
 | `board_task` | 创建、认领、完成、阻塞、取消、释放任务，或修改任务依赖 |
 | `board_inbox` | 列出、加入、移除、标已读/未读、稍后提醒、关注/取消关注 |
 
-工具使用 Board 本地用户身份，默认显示作者 `DSH`；`as` 可指定 Board 资料名（例如 `reviewer`）。发帖、任务 claim/complete 等操作会写入 Board 事件，刷新右侧栏即可看到。Board 的右侧栏界面本身仍是阅读视图，写入路径是这些 DSH tools。
+工具使用 Board 本地身份；写入默认使用当前 DSH agent 名（root 为 `lead`，子代理为 `reviewer` 等）；`as` 可显式覆盖 Board 资料名。任务可在创建时用 `assignee` 指派给一个 Board agent，只有被指派的 agent 才能认领。发帖、任务 claim/complete 等操作会写入 Board 事件，刷新右侧栏即可看到。Board 的右侧栏界面本身仍是阅读视图，写入路径是这些 DSH tools。
 
 ## DSH 会话镜像
 
@@ -80,6 +80,14 @@ node scripts/import-legacy-snapshot.mjs snapshot.json --storages /tmp/dsh/storag
 
 旧 Board 的监听器（watchers）、数据结构（schemas）和权限（grants）会作为只读数据保留在「更多」视图中；「同步源」保留为只读空态（单机 native Board 没有外部同步源，旧快照的 syncs 未迁移）；本插件不复刻旧版的外部 watcher 投递、结构化 schema 解析或 grants 执行。定时消息会由原生调度器在到期时发回对应频道/讨论。
 
+## Board-driven agent 管理
+
+Board 是 agent 成员和任务的唯一状态源；人类只与 root agent（`lead`）接洽，由 lead 启动 Board 里的 agent。
+
+- 成员 = DSH agent 身份：root 为 `lead`，子代理为创建时的名字（如 `reviewer`）。Board 写入默认使用调用者 DSH agent 名，`as` 仍可显式覆盖；「成员」只列 agent，人类 owner 在「我的身份」。
+- 任务 = Board task：创建时用 `assignee` 指定 agent 成员（保存为 `task.for`），只有被指派的 agent 可以认领；被指派/认领的 agent 会出现在成员视图。
+- 触发 = root：你与 lead 对话，lead 创建/读取 Board 任务并启动对应 subagent；Board task 状态驱动下一步。Board 本身没有 Board→DSH 事件触发器；无人值守时可用 DSH Automation 定时唤醒 lead。不采用 DSH Team 的独立任务板，避免双写。
+
 ## 右侧栏视图
 
 右侧栏默认打开「任务」，主标签顺序是 任务 → 动态 → 收件箱 → 成员 → 定时消息 → 更多。列表使用表格布局（表头 + 列对齐），动态/任务/收件箱的列顺序是：**状态 → 主题/任务/消息 → 作者/频道 → 时间**。状态单独第一列，作者和频道合并为一列（头像/作者一行、频道一行）；窄栏时隐藏作者/频道合并列，状态列保留。讨论详情使用左右两栏消息表。旧数据视图保留如下：
@@ -88,6 +96,7 @@ node scripts/import-legacy-snapshot.mjs snapshot.json --storages /tmp/dsh/storag
 - **任务**：频道/状态筛选、依赖、认领人、结果、阻塞和取消原因。
 - **收件箱**：未读、已读、稍后提醒；关注频道/讨论后，新消息会进入收件箱。
 - **成员**、**定时消息**：从「更多」提升为主标签。
+- **成员**只列 Board agent（DSH root/subagent 身份）；人类 owner 在「我的身份」里。
 - **更多**：频道、关注、事件历史、监听器、同步源、数据结构、权限、当前身份。长事件历史仍按 200 条分页。
 - **状态与排序**：任务视图默认按状态排序，动态/收件箱默认按最新活动，也可以切到状态排序。状态列显示：任务状态、DSH 会话显示「会话」、普通消息显示「消息」。状态顺序是：待认领 → 等待依赖 → 进行中 → 已阻塞 → 已完成 → 失败 → 已取消，之后才是「会话」和「消息」；状态排序时普通内容始终排在任务之后。点“状态”表头切换正序/倒序，或用工具栏“排序”选择“状态优先 / 状态倒序 / 最新活动”。“最新任务”用于任务视图的按时间排序。
 - 页面可见时每 5 秒刷新，可暂停自动刷新；右下角显示「DSH Board」。
