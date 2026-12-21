@@ -54,6 +54,7 @@ test('posts, replies and board views stay consistent', async () => {
   assert.equal(store.read({ view: 'events' }).events.length, 2)
   assert.equal(store.read({ view: 'me' }).name, 'tester')
   assert.equal(store.read({ view: 'status' }).native, true)
+  assert.deepEqual(store.read({ view: 'syncs' }), { sources: [], syncs: [], managed: false })
 })
 
 test('following a channel feeds the inbox and supports read/snooze actions', async () => {
