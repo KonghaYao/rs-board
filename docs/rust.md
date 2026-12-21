@@ -139,6 +139,8 @@ if let Some(mut held) = worker.claim_ready_with("release", options).await? {
 
 进程重启前可以保存 `held.proof().clone()`，并通过 `resume_claim(proof, duration)` 续租恢复。`ClaimProof` 的序列化数据含私有令牌，应由宿主按板、账号和 profile 分开保管。任务的公开 `Claim` 只含认领者和截止时间。
 
+失败后调用 `reopen_task(id)`。解除阻塞用 `unblock_task(id)`。Review 要求修改已完成的工作时，调用 `revise_task(id, reviewed_epoch, reason)`，传入受审版本的认领序号。读取 `Task.retry_reason` 和 `Task.revision_reason` 获取重试原因与审查意见。依赖处理见[派工和恢复](mcp.md#审查与重试)。
+
 ## 读取事件
 
 批量读取用 `events(after, wait)`。每页处理完都保存该页返回的 `cursor`，包括没有可见事件的页。持续订阅时添加 `futures-util = "0.3"`，按最后一条处理成功的事件游标恢复。

@@ -114,13 +114,29 @@ pub(super) fn list(s: &State, r: &Request) -> Result<Value> {
         name => Wanted::Exact(name.parse().map_err(bad)?),
     };
     let labels = label_filters(r)?;
+    let overview = match r.q("overview") {
+        None | Some("0" | "false") => false,
+        Some("1" | "true") => true,
+        _ => return Err(bad("overview must be true or false")),
+    };
+    let mut counts = std::collections::BTreeMap::from([
+        ("total", 0_u64),
+        ("waiting", 0),
+        ("ready", 0),
+        ("claimed", 0),
+        ("blocked", 0),
+        ("completed", 0),
+        ("failed", 0),
+        ("canceled", 0),
+    ]);
+    let mut attention = Vec::new();
     let mut roots: Vec<_> = s
         .messages
         .iter()
         .filter_map(|(id, m)| {
             let n = index(id)?;
             let task = m.task.as_ref()?;
-            if n <= after
+            if (!overview && n <= after)
                 || m.deleted
                 || r.q("channel").is_some_and(|c| !in_channel(c, &m.channel))
                 || !allowed(s, r, &m.channel, "read")
@@ -132,6 +148,24 @@ pub(super) fn list(s: &State, r: &Request) -> Result<Value> {
             } else {
                 task.state
             };
+            if overview {
+                *counts.entry("total").or_default() += 1;
+                *counts.entry(state.as_str()).or_default() += 1;
+                let rank = match state {
+                    TaskState::Failed => 3,
+                    TaskState::Blocked => 2,
+                    TaskState::Claimed => 1,
+                    _ => 0,
+                };
+                if rank != 0 {
+                    attention.push((rank, m.version, n, id.as_str()));
+                    attention.sort_unstable_by(|a, b| b.cmp(a));
+                    attention.truncate(6);
+                }
+                if n <= after {
+                    return None;
+                }
+            }
             let fits = match wanted {
                 Wanted::All => true,
                 Wanted::Open => state.is_open(),
@@ -169,5 +203,26 @@ pub(super) fn list(s: &State, r: &Request) -> Result<Value> {
         tasks.sort_by(|a, b| activity(a).cmp(activity(b)));
         tasks.drain(..tasks.len().saturating_sub(limit));
     }
-    Ok(json!({"tasks":tasks,"cursor":cursor.to_string()}))
+    let mut page = json!({"tasks":tasks,"cursor":cursor.to_string()});
+    if overview {
+        page["counts"] = json!(counts);
+        let mut replies: HashMap<_, u64> = attention.iter().map(|&(_, _, _, id)| (id, 0)).collect();
+        for m in s.messages.values().filter(|m| !m.deleted) {
+            if let Some(n) = m.re.as_deref().and_then(|id| replies.get_mut(id)) {
+                *n += 1;
+            }
+        }
+        page["attention"] = Value::Array(
+            attention
+                .into_iter()
+                .map(|(_, _, _, id)| {
+                    let m = &s.messages[id];
+                    let mut view = crate::activity::preview(m);
+                    view["task"] = json!(m.task);
+                    json!({"message": view, "replies":replies[id]})
+                })
+                .collect(),
+        );
+    }
+    Ok(page)
 }

@@ -32,6 +32,8 @@ wire_kind!(EventKind {
     TaskUnblocked => "task.unblocked",
     TaskCanceled => "task.canceled",
     TaskReopened => "task.reopened",
+    TaskRevised => "task.revised",
+    TaskInvalidated => "task.invalidated",
 });
 impl EventKind {
     pub fn is_task(&self) -> bool {

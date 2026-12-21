@@ -76,6 +76,11 @@ pub struct Task {
     pub blocked: Option<Hold>,
     pub result: Option<String>,
     pub reason: Option<String>,
+    /// Outstanding feedback for this task, retained across failed attempts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revision_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_reason: Option<String>,
     #[serde(flatten)]
     pub rest: Map<String, Value>,
 }

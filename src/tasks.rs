@@ -643,6 +643,13 @@ impl Client {
         self.change_task(id, "reopen", json!({})).await
     }
 
+    /// Request a new attempt on this same task after reviewing a completed epoch.
+    /// Stale epochs cannot invalidate a newer completion.
+    pub async fn revise_task(&self, id: &str, epoch: u64, reason: &str) -> Result<Message> {
+        self.change_task(id, "revise", json!({"epoch":epoch,"reason":reason}))
+            .await
+    }
+
     /// Cancel an unfinished task and end any claim.
     pub async fn cancel_task(&self, id: &str, reason: &str) -> Result<Message> {
         self.change_task(id, "cancel", json!({"reason":reason}))

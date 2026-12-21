@@ -1057,3 +1057,223 @@ fn a_stale_timer_cannot_expire_a_newer_epoch() {
         TaskState::Completed
     );
 }
+
+fn downstream(s: &mut State, kind: &str, deps: &[&str]) -> String {
+    let row = json!({"channel":"work","text":kind,"needs":deps,"labels":{"kind":kind}});
+    call(s, "/tasks", row).unwrap()["task"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+#[test]
+fn revise_invalidates_diamond_once_and_holds_completed_side_effects() {
+    let mut s = State::default();
+    let a = task(&mut s, "code");
+    complete(&mut s, &a);
+    let b = downstream(&mut s, "review", &[&a]);
+    let c = downstream(&mut s, "verification", &[&a]);
+    complete(&mut s, &b);
+    complete(&mut s, &c);
+    let d = downstream(&mut s, "deploy", &[&b, &c]);
+    complete(&mut s, &d);
+    let e = downstream(&mut s, "check", &[&d]);
+    let revise = json!({"epoch":1,"reason":"bug 91"});
+    let before = s.seq;
+    act(&mut s, &a, "revise", revise.clone()).unwrap();
+    act(&mut s, &a, "revise", revise.clone()).unwrap();
+    assert_eq!(before + 5, s.seq);
+    assert_eq!(state(&s, &a), "ready");
+    for id in [&b, &c, &e] {
+        assert_eq!(state(&s, id), "waiting");
+        error(act(&mut s, id, "claim", json!({})), "task_waiting");
+    }
+    assert_eq!(state(&s, &d), "blocked");
+    assert_eq!(
+        s.messages[&d]
+            .task
+            .as_ref()
+            .unwrap()
+            .blocked
+            .as_ref()
+            .unwrap()
+            .kind
+            .as_deref(),
+        Some("revalidation")
+    );
+    complete(&mut s, &a);
+    error(act(&mut s, &a, "revise", revise), "stale_epoch");
+    for id in [&b, &c] {
+        assert_eq!(state(&s, id), "ready");
+        complete(&mut s, id);
+    }
+    assert_eq!(state(&s, &d), "blocked");
+    act(&mut s, &d, "unblock", json!({})).unwrap();
+    complete(&mut s, &d);
+    assert_eq!(state(&s, &e), "ready");
+}
+
+#[test]
+fn revise_fails_atomically_on_transitive_claim_and_expires_stale_lease() {
+    let mut s = State::default();
+    let a = task(&mut s, "build");
+    complete(&mut s, &a);
+    let b = downstream(&mut s, "review", &[&a]);
+    complete(&mut s, &b);
+    let c = downstream(&mut s, "verification", &[&b]);
+    let proof = claim(&mut s, &c);
+    let revision = json!({"epoch":1,"reason":"fix"});
+    let before = s.seq;
+    error(act(&mut s, &a, "revise", revision.clone()), "task_claimed");
+    assert_eq!(s.seq, before);
+    assert_eq!(state(&s, &a), "completed");
+    assert_eq!(state(&s, &b), "completed");
+    assert_eq!(state(&s, &c), "claimed");
+    s.extra.tasks.leases.get_mut(&c).unwrap().until = 0;
+    act(&mut s, &a, "revise", revision).unwrap();
+    assert_eq!(state(&s, &c), "waiting");
+    error(act(&mut s, &c, "complete", proof), "claim_lost");
+    assert!(!s.extra.tasks.leases.contains_key(&c));
+}
+
+#[test]
+fn a_failed_review_stays_failed_and_reopening_it_must_check_upstream_again() {
+    let mut s = State::default();
+    let a = task(&mut s, "build");
+    complete(&mut s, &a);
+    let b = downstream(&mut s, "review", &[&a]);
+    let mut proof = claim(&mut s, &b);
+    proof["reason"] = json!("wrong output");
+    act(&mut s, &b, "fail", proof).unwrap();
+    act(
+        &mut s,
+        &a,
+        "revise",
+        json!({"epoch":1,"reason":"wrong output"}),
+    )
+    .unwrap();
+    assert_eq!(state(&s, &b), "failed");
+    act(&mut s, &b, "reopen", json!({})).unwrap();
+    assert_eq!(state(&s, &b), "waiting");
+    complete(&mut s, &a);
+    let grant = act(&mut s, &b, "claim", json!({})).unwrap();
+    assert_eq!(grant["task"]["task"]["retryReason"], "wrong output");
+}
+
+#[test]
+fn hidden_dependent_blocks_revision_without_disclosing_its_details() {
+    let mut s = State::default();
+    let a = task(&mut s, "build");
+    complete(&mut s, &a);
+    call(
+        &mut s,
+        "/tasks",
+        json!({"channel":"secret","text":"classified","needs":[a]}),
+    )
+    .unwrap();
+    let mut revise = post(
+        &format!("/tasks/{a}/revise"),
+        json!({"epoch":1,"reason":"fix"}),
+    );
+    revise.headers["x-board-can"] = json!("work=read,post,label");
+    let before = s.seq;
+    let err = handle(&mut s, &revise).unwrap_err();
+    assert_eq!(err.code, "revision_conflict");
+    assert!(!err.to_string().contains("secret"));
+    assert_eq!(s.seq, before);
+    for q in ["/tasks?overview=true", "/tasks/activity?channel=secret"] {
+        let mut r = Request::new("GET", q).as_user(ADA, None);
+        r.headers = revise.headers.clone();
+        let page = handle(&mut s, &r).unwrap();
+        assert!(!page.to_string().contains("classified"));
+        if q.starts_with("/tasks?") {
+            assert_eq!(page["counts"]["total"], 1);
+        } else {
+            assert_eq!(page["events"], json!([]));
+        }
+    }
+}
+
+#[test]
+fn deleted_completions_and_relabeled_side_effects_cannot_enable_unchecked_reruns() {
+    let mut s = State::default();
+    let a = task(&mut s, "build");
+    complete(&mut s, &a);
+    let b = downstream(&mut s, "review", &[&a]);
+    complete(&mut s, &b);
+    let c = downstream(&mut s, "check", &[&b]);
+    let d = downstream(&mut s, "publish", &[&a]);
+    complete(&mut s, &d);
+    board_messages::handle(&mut s, &post(&format!("/messages/{b}/delete"), json!({}))).unwrap();
+    board_messages::handle(
+        &mut s,
+        &post(
+            &format!("/messages/{d}/labels"),
+            json!({"set":{"kind":"review"}}),
+        ),
+    )
+    .unwrap();
+    act(&mut s, &a, "revise", json!({"epoch":1,"reason":"review"})).unwrap();
+    complete(&mut s, &a);
+    assert!(s.messages[&b].deleted);
+    assert_eq!(
+        s.messages[&b].task.as_ref().unwrap().state,
+        TaskState::Canceled
+    );
+    assert_eq!(state(&s, &c), "waiting");
+    assert_eq!(state(&s, &d), "blocked");
+    act(&mut s, &d, "unblock", json!({})).unwrap();
+    let held = act(&mut s, &d, "claim", json!({})).unwrap();
+    assert!(
+        held["task"]["task"]["retryReason"]
+            .as_str()
+            .unwrap()
+            .contains("side effects")
+    );
+}
+
+#[test]
+fn a_retry_during_revision_keeps_both_feedback_and_latest_failure() {
+    let mut s = State::default();
+    let a = task(&mut s, "build");
+    complete(&mut s, &a);
+    let before = s.seq;
+    for body in [
+        json!({"epoch":1}),
+        json!({"reason":"fix"}),
+        json!({"epoch":1,"reason":"  "}),
+        json!({"epoch":1,"reason":"🗒".repeat(501)}),
+    ] {
+        error(act(&mut s, &a, "revise", body), "invalid_request");
+    }
+    let mut wrong_owner = post(
+        &format!("/tasks/{a}/revise"),
+        json!({"epoch":1,"reason":"fix"}),
+    )
+    .as_user(BO, None);
+    wrong_owner.headers["x-board-can"] = json!("work=read,post,label");
+    error(handle(&mut s, &wrong_owner), "task_not_owned");
+    assert_eq!(s.seq, before);
+    act(&mut s, &a, "revise", json!({"epoch":1,"reason":"fix"})).unwrap();
+    let mut proof = claim(&mut s, &a);
+    proof["reason"] = json!("disk full");
+    act(&mut s, &a, "fail", proof).unwrap();
+    act(&mut s, &a, "reopen", json!({})).unwrap();
+    let grant = act(&mut s, &a, "claim", json!({})).unwrap();
+    assert_eq!(grant["task"]["task"]["revisionReason"], "fix");
+    assert_eq!(grant["task"]["task"]["retryReason"], "disk full");
+    assert_eq!(grant["task"]["task"]["epoch"], 3);
+}
+
+#[test]
+fn overview_includes_expired_claims_as_ready_without_exposing_tokens() {
+    let mut s = State::default();
+    let id = task(&mut s, "expired");
+    let proof = claim(&mut s, &id);
+    s.extra.tasks.leases.get_mut(&id).unwrap().until = 0;
+    let page = list(&mut s, "state=claimed&overview=true");
+    assert_eq!(page["counts"]["ready"], 1);
+    assert_eq!(page["counts"]["claimed"], 0);
+    assert_eq!(page["attention"], json!([]));
+    assert!(!page.to_string().contains(proof["token"].as_str().unwrap()));
+}

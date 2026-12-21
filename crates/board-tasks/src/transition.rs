@@ -15,7 +15,9 @@ pub(super) enum Transition {
     Failed(String),
     Blocked(Hold),
     Unblocked,
-    Reopened,
+    Reopened { ready: bool },
+    Revised(String),
+    Invalidated { hold: bool },
     Assigned(Option<String>),
     NeedsChanged(Vec<String>),
     Canceled(String),
@@ -73,6 +75,8 @@ pub(super) fn change(s: &mut State, id: &str, transition: Transition, actor: Opt
         Transition::Completed(result) => {
             t.state = TaskState::Completed;
             t.result = result;
+            t.revision_reason = None;
+            t.retry_reason = None;
             (
                 EventKind::TaskCompleted,
                 json!({"epoch":t.epoch,"result":t.result}),
@@ -94,13 +98,50 @@ pub(super) fn change(s: &mut State, id: &str, transition: Transition, actor: Opt
         }
         Transition::Unblocked => {
             t.state = initial_state(&t.needs);
-            t.blocked = None;
-            (EventKind::TaskUnblocked, json!({}))
+            t.retry_reason = t.blocked.take().map(|hold| hold.reason);
+            (EventKind::TaskUnblocked, json!({"reason":t.retry_reason}))
         }
-        Transition::Reopened => {
+        Transition::Reopened { ready } => {
+            t.state = if ready {
+                TaskState::Ready
+            } else {
+                TaskState::Waiting
+            };
+            t.retry_reason = t.reason.take();
+            (EventKind::TaskReopened, json!({"reason":t.retry_reason}))
+        }
+        Transition::Revised(reason) => {
             t.state = TaskState::Ready;
-            t.reason = None;
-            (EventKind::TaskReopened, json!({}))
+            t.revision_reason = Some(reason);
+            (
+                EventKind::TaskRevised,
+                json!({"epoch":t.epoch,"reason":t.revision_reason,"previousResult":t.result.take()}),
+            )
+        }
+        Transition::Invalidated { hold } => {
+            // Do not disclose the prerequisite's text or feedback in another channel.
+            let reason = "A prerequisite was sent back for revision. Revalidate the updated work.";
+            if m.deleted {
+                // Deleted completions can still be prerequisites. Invalidate
+                // them without ever putting a tombstone back on the queue.
+                t.state = TaskState::Canceled;
+                t.reason = Some("deleted".into());
+            } else if hold {
+                t.state = TaskState::Blocked;
+                t.blocked = Some(Hold {
+                    kind: Some("revalidation".into()),
+                    reason: "A prerequisite changed. Check for side effects before retrying."
+                        .into(),
+                    ..Default::default()
+                });
+            } else {
+                t.state = TaskState::Waiting;
+            }
+            t.revision_reason.get_or_insert_with(|| reason.into());
+            (
+                EventKind::TaskInvalidated,
+                json!({"epoch":t.epoch,"reason":reason,"previousResult":t.result.take()}),
+            )
         }
         Transition::Assigned(assignee) => {
             t.assignee = assignee;

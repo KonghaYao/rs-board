@@ -1048,6 +1048,16 @@
               "minimum": 1,
               "maximum": 500
             },
+            "overview": {
+              "type": "string",
+              "enum": [
+                "0",
+                "1",
+                "true",
+                "false"
+              ],
+              "description": "Return counts and up to six attention items across the readable channel, independent of filters and pagination."
+            },
             "latest": {
               "type": "string",
               "enum": [
@@ -1143,6 +1153,38 @@
               }
             }
           }
+        }
+      }
+    },
+    "/tasks/activity": {
+      "get": {
+        "operationId": "taskActivity",
+        "description": "Read recent channel or thread events newest first. Use older as the next exclusive before cursor.",
+        "x-query-schema": {
+          "$schema": "https://json-schema.org/draft/2020-12/schema",
+          "type": "object",
+          "properties": {
+            "channel": {
+              "type": "string",
+              "minLength": 1
+            },
+            "id": {
+              "type": "string",
+              "pattern": "^[1-9][0-9]{0,15}$"
+            },
+            "before": {
+              "type": "string",
+              "pattern": "^(0|[1-9][0-9]{0,15})$"
+            },
+            "limit": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100
+            }
+          },
+          "required": [
+            "channel"
+          ]
         }
       }
     },
@@ -1537,6 +1579,38 @@
     "/tasks/{id}/reopen": {
       "post": {
         "operationId": "reopenTask"
+      }
+    },
+    "/tasks/{id}/revise": {
+      "post": {
+        "operationId": "reviseTask",
+        "description": "Send a completed epoch back for revision and atomically invalidate downstream evidence.",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$schema": "https://json-schema.org/draft/2020-12/schema",
+                "type": "object",
+                "properties": {
+                  "reason": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 1000
+                  },
+                  "epoch": {
+                    "type": "integer",
+                    "exclusiveMinimum": 0,
+                    "maximum": 9007199254740991
+                  }
+                },
+                "required": [
+                  "reason",
+                  "epoch"
+                ]
+              }
+            }
+          }
+        }
       }
     },
     "/tasks/{id}/assign": {

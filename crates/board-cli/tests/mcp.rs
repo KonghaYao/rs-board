@@ -83,7 +83,7 @@ async fn native_mcp_two_processes_resume_and_fence() {
     a.send(json!({"jsonrpc":"2.0","id":6,"method":"tools/list"}))
         .await;
     let tools = a.recv(6).await;
-    assert_eq!(tools["tools"].as_array().unwrap().len(), 18);
+    assert_eq!(tools["tools"].as_array().unwrap().len(), 19);
     let task = a
         .call(
             "task_create",
@@ -149,4 +149,92 @@ async fn wait_is_multiplexed_and_observes_foreign_writes() {
     .await;
     a.close().await;
     b.close().await;
+}
+
+#[tokio::test]
+async fn retries_and_review_survive_cold_starts_on_one_sqlite_thread() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut a = Peer::start(dir.path()).await;
+    let task = a
+        .call(
+            "task_create",
+            json!({"channel":"work","text":"fix","assignee":"peri"}),
+        )
+        .await;
+    let id = &task["task"]["id"];
+    let first = a.call("task_claim", json!({"id":id})).await;
+    a.call(
+        "task_fail",
+        json!({"proof":first["proof"],"reason":"broken test"}),
+    )
+    .await;
+    a.close().await;
+
+    let mut b = Peer::start(dir.path()).await;
+    b.call("task_update", json!({"id":id,"action":"reopen"}))
+        .await;
+    let second = b.call("task_claim_ready", json!({"channel":"work"})).await;
+    assert_eq!(second["task"]["id"], *id);
+    assert_eq!(second["task"]["task"]["retryReason"], "broken test");
+    assert_eq!(second["task"]["task"]["epoch"], 2);
+    b.call(
+        "task_complete",
+        json!({"proof":second["proof"],"result":"artifact-v2"}),
+    )
+    .await;
+    b.call("reply", json!({"re":id,"text":"review report"}))
+        .await;
+    let revise = json!({"id":id,"action":"revise","epoch":2,"reason":"missing migration"});
+    b.call("task_update", revise.clone()).await;
+    b.close().await;
+
+    let mut c = Peer::start(dir.path()).await;
+    let third = c.call("task_claim_ready", json!({"channel":"work"})).await;
+    assert_eq!(third["task"]["id"], *id);
+    let task = &third["task"]["task"];
+    assert_eq!(task["revisionReason"], "missing migration");
+    assert_eq!(task["epoch"], 3);
+    assert!(task["retryReason"].is_null() && task["result"].is_null());
+    c.request(3, "task_update", revise.clone()).await;
+    assert_eq!(c.recv(3).await["isError"], true);
+    c.request(
+        4,
+        "task_complete",
+        json!({"proof":second["proof"],"result":"stale"}),
+    )
+    .await;
+    assert_eq!(c.recv(4).await["isError"], true);
+    let done = c
+        .call(
+            "task_complete",
+            json!({"proof":third["proof"],"result":"artifact-v3"}),
+        )
+        .await;
+    assert!(done["task"]["task"]["revisionReason"].is_null());
+    c.request(5, "task_update", revise).await;
+    assert_eq!(c.recv(5).await["isError"], true);
+    let history = c
+        .call("activity", json!({"channel":"work","id":id,"limit":3}))
+        .await;
+    let events = &history["events"];
+    assert_eq!(events[0]["payload"]["result"], "artifact-v3");
+    assert_eq!(events[2]["type"], "task.revised");
+    assert_eq!(events[2]["payload"]["reason"], "missing migration");
+    assert_eq!(events[2]["payload"]["previousResult"], "artifact-v2");
+    let older = c
+        .call(
+            "activity",
+            json!({"channel":"work","id":id,"before":history["older"]}),
+        )
+        .await;
+    assert_eq!(older["events"][0]["message"]["text"], "review report");
+    assert_eq!(older["events"][0]["payload"]["thread"], *id);
+    assert_ne!(older["events"][0]["payload"]["id"], *id);
+    assert_eq!(older["events"][1]["payload"]["result"], "artifact-v2");
+    assert!(older["older"].is_null());
+    for page in [older, history] {
+        assert!(!page.to_string().contains("\"token\""));
+        assert!(!page.to_string().contains("\"proof\""));
+    }
+    c.close().await;
 }

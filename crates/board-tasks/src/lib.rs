@@ -1,9 +1,11 @@
 //! A task is a thread root with state, updated in the same store transaction as its events.
 //! The public task never contains a credential. Only the active lease table holds a digest.
+mod activity;
 mod batch;
 mod create;
 mod leases;
 mod query;
+mod revision;
 mod transition;
 use transition::{Transition, change};
 
@@ -306,6 +308,7 @@ enum Action {
     Block,
     Unblock,
     Reopen,
+    Revise,
     Assign,
     Needs,
     Cancel,
@@ -322,6 +325,7 @@ impl Action {
             "block" => Self::Block,
             "unblock" => Self::Unblock,
             "reopen" => Self::Reopen,
+            "revise" => Self::Revise,
             "assign" => Self::Assign,
             "needs" => Self::Needs,
             "cancel" => Self::Cancel,
@@ -341,6 +345,7 @@ fn update(s: &mut State, r: &Request, id: &str, action: Action) -> Result<Value>
         ));
     }
     match action {
+        Action::Revise => owns(s, r, root, t)?,
         Action::Claim => require(s, r, &root.channel, "label")?,
         Action::Renew | Action::Release | Action::Complete | Action::Fail => {
             leases::fenced(s, id, t, b)?
@@ -413,7 +418,10 @@ fn update(s: &mut State, r: &Request, id: &str, action: Action) -> Result<Value>
             }))
         }
         Action::Unblock => (state == TaskState::Blocked).then_some(Transition::Unblocked),
-        Action::Reopen => (state == TaskState::Failed).then_some(Transition::Reopened),
+        Action::Revise => return revision::revise(s, r, id),
+        Action::Reopen => (state == TaskState::Failed).then(|| Transition::Reopened {
+            ready: completed(s, &t.needs),
+        }),
         Action::Assign => {
             let actor = b
                 .get("for")
@@ -480,6 +488,7 @@ pub fn handle(s: &mut State, r: &Request) -> Result<Value> {
     let parts: Vec<&str> = r.path.trim_matches('/').split('/').collect();
     match (r.method.as_str(), parts.as_slice()) {
         ("GET", ["tasks"]) => query::list(s, r),
+        ("GET", ["tasks", "activity"]) => activity::list(s, r),
         ("POST", ["tasks"]) => create::one(s, r),
         ("POST", ["tasks", "batch"]) => create::batch(s, r),
         ("GET", ["tasks", "batch", id]) => create::landed(s, r, id, r.q("request")),
