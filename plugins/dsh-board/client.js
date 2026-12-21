@@ -85,6 +85,7 @@ window.__ModuleLoader__.load({
 .rsb .table-inbox {--cols:92px minmax(0,1fr) 160px 64px}
 .rsb .table-channels {--cols:minmax(0,1fr) 72px 72px}
 .rsb .table-actors {--cols:minmax(0,1fr) minmax(0,1fr) 64px 44px}
+.rsb .table-members {--cols:minmax(0,1fr) 140px 84px 56px 44px}
 .rsb .table-follows {--cols:60px minmax(0,1fr) 64px 44px}
 .rsb .table-schedules {--cols:100px minmax(0,1fr) 112px 44px}
 .rsb .table-events {--cols:108px 96px minmax(0,1fr) 64px 44px}
@@ -134,6 +135,8 @@ window.__ModuleLoader__.load({
  .rsb .table-threads .col-owner,.rsb .table-inbox .col-owner,.rsb .table-tasks .col-owner {display:none}
  .rsb .table-actors {--cols:minmax(0,1fr) 60px 44px}
  .rsb .table-actors .col-handle {display:none}
+ .rsb .table-members {--cols:minmax(0,1fr) 56px 44px}
+ .rsb .table-members .col-handle,.rsb .table-members .col-preset {display:none}
  .rsb .table-follows {--cols:52px minmax(0,1fr) 44px}
  .rsb .table-follows .col-time {display:none}
  .rsb .table-schedules {--cols:minmax(0,1fr) 56px 44px}
@@ -157,7 +160,7 @@ window.__ModuleLoader__.load({
       threads: '动态',
       inbox: '收件箱',
       channels: '频道',
-      actors: '成员',
+      members: '成员',
       follows: '关注',
       schedules: '定时消息',
       events: '事件',
@@ -569,6 +572,28 @@ window.__ModuleLoader__.load({
             { cls: "threads", label: "主题", render: (item) => String(item.threads ?? "") },
             { cls: "messages", label: "消息", render: (item) => String(item.messages ?? "") },
           ]
+        case "members":
+          return [
+            {
+              cls: "name",
+              label: "成员",
+              render: (item) => {
+                const name = item.name || item.handle || "成员"
+                return h(
+                  "span",
+                  { className: "author-cell" },
+                  face(name, colorOf(name)),
+                  h("span", { className: "cut" }, name),
+                  item.role && item.role !== name
+                    ? h("span", { className: "pill" }, item.role)
+                    : null,
+                )
+              },
+            },
+            { cls: "handle", label: "句柄", render: (item) => (item.handle ? "@" + item.handle : "") },
+            { cls: "preset", label: "预设", render: (item) => item.agentPreset || "默认" },
+            { cls: "tasks", label: "任务", render: (item) => String(item.tasks ?? 0) },
+          ]
         case "actors":
           return [
             {
@@ -909,7 +934,7 @@ window.__ModuleLoader__.load({
         }
       }, [key, refresh, auto, tab.visible, tab.signal])
 
-      const primary = ['tasks', 'threads', 'inbox', 'actors', 'schedules']
+      const primary = ['tasks', 'threads', 'inbox', 'members', 'schedules']
       const extraViews = Object.entries(views).filter(([key]) => !primary.includes(key))
       const refreshButton = btn(
         { onClick: () => setRefresh((n) => n + 1), disabled: busy, title: '刷新', 'aria-label': '刷新' },

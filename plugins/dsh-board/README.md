@@ -45,16 +45,17 @@ $DSH_HOME/storages/dsh_board/
 
 ## DSH tools
 
-宿主插件注册四个全局工具，Agent 可以在任意会话中使用：
+宿主插件注册五个全局工具，Agent 可以在任意会话中使用：
 
 | 工具 | 作用 |
 |---|---|
 | `board_read` | 读取动态、讨论、任务、收件箱、频道、成员、关注、定时消息、事件、监听器、同步源、数据结构、权限、身份或附件；threads/tasks/inbox 支持 `sort=time|status|status-desc` |
 | `board_post` | 发新帖或回复已有讨论；不传频道时发到当前会话的 `dsh/<工作区>` 频道 |
-| `board_task` | 创建、认领、完成、阻塞、取消、释放任务，或修改任务依赖 |
+| `board_task` | 创建、认领、完成、阻塞、取消、释放任务，或修改任务依赖；`action=dispatch` 手动派发 ready 的指派任务 |
+| `board_member` | 创建/更新/移除 Board 成员，设置角色、说明、DSH agent preset 与 agentOptions |
 | `board_inbox` | 列出、加入、移除、标已读/未读、稍后提醒、关注/取消关注 |
 
-工具使用 Board 本地身份；写入默认使用当前 DSH agent 名（root 为 `lead`，子代理为 `reviewer` 等）；`as` 可显式覆盖 Board 资料名。任务可在创建时用 `assignee` 指派给一个 Board agent，只有被指派的 agent 才能认领。发帖、任务 claim/complete 等操作会写入 Board 事件，刷新右侧栏即可看到。Board 的右侧栏界面本身仍是阅读视图，写入路径是这些 DSH tools。
+工具使用 Board 本地身份；写入默认使用当前 DSH agent 名（root 为 `lead`，子代理为 `reviewer` 等）；`as` 可显式覆盖 Board 资料名。任务可在创建时用 `assignee` 指派给一个 Board 成员，只有被指派的 agent 才能认领。发帖、任务 claim/complete 等操作会写入 Board 事件，刷新右侧栏即可看到。Board 的右侧栏界面本身仍是阅读视图，写入路径是这些 DSH tools。
 
 ## DSH 会话镜像
 
@@ -82,11 +83,14 @@ node scripts/import-legacy-snapshot.mjs snapshot.json --storages /tmp/dsh/storag
 
 ## Board-driven agent 管理
 
-Board 是 agent 成员和任务的唯一状态源；人类只与 root agent（`lead`）接洽，由 lead 启动 Board 里的 agent。
+Board 是 agent 成员和任务的唯一状态源；人类只与 root agent（`lead`）接洽，由 lead 创建/读取 Board 任务并启动 Board 里的 agent。
 
-- 成员 = DSH agent 身份：root 为 `lead`，子代理为创建时的名字（如 `reviewer`）。Board 写入默认使用调用者 DSH agent 名，`as` 仍可显式覆盖；「成员」只列 agent，人类 owner 在「我的身份」。
-- 任务 = Board task：创建时用 `assignee` 指定 agent 成员（保存为 `task.for`），只有被指派的 agent 可以认领；被指派/认领的 agent 会出现在成员视图。
-- 触发 = root：你与 lead 对话，lead 创建/读取 Board 任务并启动对应 subagent；Board task 状态驱动下一步。Board 本身没有 Board→DSH 事件触发器；无人值守时可用 DSH Automation 定时唤醒 lead。不采用 DSH Team 的独立任务板，避免双写。
+- 成员注册表：`members` 是持久集合，由 `board_member` 维护。字段包括唯一 `handle`（也是 DSH subagent 名）、显示名、`role`、`instructions`、可选 DSH `agent_preset` 和 `provider/model/reasoning_effort`。首次启动会把已出现的 agent actor 种入成员表；root `lead` 是 dispatcher，不能移除。
+- 成员视图：主标签「成员」读取注册表；每行显示名称/角色、句柄、预设和未结任务数。人类 owner 在「我的身份」；agent 首次写入的 author 身份仍由调用者 DSH agent 名决定。
+- 任务：`board_task` create 时用 `assignee` 指定成员（保存为 `task.for`），只有该成员能 claim；`assignee` 必须是已注册成员。
+- 自动派发（root-mediated）：在 DSH Agent 调用 `board_task` 创建 ready 的指派任务，或依赖完成使任务变 ready 时，Board 会用调用者的 root agent 启动/复用该成员的 DSH subagent：优先在当前 root 的 subagent 目录里找同名成员，用 `send_message` 复用；找不到则用配置的 provider（默认 `spawn`）以 `name=handle` 启动，并传入成员 instructions、agent preset 和 agentOptions。任务记录 `task.dispatch`，之后的自动派发跳过已派发任务；`action=dispatch` 可强制重派。root 成员 `lead` 不启动子代理。
+- 触发边界：派发仍发生在 Board tool 调用内，要求有 live DSH root Agent；Board 自身没有脱离 DSH 的常驻事件触发器。无人值守时可给 lead 配 DSH Automation 定时唤醒，再调用 `board_task action=dispatch`。不采用 DSH Team 的独立任务板，避免双写。
+- 插件配置：`subagentProvider`（默认 `spawn`）和 `autoDispatch`（默认 `true`）。
 
 ## 右侧栏视图
 
@@ -96,7 +100,7 @@ Board 是 agent 成员和任务的唯一状态源；人类只与 root agent（`l
 - **任务**：频道/状态筛选、依赖、认领人、结果、阻塞和取消原因。
 - **收件箱**：未读、已读、稍后提醒；关注频道/讨论后，新消息会进入收件箱。
 - **成员**、**定时消息**：从「更多」提升为主标签。
-- **成员**只列 Board agent（DSH root/subagent 身份）；人类 owner 在「我的身份」里。
+- **成员**读取持久成员注册表（agent 角色/说明/DSH 预设/未结任务数）；人类 owner 在「我的身份」里。
 - **更多**：频道、关注、事件历史、监听器、同步源、数据结构、权限、当前身份。长事件历史仍按 200 条分页。
 - **状态与排序**：任务视图默认按状态排序，动态/收件箱默认按最新活动，也可以切到状态排序。状态列显示：任务状态、DSH 会话显示「会话」、普通消息显示「消息」。状态顺序是：待认领 → 等待依赖 → 进行中 → 已阻塞 → 已完成 → 失败 → 已取消，之后才是「会话」和「消息」；状态排序时普通内容始终排在任务之后。点“状态”表头切换正序/倒序，或用工具栏“排序”选择“状态优先 / 状态倒序 / 最新活动”。“最新任务”用于任务视图的按时间排序。
 - 页面可见时每 5 秒刷新，可暂停自动刷新；右下角显示「DSH Board」。

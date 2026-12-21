@@ -88,7 +88,7 @@ test('the legacy import script writes per-record DSH documents', () => {
   const output = execFileSync(process.execPath, [script, snapshotFile, '--storages', storages], {
     encoding: 'utf8',
   })
-  assert.match(output, /Migrated 12 records/)
+  assert.match(output, /Migrated 13 records/)
   const message = JSON.parse(readFileSync(join(storages, 'dsh_board', 'messages', '1.json'), 'utf8'))
   assert.equal(message.version, 1)
   assert.equal(message.record.text, 'hello')

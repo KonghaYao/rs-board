@@ -118,6 +118,21 @@ const state = z.looseObject({
   me,
 })
 
+
+const member = z.looseObject({
+  handle: z.string(),
+  name: z.string().optional(),
+  role: z.string().nullable().optional(),
+  instructions: z.string().optional(),
+  agentPreset: z.string().nullable().optional(),
+  agentOptions: looseObject.nullable().optional(),
+  sessionId: z.string().nullable().optional(),
+  source: z.string().optional(),
+  createdAt: z.string().optional(),
+  updatedAt: z.string().optional(),
+  createdBy: z.unknown().optional(),
+})
+
 const attachment = z.looseObject({
   data: z.string(),
   type: z.string(),
@@ -140,6 +155,7 @@ export const boardDomain = defineDomain({
     watchers: domainTable(z.array(watcher)),
     schemas: domainTable(z.array(schemaItem)),
     grants: domainTable(z.array(grant)),
+    members: domainTable(z.array(member)),
     meta: domainTable(state),
   },
 })

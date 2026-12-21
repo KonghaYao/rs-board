@@ -53,6 +53,7 @@ export function snapshotToTables(snapshot = {}) {
     watchers: array(snapshot.watchers?.watchers),
     schemas: array(snapshot.schemas?.schemas),
     grants: array(snapshot.grants?.grants),
+    members: array(snapshot.members?.members),
     meta: {
       state: {
         seq: cursors.length ? Math.max(...cursors) : 0,
