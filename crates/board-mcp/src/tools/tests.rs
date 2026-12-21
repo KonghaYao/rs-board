@@ -16,6 +16,18 @@ async fn schemas_reject_ambiguous_calls_and_injected_routes() {
             json!({"text":"hi","channel":"work","claim":true}),
         ),
         ("task_claim", json!({"id":"1","leaseSeconds":3660})),
+        ("tasks", json!({"overview":"true"})),
+        ("activity", json!({"id":"1"})),
+        (
+            "task_update",
+            json!({"id":"1","action":"revise","reason":"fix"}),
+        ),
+        ("task_update", json!({"id":"1","action":"revise","epoch":2})),
+        (
+            "task_update",
+            json!({"id":"1","action":"revise","epoch":0,"reason":"fix"}),
+        ),
+        ("task_update", json!({"id":"1","action":"reopen","epoch":2})),
         ("task_update", json!({"id":"1","action":"claim"})),
         ("task_update", json!({"id":"1","action":"assign"})),
         (
@@ -177,4 +189,57 @@ fn byte_limited_events_resume_at_last_emitted_cursor() {
         "page_too_large"
     );
     assert_eq!(event_page(feed.clone(), 100, Budget(100)).unwrap(), feed);
+}
+
+#[tokio::test]
+async fn opt_in_overview_ignores_filters_and_bounds_attention_by_priority() {
+    let c = Client::memory();
+    let check = c.create_task("work", "needs help").await.unwrap();
+    let held = c.claim(&check.id).await.unwrap();
+    held.fail("broken").await.unwrap();
+    call(&c, "reply", json!({"re":check.id,"text":"detail"}))
+        .await
+        .unwrap();
+    for _ in 0..8 {
+        let m = c.create_task("work", "paused").await.unwrap();
+        c.block_task(&m.id, "pending").await.unwrap();
+    }
+    let job = c.create_task("work", "running").await.unwrap();
+    let grant = call(&c, "task_claim", json!({"id":job.id})).await.unwrap();
+    call(&c, "task_renew", json!({"proof":grant["proof"]}))
+        .await
+        .unwrap();
+    let done = c.create_task("work", "shipped").await.unwrap();
+    c.claim(&done.id)
+        .await
+        .unwrap()
+        .complete("done")
+        .await
+        .unwrap();
+    c.create_task("other", "private").await.unwrap();
+    let mut args = json!({"channel":"work","state":"completed","limit":1,"after":check.id});
+    let plain = call(&c, "tasks", args.clone()).await.unwrap();
+    assert!(plain.get("counts").is_none() && plain.get("attention").is_none());
+    args["overview"] = json!(true);
+    let page = call(&c, "tasks", args).await.unwrap();
+    assert_eq!(page["tasks"], plain["tasks"]);
+    assert_eq!(page["tasks"][0]["message"]["id"], done.id);
+    assert_eq!(
+        page["counts"],
+        json!({"total":11,"failed":1,"blocked":8,"claimed":1,"completed":1,"ready":0,"waiting":0,"canceled":0})
+    );
+    assert_eq!(page["attention"].as_array().unwrap().len(), 6);
+    assert_eq!(page["attention"][0]["message"]["id"], check.id);
+    assert_eq!(page["attention"][0]["replies"], 1);
+    assert_eq!(page["attention"][5]["message"]["task"]["state"], "blocked");
+    let activity = call(&c, "activity", json!({"channel":"work","id":job.id}))
+        .await
+        .unwrap();
+    assert_eq!(activity["events"][0]["type"], "task.claimed");
+    assert!(!activity.to_string().contains("task.renewed"));
+    assert!(
+        !activity
+            .to_string()
+            .contains(grant["proof"].as_str().unwrap())
+    );
 }

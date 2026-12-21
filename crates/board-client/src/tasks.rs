@@ -89,6 +89,12 @@ impl Board {
     pub async fn reopen_task(&self, id: &str) -> Result<Value> {
         self.task_action(id, "reopen", json!({})).await
     }
+
+    /// Request a new attempt against a particular completed epoch.
+    pub async fn revise_task(&self, id: &str, epoch: u64, reason: &str) -> Result<Value> {
+        self.task_action(id, "revise", json!({"epoch":epoch,"reason":reason}))
+            .await
+    }
     pub async fn assign_task(&self, id: &str, actor: Option<&str>) -> Result<Value> {
         self.task_action(id, "assign", json!({"for":actor})).await
     }

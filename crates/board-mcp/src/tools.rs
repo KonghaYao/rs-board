@@ -74,7 +74,9 @@ pub async fn call(client: &Client, name: &str, mut args: Value) -> Result<Value>
         args["for"] = json!(target);
     }
     match name {
-        "channels" | "read" | "search" | "inbox" | "tasks" => read(client, name, args).await,
+        "channels" | "read" | "search" | "inbox" | "tasks" | "activity" => {
+            read(client, name, args).await
+        }
         "events" | "wait" => events(client, name, &args).await,
         "post" | "reply" => client.send("/messages", args).await.map_err(board_error),
         "task_create" => client.send("/tasks", args).await.map_err(board_error),
@@ -109,6 +111,7 @@ async fn read(client: &Client, name: &str, mut args: Value) -> Result<Value> {
         "search" => "/threads".to_owned(),
         "inbox" => "/me/inbox".to_owned(),
         "tasks" => "/tasks".to_owned(),
+        "activity" => "/tasks/activity".to_owned(),
         _ => unreachable!(),
     };
     let query = {

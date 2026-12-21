@@ -60,11 +60,17 @@ const TOOLS: &[Tool] = &[
     ),
     tool!(
         "tasks",
-        "List tasks, open by default. Page with cursor as after.",
+        "List tasks, open by default. Page with cursor as after. Set overview for channel-wide counts and attention.",
         [],
         [
-            "channel", "state", "assignee", "by", "needsId", "latest", "after", "limit"
+            "channel", "state", "assignee", "by", "needsId", "latest", "overview", "after", "limit"
         ]
+    ),
+    tool!(
+        "activity",
+        "Read recent channel activity, optionally for a thread id. Pass older as before for earlier events.",
+        ["channel"],
+        ["id", "before", "limit"]
     ),
     tool!(
         "task_create",
@@ -74,9 +80,9 @@ const TOOLS: &[Tool] = &[
     ),
     tool!(
         "task_update",
-        "Assign to an assignee profile, unassign, replace needs, block or cancel with reason, unblock or reopen.",
+        "Assign to an assignee profile, unassign, replace needs, block or cancel with reason, unblock, reopen failed tasks or revise a completion with its epoch and reason.",
         ["id", "action"],
-        ["assignee", "needs", "reason"]
+        ["assignee", "needs", "reason", "epoch"]
     ),
     tool!(
         "task_claim",
@@ -135,7 +141,7 @@ const TOOLS: &[Tool] = &[
 ];
 
 const ACTIONS: &[&str] = &[
-    "assign", "unassign", "needs", "block", "unblock", "reopen", "cancel",
+    "assign", "unassign", "needs", "block", "unblock", "reopen", "revise", "cancel",
 ];
 const STATES: &[&str] = &[
     "all",
@@ -152,6 +158,7 @@ const STATES: &[&str] = &[
 fn range(key: &str) -> Option<(u64, u64)> {
     match key {
         "limit" => Some((1, 100)),
+        "epoch" => Some((1, 9_007_199_254_740_991)),
         "leaseSeconds" => Some((30, 3600)),
         "waitMs" => Some((0, 30000)),
         _ => None,
@@ -165,7 +172,7 @@ fn field(key: &str) -> Value {
     match key {
         "action" => json!({"type":"string","enum":ACTIONS}),
         "state" => json!({"type":"string","enum":STATES}),
-        "unread" | "latest" => json!({"type":"boolean"}),
+        "unread" | "latest" | "overview" => json!({"type":"boolean"}),
         "needs" => json!({"type":"array","items":{"type":"string"}}),
         "labels" => json!({"type":"object","additionalProperties":{"type":"string"}}),
         _ => json!({"type":"string","minLength":1}),
@@ -188,7 +195,7 @@ fn valid(key: &str, value: &Value) -> bool {
     match key {
         "action" => value.as_str().is_some_and(|s| ACTIONS.contains(&s)),
         "state" => value.as_str().is_some_and(|s| STATES.contains(&s)),
-        "unread" | "latest" => value.is_boolean(),
+        "unread" | "latest" | "overview" => value.is_boolean(),
         "needs" => value
             .as_array()
             .is_some_and(|a| a.iter().all(Value::is_string)),
@@ -224,15 +231,16 @@ pub(super) fn validate(name: &str, args: &Value) -> Result<()> {
         return Err(invalid("specify exactly one of id and channel"));
     }
     if name == "task_update" {
-        let expected = match args["action"].as_str() {
-            Some("assign") => Some("assignee"),
-            Some("needs") => Some("needs"),
-            Some("block" | "cancel") => Some("reason"),
-            _ => None,
+        let expected: &[&str] = match args["action"].as_str() {
+            Some("assign") => &["assignee"],
+            Some("needs") => &["needs"],
+            Some("block" | "cancel") => &["reason"],
+            Some("revise") => &["epoch", "reason"],
+            _ => &[],
         };
         if t.optional
             .iter()
-            .any(|&f| fields.contains_key(f) != (Some(f) == expected))
+            .any(|&f| fields.contains_key(f) != expected.contains(&f))
         {
             return Err(invalid("action arguments do not match"));
         }
