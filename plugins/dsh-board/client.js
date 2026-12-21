@@ -909,7 +909,8 @@ window.__ModuleLoader__.load({
         }
       }, [key, refresh, auto, tab.visible, tab.signal])
 
-      const primary = Object.keys(views).slice(0, 3)
+      const primary = ['tasks', 'threads', 'inbox', 'actors', 'schedules']
+      const extraViews = Object.entries(views).filter(([key]) => !primary.includes(key))
       const refreshButton = btn(
         { onClick: () => setRefresh((n) => n + 1), disabled: busy, title: '刷新', 'aria-label': '刷新' },
         icon('refresh', 16),
@@ -954,7 +955,11 @@ window.__ModuleLoader__.load({
                     key: v,
                     className: view === v ? 'active' : '',
                     'aria-pressed': view === v,
-                    onClick: () => go({ view: v, channel: v !== 'inbox' ? channel || '' : '' }),
+                    onClick: () =>
+                    go({
+                      view: v,
+                      channel: v === 'inbox' || v === 'actors' ? '' : channel || '',
+                    }),
                   },
                   views[v],
                 ),
@@ -962,7 +967,7 @@ window.__ModuleLoader__.load({
               select(
                 '更多视图',
                 isExtra ? view : '',
-                [['', '更多'], ...Object.entries(views).slice(3)],
+                [['', '更多'], ...extraViews],
                 (v) => v && go({ view: v }),
                 isExtra ? 'active' : '',
               ),
