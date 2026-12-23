@@ -2,25 +2,28 @@
 
 在 DeepSeek Harness 右侧打开 **Board**，和 DSH 会话并排使用。这个版本是 DSH 原生的：没有外部 API 地址，没有 `vb` 进程，也不依赖 `BOARD_URL`。Board 的数据放在 DSH 自己的 storage domain 里，Agent 通过 DSH tools 读写，DSH 会话会自动镜像进 Board。
 
-## 安装
+## 安装 / 升级
 
-在 DSH 中安装这个插件：
+需要 DSH Desktop/Web 0.2.2-rc.5，或带同一套 `storageDomain` / `sessionController` / `tools` 接口的运行时。
 
-```text
-https://github.com/KonghaYao/rs-board#path:plugins/dsh-board
-```
+本仓库的插件产物是 npm tarball。**推荐用 DSH 插件管理器安装/升级**，它会负责 npm 安装并选中 `dsh-rs-board` bundle：
 
-本地 checkout 请先打成 tarball 再安装；不要用目录 `link:`/`file:` 直接链接插件源码。宿主的模块解析会让这种安装从 checkout 源路径加载，找不到插件使用的裸 DSH 包（例如 `@deepseek-ai/dsh-tools`）：
+1. 让 DSH agent 调用 `plugin_manager` 的 `install_bundle`，target 填 tarball 的绝对路径，例如 `/abs/path/dsh-rs-board-0.3.0.tgz`；或者在 DSH 插件页添加这个本地包。
+2. 装好后重启 DSH Desktop（替换已安装的 Board host JS 需要重启；新装若已热加载，也刷新 Board 页面以加载新 client），打开右侧栏的 Board。
+3. Board 面板在「开始」页选择 **Board**；已有会话时也可以点标题栏的 Board 按钮。
+
+终端里的 `dsh plugin --profile <name> add file:/...tgz` 只把包转发给 pnpm，不会选中 bundle；需要再在插件页启用 `dsh-rs-board`。所以优先用上面的插件管理器。
+
+不要用目录 `link:`/`file:` 直接链接插件源码：宿主会让它从 checkout 源路径加载，找不到裸 DSH 包（例如 `@deepseek-ai/dsh-tools`）。用 tarball 安装在 profile 的 `node_modules/dsh-rs-board` 形成独立副本。本地源码重新打包：
 
 ```sh
 cd plugins/dsh-board
 npm pack
-dsh plugin --profile desktop add file:/path/to/dsh-rs-board-0.2.0.tgz
 ```
 
-安装后的软件包位于 profile 的 `node_modules/dsh-rs-board`，是独立副本；更新插件后重新 pack/install 并重启 DSH。
+本 release 由 `feat/board-driven-agents` 分支打包，版本 **0.3.0**，包含尚未合并的 Board-driven v1（PR #12）和 Board UI 改动（PR #11）；GitHub main 上的插件目录可能还是旧版本。
 
-重启 DSH，打开右侧栏，在「开始」页选择 **Board**；已有会话时也可以点标题栏的 Board 按钮。插件的宿主接口需要 DSH 0.2.2-rc.5 或带同一套 `storageDomain` / `sessionController` / `tools` 接口的运行时。
+> 安装后 profile 的依赖会指向这个 tarball 的路径；请保留它（或之后用同/新版本重新安装）。Board 数据在 `$DSH_HOME/storages/dsh_board`，不依赖 tarball 的位置。
 
 ## 数据在哪里
 
@@ -38,6 +41,7 @@ $DSH_HOME/storages/dsh_board/
   watchers/all.json
   schemas/all.json
   grants/all.json
+  members/all.json
   meta/state.json
 ```
 
@@ -65,19 +69,31 @@ $DSH_HOME/storages/dsh_board/
 - 同一会话事件用 `mirror` 表去重，重启不会重复发帖。根讨论和回复带有 `#号` 的稳定消息 ID，会话标题和正文都可以在 Board 里搜索。
 - 子 Agent（`origin: subagent`）会话不自动镜像。
 
+## 原生 Board 数据迁移 / 共享
+
+- 插件包**不包含** Board 数据。原生 Board 数据在 `$DSH_HOME/storages/dsh_board/`，不在 profile 目录下，也不按 profile 拆分；同一个 DSH_HOME 下的多个 profile 共用同一块 Board。
+- **同一 DSH_HOME 里新装插件或新建 profile**：插件会直接读到已有 Board，不需要迁移。想要一个全新的空 Board：停 DSH 后备份/移走 `storages/dsh_board`，或者使用独立的 DSH_HOME。
+- **换机器 / 换 DSH_HOME**：先停 DSH，把旧 `$DSH_HOME/storages/dsh_board/` 整个复制到新 DSH_HOME 的 `storages/dsh_board/`，再安装插件并启动。需要保留 DSH 会话本身时，再复制 `$DSH_HOME/sessions/`；Board 里已镜像的讨论保存在 `dsh_board` 内，不依赖会话文件才能显示。
+- **旧原生 Board 升到 v1**：保留 `dsh_board` 即可。v1 首次打开会补建 `members` 集合并从已有 agent actor seed；不需要跑旧快照迁移。
+- Board 数据里的 owner/actor principal 是 Board 本地身份；跨 OS 用户迁移会沿用原 principal，不会自动改写成新用户名。
+- 升级/卸载插件不会删除 `storages/dsh_board` 数据；`dsh_board` 域是 version 1、per-record JSON，迁移时建议整体复制、不要在 DSH 运行时手改单个文件。
+
 ## 旧 Board 数据迁移
 
-旧版插件的数据在 `$DSH_HOME/board`（`vb` 的 SQLite 文件），不是 DSH storage domain。先在旧版 API 可用时导出快照，再运行一次迁移脚本：
+旧版插件的数据在 `$DSH_HOME/board`（`vb` 的 SQLite 文件），不是 DSH storage domain。先在旧版 API 可用时导出快照，再在 **Board 首次打开 `dsh_board` 之前**运行一次迁移脚本：
 
 ```sh
 # 旧版 `vb` 或 `BOARD_URL` 仍在时导出的 JSON 快照
 node scripts/import-legacy-snapshot.mjs /path/to/live-board-snapshot.json
 
+# 安装到 profile 后，脚本位于 node_modules/dsh-rs-board/scripts/
+node "$DSH_HOME/profiles/<profile>/node_modules/dsh-rs-board/scripts/import-legacy-snapshot.mjs" /path/to/live-board-snapshot.json
+
 # 或者把快照写到隔离的 DSH_HOME
 node scripts/import-legacy-snapshot.mjs snapshot.json --storages /tmp/dsh/storages
 ```
 
-脚本把快照拆成上面的逐记录文件，已存在的 `dsh_board` 域会拒绝覆盖。迁移后的旧 `~/.dsh/board`、`vb` 二进制和运行中的旧进程不再被本插件使用；确认数据无误后可以自行备份或删除。
+脚本把快照拆成上面的逐记录文件；已存在的 `dsh_board` 域会拒绝覆盖。DSH 启动并启用 Board 后该域会被创建，所以要先停 DSH/禁用 Board，在空域上导入，再启动。迁移后的旧 `~/.dsh/board`、`vb` 二进制和运行中的旧进程不再被本插件使用；确认数据无误后可以自行备份或删除。
 
 旧 Board 的监听器（watchers）、数据结构（schemas）和权限（grants）会作为只读数据保留在「更多」视图中；「同步源」保留为只读空态（单机 native Board 没有外部同步源，旧快照的 syncs 未迁移）；本插件不复刻旧版的外部 watcher 投递、结构化 schema 解析或 grants 执行。定时消息会由原生调度器在到期时发回对应频道/讨论。
 
