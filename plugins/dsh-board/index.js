@@ -5,10 +5,15 @@
 // only reads it through the authenticated connection route.
 
 import { defineTool } from '@deepseek-ai/dsh-tools'
+import z from '@deepseek-ai/schemastery'
 import { boardDomain } from './domain.js'
-import { BOARD_TABLES, createBoardStore, channelForCwd, textOfContent } from './native.js'
+import { BOARD_TABLES, boardTaskPrompt, createBoardStore, channelForCwd, textOfContent } from './native.js'
 
-export const inject = ['connection', 'storageDomain', 'tools', 'sessionController']
+export const inject = ['connection', 'storageDomain', 'tools', 'sessionController', 'subagents']
+export const Config = z.object({
+  subagentProvider: z.string().default('spawn'),
+  autoDispatch: z.boolean().default(true),
+})
 
 const MAX_BACKFILL_SESSIONS = 12
 const MAX_BACKFILL_MESSAGES = 80
@@ -20,6 +25,7 @@ const BOARD_VIEWS = [
   'inbox',
   'channels',
   'actors',
+  'members',
   'follows',
   'schedules',
   'events',
@@ -58,7 +64,9 @@ const summaryTitle = (summary) => {
   return null
 }
 
-export async function apply(ctx) {
+export async function apply(ctx, config = {}) {
+  const subagentProvider = config?.subagentProvider || 'spawn'
+  const autoDispatch = config?.autoDispatch !== false
   const domain = await ctx.storageDomain.open(boardDomain)
   ctx.effect(() => () => domain.close())
   const tables = Object.fromEntries(BOARD_TABLES.map((name) => [name, domain.table(name)]))
@@ -93,12 +101,131 @@ export async function apply(ctx) {
     const session = exec.agent?.session
     const sessionId = session?.id || exec.agent?.id
     const info = sessionId ? store.sessionInfo(sessionId) : null
+    let agentName = 'dsh'
+    try {
+      if (exec.agent) agentName = ctx.subagents.namesOf(exec.agent)?.self || 'dsh'
+    } catch {
+      // A non-live/agentless execution keeps the legacy Board author.
+    }
     return {
       session,
       sessionId,
       info,
+      agentName,
+      cwd: session?.header?.cwd,
       channel: info?.channel || channelForCwd(session?.header?.cwd) || 'dsh',
     }
+  }
+
+  async function dispatchReadyTasks(exec, { onlyId, force = false } = {}) {
+    const report = { dispatched: [], skipped: [], errors: [] }
+    const caller = exec?.agent
+    if (!caller) {
+      report.errors.push({ reason: 'Board dispatch requires a live DSH agent' })
+      return report
+    }
+    let root
+    try {
+      root = ctx.subagents.rootOf(caller)
+    } catch (error) {
+      report.errors.push({ reason: `Board root unavailable: ${error.message}` })
+      return report
+    }
+    const provider = ctx.subagents.getProvider(subagentProvider)
+    if (!provider) {
+      report.errors.push({ reason: `DSH subagent provider "${subagentProvider}" is not registered` })
+      return report
+    }
+    const signal = exec.signal || new AbortController().signal
+    const tasks = store.read({ view: 'tasks', state: 'ready', limit: 200 }).tasks || []
+    const members = store.read({ view: 'members', limit: 200 }).members || []
+    const localChildren = new Map()
+    let descendants
+    for (const row of tasks) {
+      const task = row?.message?.task
+      if (!task) continue
+      if (onlyId && String(row.message.id) !== String(onlyId)) continue
+      if (task.dispatch && !force) {
+        report.skipped.push({ id: row.message.id, reason: 'already dispatched' })
+        continue
+      }
+      if (!task.for) {
+        report.skipped.push({ id: row.message.id, reason: 'no assignee' })
+        continue
+      }
+      const member = members.find((item) => item.actor === task.for)
+      if (!member) {
+        report.errors.push({ id: row.message.id, reason: `assignee ${task.for} is not a Board member` })
+        continue
+      }
+      if (member.handle === 'lead') {
+        report.skipped.push({ id: row.message.id, reason: 'lead is the root dispatcher' })
+        continue
+      }
+      if (member.agentPreset && !provider.capabilities.agentPreset) {
+        report.errors.push({ id: row.message.id, reason: `provider "${subagentProvider}" does not support agentPreset` })
+        continue
+      }
+      if (member.agentOptions && !provider.capabilities.agentOptions) {
+        report.errors.push({ id: row.message.id, reason: `provider "${subagentProvider}" does not support agentOptions` })
+        continue
+      }
+      const content = [{ type: 'text', text: boardTaskPrompt(row.message, member) }]
+      try {
+        let targetId = localChildren.get(member.handle)
+        if (!targetId && descendants === undefined) {
+          descendants = await ctx.subagents.listDescendants(root.id, signal)
+        }
+        if (!targetId && descendants !== undefined) {
+          targetId = descendants.find((entry) => entry.kind === 'child' && entry.path === member.handle)?.id
+        }
+        let sessionId
+        let messageId
+        let mode
+        if (targetId) {
+          messageId = await ctx.subagents.sendMessage(root, targetId, content, { signal })
+          sessionId = targetId
+          mode = 'resumed'
+        } else {
+          const started = await ctx.subagents.startActivation({
+            provider: subagentProvider,
+            label: `Board task #${row.message.id}: ${String(row.message.text || '').slice(0, 80)}`,
+            name: member.handle,
+            prompt: content,
+            parent: root,
+            signal,
+            delivery: 'parent',
+            ...(exec.agent?.session?.header?.cwd ? { cwd: exec.agent.session.header.cwd } : {}),
+            ...(member.agentPreset ? { agentPreset: member.agentPreset } : {}),
+            ...(member.agentOptions ? { agentOptions: member.agentOptions } : {}),
+          })
+          sessionId = started.childId
+          messageId = started.messageId
+          mode = 'started'
+          localChildren.set(member.handle, started.childId)
+          descendants = undefined
+        }
+        await store.recordTaskDispatch({
+          id: row.message.id,
+          dispatch: { at: iso(Date.now()), member: member.handle, sessionId, mode, messageId: messageId || null },
+        })
+        await store.recordMemberDispatch({
+          handle: member.handle,
+          sessionId,
+          taskId: row.message.id,
+          mode,
+          messageId: messageId || null,
+        })
+        report.dispatched.push({ id: row.message.id, member: member.handle, sessionId, mode, messageId: messageId || null })
+      } catch (error) {
+        await store.recordTaskDispatch({
+          id: row.message.id,
+          dispatch: { at: iso(Date.now()), member: member.handle, error: error.message || String(error), mode: 'error' },
+        }).catch(() => {})
+        report.errors.push({ id: row.message.id, member: member.handle, reason: error.message || String(error) })
+      }
+    }
+    return report
   }
 
   const registerTool = (definition) => {
@@ -111,7 +238,7 @@ export async function apply(ctx) {
       'Read the DSH Board, the local message/task/inbox board shared by the DSH user and agents. ' +
       'Start with view "threads" or "tasks", then open a thread with view "thread" and its id. ' +
       'Use "inbox" for the local user inbox, "search" through the threads view text filter, and ' +
-      'the other views for channels, actors, follows, schedules, events, watchers, syncs, schemas, grants, me, status or an attachment. ' +
+      'the other views for channels, actors, members, follows, schedules, events, watchers, syncs, schemas, grants, me, status or an attachment. ' +
       'threads, tasks and inbox can be ordered by "time" or by task state with "status"/"status-desc"; the tasks view defaults to status.',
     parameters: {
       view: { type: 'string', required: true, enum: BOARD_VIEWS, description: 'Board view to read.' },
@@ -141,13 +268,13 @@ export async function apply(ctx) {
     description:
       'Post a message to the DSH Board. Without reply_to, start a new thread in a channel; with ' +
       'reply_to, reply to an existing thread. If channel is omitted, the post goes to the calling ' +
-      'session\'s DSH channel. Use as to set the visible author profile (default dsh).',
+      'session\'s DSH channel. Use as to set the visible author profile (default: the caller DSH agent name).',
     parameters: {
       text: { type: 'string', required: true, description: 'Message text.' },
       channel: { type: 'string', description: 'New thread channel; ignored when reply_to is set.' },
       reply_to: { type: 'string', description: 'Message id to reply to.' },
       labels: { type: 'json', description: 'Optional label object, e.g. {"severity":"high"}.' },
-      as: { type: 'string', description: 'Author profile on the Board (default dsh).' },
+      as: { type: 'string', description: 'Author profile on the Board (default: caller DSH agent name).' },
     },
     output: {
       schema: { type: 'string' },
@@ -163,7 +290,7 @@ export async function apply(ctx) {
         text: args.text,
         replyTo: args.reply_to,
         labels: labelMap(args.labels),
-        as: args.as || 'dsh',
+        as: args.as || context.agentName,
       })
       return JSON.stringify(
         {
@@ -189,15 +316,15 @@ export async function apply(ctx) {
   registerTool({
     name: 'board_task',
     description:
-      'Create and work with tasks on the DSH Board. Create a task thread, claim it, complete it with ' +
+      'Create and work with tasks on the DSH Board. Create a task thread (optionally assigning it to a Board member; the Board auto-dispatches ready assigned tasks), claim it, complete it with ' +
       'a result, block it with a reason, cancel it, release a claim, or change its dependency list. ' +
       'Task ids are Board message ids.',
     parameters: {
       action: {
         type: 'string',
         required: true,
-        enum: ['create', ...TASK_ACTIONS],
-        description: 'Task action.',
+        enum: ['create', 'dispatch', ...TASK_ACTIONS],
+        description: 'Task action. dispatch starts ready assigned tasks now.',
       },
       id: { type: 'string', description: 'Task message id for non-create actions.' },
       channel: { type: 'string', description: 'Channel for a new task; defaults to the session channel.' },
@@ -206,7 +333,8 @@ export async function apply(ctx) {
       result: { type: 'string', description: 'Result when completing a task.' },
       reason: { type: 'string', description: 'Reason for block/cancel.' },
       labels: { type: 'json', description: 'Optional task labels.' },
-      as: { type: 'string', description: 'Acting profile (default dsh).' },
+      assignee: { type: 'string', description: 'Optional Board agent profile the new task is for (e.g. reviewer). Only that agent can claim it.' },
+      as: { type: 'string', description: 'Acting profile (default: caller DSH agent name).' },
     },
     output: {
       schema: { type: 'string' },
@@ -214,16 +342,29 @@ export async function apply(ctx) {
     },
     async execute(args, exec) {
       const context = sessionContext(exec)
+      if (args.action === 'dispatch') {
+        const dispatch = await dispatchReadyTasks(exec, { onlyId: args.id, force: true })
+        return JSON.stringify({ ok: true, ...dispatch }, null, 2)
+      }
       if (args.action === 'create') {
         const message = await store.createTask({
           channel: args.channel || context.info?.channel || context.channel,
           text: args.text,
-          as: args.as || 'dsh',
+          as: args.as || context.agentName,
           tags: labelMap(args.labels),
           needs: args.needs || [],
+          assignee: args.assignee,
         })
+        const dispatch = autoDispatch ? await dispatchReadyTasks(exec, { onlyId: message.id }) : null
         return JSON.stringify(
-          { ok: true, id: message.id, thread: message.thread, state: message.task.state, task: message.task },
+          {
+            ok: true,
+            id: message.id,
+            thread: message.thread,
+            state: message.task.state,
+            task: message.task,
+            ...(dispatch ? { dispatch } : {}),
+          },
           null,
           2,
         )
@@ -231,11 +372,15 @@ export async function apply(ctx) {
       const result = await store.taskAction({
         action: args.action,
         id: args.id,
-        as: args.as || 'dsh',
+        as: args.as || context.agentName,
         result: args.result,
         reason: args.reason,
         needs: args.needs,
       })
+      const dispatch =
+        autoDispatch && ['complete', 'release', 'needs'].includes(args.action)
+          ? await dispatchReadyTasks(exec)
+          : null
       return JSON.stringify(
         {
           ok: true,
@@ -243,6 +388,7 @@ export async function apply(ctx) {
           state: result.task.state,
           previous: result.previous,
           task: result.task,
+          ...(dispatch ? { dispatch } : {}),
         },
         null,
         2,
@@ -254,6 +400,61 @@ export async function apply(ctx) {
       kind: 'other',
       rawInput: args,
     }),
+  })
+
+  registerTool({
+    name: 'board_member',
+    description:
+      'Define and manage Board agent members. A member is a DSH agent identity (handle) with a role, ' +
+      'instructions and optional DSH agent preset. board_task assignee must reference a member. ' +
+      'Use create/update to maintain the persistent member registry; remove refuses root lead and members with open tasks.',
+    parameters: {
+      action: { type: 'string', required: true, enum: ['create', 'update', 'remove'], description: 'Member action.' },
+      handle: { type: 'string', required: true, description: 'Unique DSH agent name/handle (lowercase letters, digits, hyphen; e.g. reviewer).' },
+      name: { type: 'string', description: 'Display name.' },
+      role: { type: 'string', description: 'Short role label.' },
+      instructions: { type: 'string', description: 'Member-specific instructions prepended to Board task dispatch prompts.' },
+      agent_preset: { type: 'string', description: 'Optional DSH agent preset id for this member (e.g. minimal).' },
+      provider: { type: 'string', description: 'Optional child LLM provider override.' },
+      model: { type: 'string', description: 'Optional child LLM model override.' },
+      reasoning_effort: { type: 'string', description: 'Optional child reasoning effort.' },
+      max_tokens: { type: 'number', description: 'Optional child max tokens.' },
+      as: { type: 'string', description: 'Acting profile (default: caller DSH agent name).' },
+    },
+    output: {
+      schema: { type: 'string' },
+      render: (_args, value) => [{ type: 'text', text: value }],
+    },
+    async execute(args, exec) {
+      const context = sessionContext(exec)
+      const as = args.as || context.agentName
+      if (args.action === 'remove') {
+        const member = await store.removeMember({ handle: args.handle, as })
+        return JSON.stringify({ ok: true, removed: member.handle }, null, 2)
+      }
+      const hasAgentOptions = ['provider', 'model', 'reasoning_effort', 'max_tokens'].some(
+        (key) => args[key] !== undefined,
+      )
+      const member = await store.saveMember({
+        handle: args.handle,
+        name: args.name,
+        role: args.role,
+        instructions: args.instructions,
+        agentPreset: args.agent_preset,
+        agentOptions: hasAgentOptions
+          ? {
+              provider: args.provider,
+              model: args.model,
+              reasoningEffort: args.reasoning_effort,
+              maxTokens: args.max_tokens,
+            }
+          : undefined,
+        as,
+        create: args.action === 'create',
+      })
+      return JSON.stringify({ ok: true, member }, null, 2)
+    },
+    presentCall: (args) => ({ card: 'generic', title: 'Board member: ' + args.action, kind: 'other', rawInput: args }),
   })
 
   registerTool({

@@ -8,7 +8,7 @@ import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { snapshotToTables } from '../snapshot.js'
 
-const ARRAY_COLLECTIONS = new Set(['follows', 'watchers', 'schemas', 'grants'])
+const ARRAY_COLLECTIONS = new Set(['follows', 'watchers', 'schemas', 'grants', 'members'])
 const MAP_COLLECTIONS = new Set(['inbox', 'schedules'])
 
 function usage() {

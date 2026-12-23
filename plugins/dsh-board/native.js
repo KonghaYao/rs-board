@@ -16,6 +16,7 @@ export const BOARD_TABLES = [
   'watchers',
   'schemas',
   'grants',
+  'members',
   'meta',
 ]
 
@@ -26,6 +27,7 @@ const COLLECTION_TABLES = [
   ['watchers', () => []],
   ['schemas', () => []],
   ['grants', () => []],
+  ['members', () => []],
 ]
 
 const MAX_TEXT = 10_000
@@ -127,6 +129,28 @@ export function textOfContent(content) {
     .trim()
 }
 
+export function boardTaskPrompt(message, member = {}) {
+  const task = message?.task || {}
+  const id = message?.id ?? task.id ?? ''
+  const handle = member.handle || 'agent'
+  const name = member.name || handle
+  return [
+    `你是 Board 成员「${name}」（DSH agent 名：${handle}）。`,
+    member.role ? `角色：${member.role}` : '',
+    member.instructions ? `成员说明：\n${member.instructions}` : '',
+    '',
+    `Board 任务 #${id} 已指派给你。`,
+    `任务内容：${message?.text || ''}`,
+    '',
+    '请使用 Board 工具执行：',
+    `1. 先调用 board_task({ action: "claim", id: "${id}" })，不要传 as；Board 会按你的 DSH agent 名识别。`,
+    '2. 完成工作后调用 board_task({ action: "complete", id: "...", result: "..." })。',
+    '3. 如果不能完成，使用 block 说明原因，不要把任务转交其他成员。',
+  ]
+    .filter(Boolean)
+    .join('\n')
+}
+
 export function parseDuration(value, now = Date.now()) {
   if (typeof value !== 'string' || !value.trim()) return null
   const text = value.trim()
@@ -180,6 +204,39 @@ export function createBoardStore({
   const saveState = () => t.meta.put('state', state)
   const collection = (name) => t[name].get('all')
   const saveCollection = (name, value) => t[name].put('all', value)
+
+  function cleanMemberHandle(value) {
+    const handle = String(value || '').trim().toLowerCase()
+    if (!/^[a-z][a-z0-9-]{0,31}$/.test(handle)) {
+      throw new Error('成员句柄需为 1-32 位小写字母/数字/中划线，且以字母开头')
+    }
+    return handle
+  }
+
+  function cleanAgentOptions(value) {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return null
+    const out = {}
+    for (const key of ['provider', 'model', 'reasoningEffort']) {
+      if (typeof value[key] === 'string' && value[key].trim()) out[key] = value[key].trim()
+    }
+    if (Number.isFinite(value.maxTokens) && value.maxTokens > 0) out.maxTokens = Math.floor(value.maxTokens)
+    return Object.keys(out).length ? out : null
+  }
+
+  function memberList() {
+    return array(collection('members'))
+      .filter((member) => member && typeof member.handle === 'string')
+      .sort((a, b) => String(a.name || a.handle).localeCompare(String(b.name || b.handle), 'zh-CN') || a.handle.localeCompare(b.handle))
+  }
+
+  function memberByHandle(value) {
+    const handle = String(value || '').trim().toLowerCase()
+    return memberList().find((member) => member.handle === handle) || null
+  }
+
+  function memberActorId(handle) {
+    return `${state.me.principal}+${handle}`
+  }
 
   function actorFor(profile) {
     const name = typeof profile === 'string' ? profile.trim() : ''
@@ -334,7 +391,7 @@ export function createBoardStore({
     if (!claimExpired(message?.task)) return message
     return {
       ...message,
-      task: { ...message.task, state: 'ready', claim: null },
+      task: { ...message.task, state: 'ready', claim: null, dispatch: null },
       labels: { ...object(message.labels), 'board.task': 'ready' },
     }
   }
@@ -436,12 +493,22 @@ export function createBoardStore({
       }
     }
     add(me.actor, me.kind, me.handle, me.name, me.avatar)
+    const addAssigned = (id) => {
+      if (typeof id !== 'string' || !id.startsWith(`${me.principal}+`)) return
+      const profile = id.slice(me.principal.length + 1)
+      if (!profile) return
+      const context = actorFor(profile)
+      add(id, context.author.kind, context.author.handle, context.author.name, context.author.avatar, context.author.via)
+    }
     for (const [, message] of t.messages.entries()) {
       const author = message.author || {}
       const by = message.by || {}
       const id = by.actor || (author.kind === 'person' ? by.principal : null)
-      if (!id) continue
-      add(id, author.kind || 'agent', author.handle, author.name, author.avatar, author.via)
+      if (id) add(id, author.kind || 'agent', author.handle, author.name, author.avatar, author.via)
+      if (message.task) {
+        addAssigned(message.task.for)
+        addAssigned(message.task.claim?.actor)
+      }
     }
     return [...actors.values()].sort((a, b) =>
       (a.name || '').localeCompare(b.name || '', 'zh-CN') || (a.handle || '').localeCompare(b.handle || ''),
@@ -479,6 +546,33 @@ export function createBoardStore({
       }
       for (const [name, fallback] of COLLECTION_TABLES) {
         if (t[name].get('all') === undefined) await t[name].put('all', fallback())
+      }
+      if (!state.membersSeeded) {
+        if (memberList().length === 0) {
+          const prefix = `${state.me.principal}+`
+          const seeded = []
+          for (const actor of actorList()) {
+            if (actor.kind !== 'agent' || !actor.id?.startsWith(prefix)) continue
+            const handle = actor.id.slice(prefix.length)
+            if (!/^[a-z][a-z0-9-]{0,31}$/.test(handle)) continue
+            seeded.push({
+              handle,
+              name: actor.name || handle,
+              role: handle,
+              instructions: '',
+              agentPreset: null,
+              agentOptions: null,
+              sessionId: null,
+              source: 'seed',
+              createdAt: nowIso(),
+              updatedAt: nowIso(),
+              createdBy: actor,
+            })
+          }
+          await t.members.put('all', seeded)
+        }
+        state.membersSeeded = true
+        await t.meta.put('state', state)
       }
     },
 
@@ -555,19 +649,24 @@ export function createBoardStore({
       })
     },
 
-    async createTask({ channel, text, as, tags, needs = [], notify = true, createdAt }) {
+    async createTask({ channel, text, as, tags, needs = [], assignee, notify = true, createdAt }) {
       return enqueue(async () => {
         const body = cleanText(text)
         if (!body.trim()) throw new Error('任务内容不能为空')
         const ch = cleanChannel(channel)
         if (!ch) throw new Error('任务频道不能为空')
         const context = actorFor(as)
+        const assigned = typeof assignee === 'string' ? assignee.trim().toLowerCase() : ''
+        if (assigned && !memberByHandle(assigned)) {
+          throw new Error(`成员 ${assigned} 不存在，请先用 board_member 创建`)
+        }
+        const assigneeContext = assigned ? actorFor(assigned) : null
         const id = nextMessageId()
         const task = {
           state: 'ready',
           owner: state.me.principal,
           by: context.by.actor,
-          for: null,
+          for: assigneeContext ? assigneeContext.by.actor : null,
           assignedBy: context.eventActor,
           needs: [...needs],
           needsBy: null,
@@ -576,6 +675,7 @@ export function createBoardStore({
           blocked: null,
           result: null,
           reason: null,
+          dispatch: null,
         }
         addTasksNeedsState(task, needs)
         const message = makeMessage({
@@ -615,6 +715,7 @@ export function createBoardStore({
         let previous = task.state
         if (claimExpired(task)) {
           task.claim = null
+          task.dispatch = null
           writeTaskState(message, task, 'ready')
           await t.messages.put(message.id, message)
           await pushEvent('task.expired', { epoch: task.epoch }, context.eventActor, message)
@@ -624,6 +725,9 @@ export function createBoardStore({
         switch (action) {
           case 'claim': {
             if (task.state !== 'ready') throw new Error(`任务状态 ${task.state} 不能认领`)
+            if (task.for && task.for !== actorId) {
+              throw new Error(`任务已指派给 ${String(task.for).split('+').pop()}`)
+            }
             task.claim = { actor: actorId, until: ISO(currentMs() + LEASE_MS) }
             writeTaskState(message, task, 'claimed')
             await pushEvent('task.claimed', { by: task.claim }, context.eventActor, message)
@@ -670,6 +774,7 @@ export function createBoardStore({
           case 'release': {
             if (task.state !== 'claimed' || task.claim?.actor !== actorId) throw new Error('只有认领者可以释放')
             task.claim = null
+            task.dispatch = null
             writeTaskState(message, task, 'ready')
             await pushEvent('task.released', {}, context.eventActor, message)
             break
@@ -679,6 +784,7 @@ export function createBoardStore({
             const next = array(needs)
             const stateName = addTasksNeedsState(task, next)
             task.state = stateName
+            task.dispatch = null
             writeTaskState(message, task, stateName)
             await pushEvent('task.needs_changed', { needs: next }, context.eventActor, message)
             break
@@ -913,6 +1019,97 @@ export function createBoardStore({
       }
     },
 
+    async saveMember({ handle, name, role, instructions, agentPreset, agentOptions, as, create = false }) {
+      return enqueue(async () => {
+        const normalized = cleanMemberHandle(handle)
+        const context = actorFor(as)
+        const members = memberList()
+        const index = members.findIndex((member) => member.handle === normalized)
+        if (create && index >= 0) throw new Error(`成员 ${normalized} 已存在`)
+        if (!create && index < 0) throw new Error(`成员 ${normalized} 不存在，请先 create`)
+        const previous = index >= 0 ? members[index] : null
+        const next = {
+          ...(previous || {}),
+          handle: normalized,
+          name: name === undefined ? (previous?.name || normalized) : (cleanTitle(name) || normalized),
+          role: role === undefined ? (previous?.role || normalized) : (cleanText(role).trim().slice(0, 120) || normalized),
+          instructions: instructions === undefined ? (previous?.instructions || '') : cleanText(instructions).slice(0, MAX_TEXT),
+          agentPreset: agentPreset === undefined ? (previous?.agentPreset || null) : (typeof agentPreset === 'string' && agentPreset.trim() ? agentPreset.trim().slice(0, 120) : null),
+          agentOptions: agentOptions === undefined ? (previous?.agentOptions || null) : cleanAgentOptions(agentOptions),
+          sessionId: previous?.sessionId || null,
+          source: previous?.source || 'manual',
+          createdAt: previous?.createdAt || nowIso(),
+          updatedAt: nowIso(),
+          createdBy: previous?.createdBy || context.eventActor,
+        }
+        const nextList = [...members]
+        if (index >= 0) nextList[index] = next
+        else nextList.push(next)
+        await t.members.put('all', nextList)
+        await pushEvent(
+          index >= 0 ? 'member.updated' : 'member.created',
+          { handle: normalized, role: next.role, agentPreset: next.agentPreset },
+          context.eventActor,
+          null,
+        )
+        return { ...next, actor: memberActorId(normalized) }
+      })
+    },
+
+    async removeMember({ handle, as }) {
+      return enqueue(async () => {
+        const normalized = cleanMemberHandle(handle)
+        if (normalized === 'lead') throw new Error('lead 是 Board root，不能移除')
+        const members = memberList()
+        const target = members.find((member) => member.handle === normalized)
+        if (!target) throw new Error(`成员 ${normalized} 不存在`)
+        const actor = memberActorId(normalized)
+        const open = [...t.messages.entries()].map(([, message]) => message)
+          .map(effectiveTaskMessage)
+          .filter((message) => message.task && message.task.for === actor && OPEN_STATES.has(message.task.state))
+        if (open.length) throw new Error(`成员 ${normalized} 还有 ${open.length} 个未完成任务`)
+        const context = actorFor(as)
+        await t.members.put('all', members.filter((member) => member.handle !== normalized))
+        await pushEvent('member.removed', { handle: normalized }, context.eventActor, null)
+        return target
+      })
+    },
+
+    async recordMemberDispatch({ handle, sessionId, taskId, mode, messageId, error, at }) {
+      return enqueue(async () => {
+        const normalized = cleanMemberHandle(handle)
+        const members = memberList()
+        const index = members.findIndex((member) => member.handle === normalized)
+        if (index < 0) return null
+        const member = {
+          ...members[index],
+          ...(sessionId ? { sessionId } : {}),
+          lastDispatch: {
+            at: at || nowIso(),
+            taskId: taskId || null,
+            mode: mode || null,
+            messageId: messageId || null,
+            error: error || null,
+          },
+        }
+        const nextList = [...members]
+        nextList[index] = member
+        await t.members.put('all', nextList)
+        return member
+      })
+    },
+
+    async recordTaskDispatch({ id, dispatch }) {
+      return enqueue(async () => {
+        const message = taskMessage(id)
+        const task = { ...message.task, dispatch: dispatch || null }
+        writeTaskState(message, task, task.state)
+        await t.messages.put(message.id, message)
+        await saveState()
+        return { message, task }
+      })
+    },
+
     read(query = {}) {
       const view = String(query.view || '')
       const limit = Math.max(1, Math.min(200, Number(query.limit) || 50))
@@ -969,10 +1166,22 @@ export function createBoardStore({
           return { channels: page, next: offset + limit < rows.length ? String(offset + limit) : null }
         }
         case 'actors': {
-          const rows = actorList()
+          const rows = actorList().filter((actor) => actor.kind === 'agent')
           const offset = Math.max(0, Number(query.cursor) || 0)
           const page = rows.slice(offset, offset + limit)
           return { actors: page, next: offset + limit < rows.length ? String(offset + limit) : null }
+        }
+        case 'members': {
+          const rows = memberList().map((member) => {
+            const actor = memberActorId(member.handle)
+            const tasks = [...t.messages.entries()].map(([, message]) => message)
+              .map(effectiveTaskMessage)
+              .filter((message) => message.task && message.task.for === actor && OPEN_STATES.has(message.task.state)).length
+            return { ...member, actor, tasks }
+          })
+          const offset = Math.max(0, Number(query.cursor) || 0)
+          const page = rows.slice(offset, offset + limit)
+          return { members: page, next: offset + limit < rows.length ? String(offset + limit) : null }
         }
         case 'tasks': {
           const channel = cleanChannel(query.channel)

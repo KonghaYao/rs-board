@@ -1,7 +1,7 @@
 {
   "name": "dsh-rs-board",
   "private": true,
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Board · DSH 原生会话镜像、消息、任务与收件箱",
   "license": "Apache-2.0",
   "type": "module",
@@ -20,10 +20,13 @@
     "client.js",
     "cordis.patch.yml",
     "README.md",
-    "scripts"
+    "scripts",
+    "CHANGELOG.md"
   ],
   "dsh": {
-    "bundle": { "patch": "./cordis.patch.yml" },
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
     "client": {
       "platform": "web",
       "inject": [
@@ -37,5 +40,7 @@
     "url": "git+https://github.com/KonghaYao/rs-board.git",
     "directory": "plugins/dsh-board"
   },
-  "scripts": { "test": "node --test test/*.test.js" }
+  "scripts": {
+    "test": "node --test test/*.test.js"
+  }
 }
