@@ -18,7 +18,6 @@ board-mcp = { path = "../board-mcp", optional = true }
 board-server = { path = "../board-server", optional = true }
 board-client = { path = "../board-client" }
 board-core = { path = "../board-core" }
-board-conformance = { path = "../board-conformance" }
 board-messages = { path = "../board-messages" }
 serde_json.workspace = true
 chrono.workspace = true

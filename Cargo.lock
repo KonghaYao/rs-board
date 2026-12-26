@@ -192,7 +192,6 @@ dependencies = [
  "anyhow",
  "base64 0.22.1",
  "board-client",
- "board-conformance",
  "board-core",
  "board-mcp",
  "board-messages",
@@ -227,20 +226,6 @@ dependencies = [
  "sha2 0.10.9",
  "tokio",
  "url",
-]
-
-[[package]]
-name = "board-conformance"
-version = "0.93.0"
-dependencies = [
- "anyhow",
- "board-client",
- "chrono",
- "reqwest",
- "serde_json",
- "tokio",
- "url",
- "uuid",
 ]
 
 [[package]]
@@ -1995,24 +1980,6 @@ name = "spin"
 version = "0.9.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3763264f6b73151db08c50ff20d7d8a0b8796e021cdea7ceedad07b80155fa0e"
-
-[[package]]
-name = "sqlite-sync"
-version = "0.93.0"
-dependencies = [
- "anyhow",
- "axum",
- "hex",
- "reqwest",
- "rusqlite",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "subtle",
- "tempfile",
- "tokio",
- "uuid",
-]
 
 [[package]]
 name = "stable_deref_trait"

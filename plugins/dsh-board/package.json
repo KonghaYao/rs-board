@@ -16,11 +16,9 @@
     "index.js",
     "domain.js",
     "native.js",
-    "snapshot.js",
     "client.js",
     "cordis.patch.yml",
-    "README.md",
-    "scripts"
+    "README.md"
   ],
   "dsh": {
     "bundle": { "patch": "./cordis.patch.yml" },

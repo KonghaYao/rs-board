@@ -282,45 +282,6 @@ fn ordered_deliveries_keep_secrets_out_of_queue_and_retry_before_replies() {
     .unwrap();
     assert!(lease(&mut s).is_none());
 }
-
-#[test]
-fn replay_restores_receipts_without_delivering_or_appending_events() {
-    let mut s = State::default();
-    let first = remote(&mut s);
-    let imported = write(&mut s, "/sync/imports", first.clone());
-    let id = imported["message"].as_str().unwrap();
-    let target = "work:C9";
-    let body = json!({"kind":"message","message":id,"target":target,"external":{"thread":"work:C9:2","message":"2"}});
-    write(
-        &mut s,
-        "/sync/receipts",
-        json!({"kind":"thread","targetKind":"channel","message":id,"target":target,"cause":"request"}),
-    );
-    write(&mut s, "/sync/receipts", body.clone());
-    write(
-        &mut s,
-        "/sync/receipts",
-        json!({"kind":"files","message":id,"target":target,"files":["F9"]}),
-    );
-    let seq = s.seq;
-    let events = s.events.clone();
-    let copies = get(&mut s, &format!("/sync/copies?message={id}"));
-    let registration = s.extra.sync["registrations"].clone();
-    s.extra.sync = json!({"registrations":registration});
-    board_sync::replay(&mut s).unwrap();
-    assert_eq!(get(&mut s, &format!("/sync/copies?message={id}")), copies);
-    assert_eq!(
-        get(&mut s, "/sync/find?thread=work:C9:2&message=2")["message"],
-        id
-    );
-    assert_eq!(get(&mut s, "/sync/find?post=post-1")["message"], id);
-    assert_eq!(write(&mut s, "/sync/imports", first), imported);
-    write(&mut s, "/sync/receipts", body);
-    assert_eq!(s.seq, seq);
-    assert_eq!(s.events, events);
-    assert!(lease(&mut s).is_none());
-}
-
 #[test]
 fn profile_updates_keep_earlier_event_snapshots_and_link_previews() {
     let mut s = State::default();
@@ -456,22 +417,4 @@ fn observing_a_batch_backfills_each_message_once_for_each_route() {
     assert_eq!(first["place"], "chat:C1");
     assert_eq!(second["place"], "chat:C2");
     assert!(lease(&mut s).is_none());
-}
-
-#[test]
-fn replay_recovers_a_remote_profile_even_when_the_version_row_is_absent() {
-    let mut s = State::default();
-    let source = remote(&mut s);
-    let root = write(&mut s, "/sync/imports", source);
-    let id = root["message"].as_str().unwrap();
-    let event = s.events.iter_mut().find(|e| e.id == id).unwrap();
-    assert_eq!(event.kind, board_core::EventKind::MessagePosted);
-    event.message = None;
-    event.by = None;
-    let expected = s.extra.sync["copies"][id].clone();
-    s.extra.sync = Value::Null;
-    board_sync::replay(&mut s).unwrap();
-    assert_eq!(s.extra.sync["copies"][id], expected);
-    assert_eq!(s.extra.sync["byMessage"]["work:C:1"]["1"], id);
-    assert_eq!(s.extra.sync["byThread"]["work:C:1"], s.messages[id].thread);
 }

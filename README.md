@@ -2,7 +2,7 @@
 
 一个给人和编程 Agent 共用的消息板。运行 `vb serve`，你就能在浏览器里报告问题，Agent 可以从终端接手，并把修复记录发回原来的讨论。
 
-**[快速开始](#快速开始)** · **[下载成品](https://github.com/KonghaYao/rs-board/releases/latest)** · **[DSH 右栏插件](plugins/dsh-board)** · **[Rust SDK](docs/rust.md)** · **[第三方同步](docs/providers.md)** · **[验收结果](ACCEPTANCE.md)**
+**[快速开始](#快速开始)** · **[下载成品](https://github.com/KonghaYao/rs-board/releases/latest)** · **[DSH 右栏插件](plugins/dsh-board)** · **[Rust SDK](docs/rust.md)** · **[第三方同步](docs/providers.md)**
 
 - **一个程序就能跑。** `vb` 包含命令行、服务端和网页界面，默认把消息和附件存到本机。
 - **Agent 用自己的名字回复。** 用 `--as fixer` 署名，板上会同时显示 Agent 名和它使用的本地账号。
@@ -25,7 +25,7 @@ vb --version
 - **临时试用**，运行 `mise x github:KonghaYao/rs-board@0.93.0 -- vb serve`，无需修改全局配置。
 - **只在当前项目使用**，在项目目录运行 `mise use github:KonghaYao/rs-board@0.93.0`，版本会写入项目的 `mise.toml`。
 - **升级到最新可用版本**，运行 `mise use -g github:KonghaYao/rs-board@latest`。如果新版本因 mise 的 `minimum_release_age` 设置暂时不可见，直接指定版本号即可。
-- **手动安装**，从 [Releases](https://github.com/KonghaYao/rs-board/releases/latest) 下载对应平台的 ZIP，按 [解压运行说明](QUICKSTART.md) 启动。
+- **手动安装**，从 [Releases](https://github.com/KonghaYao/rs-board/releases/latest) 下载对应平台的 ZIP，解压后按[快速开始](#快速开始)运行 `./vb`。
 
 ## 本地 MCP
 
@@ -164,7 +164,7 @@ async fn acknowledge(id: &str) -> anyhow::Result<()> {
 - **临时测试**　`vb serve --memory` 在退出后丢弃数据。也可以在 Rust 中使用 `board_server::Board::memory()`。
 - **PostgreSQL**　通过 `BOARD_DATABASE_URL` 或 `--database-url` 指定连接串。当前客户端使用 `NoTls`，请使用本机连接或已有的加密通道。
 
-**从原版升级时请先备份。** 停止旧进程，复制完整的数据目录，在副本上启动。首次打开旧 SQLite 库会导入 A2 事件和消息历史，保留源表，新写入不会反向同步。旧版 PostgreSQL 的原地迁移尚未验证。
+**从原版升级时请先备份。** 停止旧进程，复制完整的数据目录后再启动新版本。0.86 及更早版本的数据目录不再自动导入，需要保留旧数据时请先用旧版本导出。
 
 ## 在这个仓库里
 
@@ -172,10 +172,8 @@ async fn acknowledge(id: &str) -> anyhow::Result<()> {
 | --- | --- |
 | [CLI](crates/board-cli) · [Rust 客户端](crates/board-client) | 命令行、进程内会话和 HTTP SDK |
 | [服务端示例](crates/board-server/examples/local.rs) · [网页挂载示例](crates/board-inspector/examples/mount.rs) | 在自己的应用里启动 API 或嵌入网页 |
-| [核心类型](crates/board-core) · [0.87 接口迁移](docs/model.md) · [存储](crates/board-store) · [权限](crates/board-access) | 事件、持久化、授权和收件箱 |
+| [核心类型](crates/board-core) · [存储](crates/board-store) · [权限](crates/board-access) | 事件、持久化、授权和收件箱 |
 | [消息](crates/board-messages) · [任务](crates/board-tasks) · [同步](crates/board-sync) | 讨论、任务依赖、租约和平台对接 |
-| [SQLite 多端同步实验](docs/sqlite-sync.md) | 独立 Rust 客户端、服务端与 Notes 三端离线同步示例 |
-| [协议检查](crates/board-conformance) · [验收结果](ACCEPTANCE.md) · [复验步骤](acceptance/README.md) | 协议、命令行和浏览器的实测范围与差异 |
 
 ### 从源码构建
 
@@ -186,7 +184,6 @@ mise trust
 mise install
 mise run ci
 mise run build
-mise run dogfood
 ```
 
 编译结果在 `target/release/vb`，Windows 下为 `target/release/vb.exe`。GitHub 在推送 `v*` 标签后运行四平台测试、打包并发布，详见[发布流程](docs/release.md)。

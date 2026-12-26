@@ -54,7 +54,7 @@ async fn main() -> Result<()> {
 
 沿用宿主的 Tokio 运行时，在应用启动时创建一次 `Client::sqlite(data_dir).await?`，将它保存到应用状态，按需克隆给请求处理器和后台任务。只需要本地 API 时启用 `local` 即可，无需启动 `vb`、监听端口或安装 PostgreSQL。
 
-宿主使用 SQLx 0.9 的 SQLite 驱动时，可以保留自己的连接池。Board 用 `rusqlite 0.32.1` 管理独立的数据目录，两者链接同一份 `libsqlite3-sys 0.30.1`。应用可以在自己的表中保存 Board 返回的消息或任务 ID，读取时调用 `client.thread(&id).await?`。两边各自提交事务，不共享数据库连接。完整的[运行示例](../acceptance/rust-consumer/src/main.rs)展示了如何保存任务 ID，再重开 Board 查询任务。
+宿主使用 SQLx 0.9 的 SQLite 驱动时，可以保留自己的连接池。Board 用 `rusqlite 0.32.1` 管理独立的数据目录，两者链接同一份 `libsqlite3-sys 0.30.1`。应用可以在自己的表中保存 Board 返回的消息或任务 ID，读取时调用 `client.thread(&id).await?`。两边各自提交事务，不共享数据库连接。
 
 ## 注入自己的存储后端
 
@@ -170,14 +170,6 @@ cargo run -p rs-board --features inspector --example host
 
 需要在无人请求时触发定时任务或同步时，保持 `let worker = board.start_background();` 返回的句柄存活。停止时调用 `worker.shutdown().await?` 等待正在执行的工作结束。丢弃句柄只会发送停止信号。
 
-## 从旧接口迁移与复验
+## 从旧接口迁移
 
-已有的 `board_client::Board` 可直接用 `Client::from(existing)` 包装。底层能力分别从 `rs_board::http`、`rs_board::server`、`rs_board::store`、`rs_board::core` 访问。尚未封装为强类型方法的 JSON 接口可以调用 `get` 和 `send`。原有分包和 CLI 仍可使用。数据结构见[模型文档](model.md)。
-
-独立的 [Cargo 消费示例](../acceptance/rust-consumer)覆盖进程内与 HTTP 交叉读写。以下命令分别验证本地路径、发布标签以及数据库并发初始化。最后一条需要将 `BOARD_TEST_POSTGRES` 指向全新的临时 PostgreSQL 库。
-
-```sh
-mise run consumer
-python3 scripts/check_consumer.py --tag v0.91.0
-python3 scripts/check_consumer.py --postgres
-```
+已有的 `board_client::Board` 可直接用 `Client::from(existing)` 包装。底层能力分别从 `rs_board::http`、`rs_board::server`、`rs_board::store`、`rs_board::core` 访问。尚未封装为强类型方法的 JSON 接口可以调用 `get` 和 `send`。原有分包和 CLI 仍可使用。

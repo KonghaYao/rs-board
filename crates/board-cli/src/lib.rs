@@ -17,7 +17,6 @@ mod embedded;
 pub use embedded::{
     ClaimStore, MemoryClaims, ReadFile, Session, VbOptions, VbResult, WriteFile, vb,
 };
-mod conformance;
 mod failure;
 #[cfg(feature = "standalone")]
 mod hooks;
@@ -372,7 +371,6 @@ impl Args {
             | "edit" | "delete" | "label" | "react" | "typing" => {
                 messages::dispatch(self, &api).await?
             }
-            "conformance" => return conformance::check(self, &api).await,
             _ => admin::dispatch(self, &api).await?,
         }
         Ok(0)

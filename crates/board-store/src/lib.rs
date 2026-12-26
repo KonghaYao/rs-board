@@ -1,7 +1,6 @@
 //! A transaction locks one board, then commits its materialized view and new events together.
 //! The event log is append-only. Values handed to a failed transaction never become visible.
 mod backend;
-mod legacy;
 #[doc(hidden)]
 pub use backend::EmbeddedStore;
 pub use backend::{Backend, BoardTx, ChangeSet, StoredBoard};
@@ -239,22 +238,10 @@ impl Store {
     pub fn sqlite(dir: impl AsRef<Path>) -> Result<Self> {
         let dir = dir.as_ref();
         std::fs::create_dir_all(dir).map_err(io)?;
-        if dir.join("board.db").exists() && !dir.join("local.db").exists() {
-            for suffix in ["", "-wal", "-shm"] {
-                let old = dir.join(format!("board.db{suffix}"));
-                if old.exists() {
-                    std::fs::rename(old, dir.join(format!("local.db{suffix}"))).map_err(io)?;
-                }
-            }
-            if dir.join("attachments").exists() && !dir.join("local").exists() {
-                std::fs::rename(dir.join("attachments"), dir.join("local")).map_err(io)?;
-            }
-        }
-        let mut db = Connection::open(dir.join("local.db")).map_err(io)?;
+        let db = Connection::open(dir.join("local.db")).map_err(io)?;
         db.busy_timeout(Duration::from_secs(5)).map_err(io)?;
         enable_wal(&db)?;
         db.execute_batch(SQLITE).map_err(io)?;
-        legacy::import(&mut db, &dir.join("local/board/attachments"))?;
         Ok(Self::from_backend(Builtin::Sqlite {
             db,
             files: dir.join("local/board/attachments"),

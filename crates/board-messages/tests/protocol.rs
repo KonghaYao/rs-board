@@ -420,51 +420,6 @@ fn scoped_links_and_files_respect_the_readers_current_channels() {
     send(s, &format!("/messages/{shared}/delete"), json!({}));
     assert!(!attachment_readable(s, &reader, id));
 }
-
-#[test]
-fn original_schedule_log_resumes_at_its_next_unsent_occurrence() {
-    use board_messages::replay_schedule;
-    let s = &mut fixture();
-    let root = post(s, json!({"channel":"renamed","text":"root"}));
-    let now = millis();
-    let by = Request::default().by;
-    let payload = json!({"channel":"before","re":root.parse::<u64>().unwrap(),"text":"later","labels":{},"noSync":true,
-        "first":now-60_000,"every":60_000,"until":null,"times":2,
-        "as":{"author":by,"principal":{"id":by.principal},"actor":{"id":by.actor,"handle":"agent","kind":"person","name":"agent","avatar":null}}});
-    replay_schedule(s, "schedule.created", 1, &payload, now);
-    let fired = json!({"id":1,"message":17,"n":0,"next":now-1000});
-    replay_schedule(s, "schedule.fired", 2, &fired, now);
-    replay_schedule(s, "schedule.fired", 3, &fired, now);
-    replay_schedule(s, "schedule.created", 4, &payload, now);
-    replay_schedule(
-        s,
-        "schedule.canceled",
-        5,
-        &json!({"id":4,"by":by,"reason":"canceled"}),
-        now,
-    );
-    let before = get(s, "/schedules");
-    assert_eq!(before["schedules"].as_array().unwrap().len(), 1);
-    let first = &before["schedules"][0];
-    assert_eq!(first["id"], "s1");
-    assert_eq!(first["channel"], "renamed");
-    assert_eq!(first["re"], root);
-    assert_eq!(first["last"], "17");
-    assert_eq!(first["sent"], 1);
-    tick(s);
-    tick(s);
-    let thread = get(s, &format!("/messages/{root}"));
-    assert_eq!(thread["replies"].as_array().unwrap().len(), 1);
-    assert_eq!(thread["replies"][0]["schedule"], json!({"id":"s1","n":1}));
-    let history = get(s, "/schedules?all=1");
-    assert_eq!(history["schedules"][0]["state"], "done");
-    assert_eq!(history["schedules"][1]["state"], "canceled");
-    assert_eq!(
-        send(s, "/schedules", json!({"re":root,"text":"new","in":"1d"}))["schedule"]["id"],
-        "s7"
-    );
-}
-
 #[test]
 fn retry_reports_the_mentions_the_original_post_actually_kept() {
     let s = &mut fixture();

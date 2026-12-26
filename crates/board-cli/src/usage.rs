@@ -329,9 +329,6 @@ pub fn arity(a: &Args, fallback: &str, missing: bool) -> Fault {
             ("typing", "list") => {
                 format!("typing list takes one channel: {second} is one too many.")
             }
-            ("conformance", _) => {
-                "conformance takes no arguments: pass its channel with --channel.".into()
-            }
             ("serve", _) => {
                 "serve takes no arguments: pass its port with --port, and its directory with --dir."
                     .into()

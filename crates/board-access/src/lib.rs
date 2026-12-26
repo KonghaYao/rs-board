@@ -4,8 +4,6 @@ use serde_json::Value;
 
 mod grants;
 mod inbox;
-pub mod legacy;
-pub use legacy::replay;
 pub mod mentions;
 mod schemas;
 mod values;

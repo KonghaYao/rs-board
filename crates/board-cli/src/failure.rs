@@ -71,7 +71,6 @@ pub fn doing(a: &Args) -> String {
         ("tail", _) => format!("follow {target}"),
         ("wait", _) => format!("wait on {target}"),
         ("whoami", _) => "reach the board".into(),
-        ("conformance", _) => "check the board".into(),
         (
             "sources" | "schemas" | "grants" | "tasks" | "actors" | "channels" | "schedules"
             | "syncs",

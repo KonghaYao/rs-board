@@ -13,8 +13,6 @@ pub mod providers;
 mod reads;
 mod receipts;
 pub use reads::{ProviderRead, prepare_read};
-mod replay;
-pub use replay::replay;
 mod webhooks;
 pub use webhooks::{Webhook, jira_events};
 

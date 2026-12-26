@@ -13,10 +13,6 @@ run = "cargo clippy --locked --workspace --all-targets --all-features -- -D warn
 description = "Run unit, integration and documentation tests"
 run = "cargo test --locked --workspace --all-features"
 
-[tasks.consumer]
-description = "Run a standalone Cargo app outside the workspace"
-run = "python scripts/check_consumer.py"
-
 [tasks.ci]
 description = "Run the native CI suite"
 run = [
@@ -38,15 +34,3 @@ run = "cargo build --locked --release --bin vb"
 description = "Build and smoke-test VB_TARGET, then zip the executable and notices"
 run = "python scripts/package_release.py"
 
-[tasks.dogfood]
-description = "Use the native CLI as both client and server"
-depends = ["build"]
-run = "python acceptance/native.py"
-
-[tasks.notes-dogfood]
-description = "Run the SQLite SDK tests and three native Notes clients against syncd"
-run = [
-  "cargo test --locked -p sqlite-sync",
-  "cargo build --locked -p sqlite-sync --bins",
-  "python acceptance/sqlite_notes.py",
-]

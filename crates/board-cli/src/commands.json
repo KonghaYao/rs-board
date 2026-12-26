@@ -1906,26 +1906,6 @@
       ]
     },
     {
-      "group": "messages",
-      "name": "conformance",
-      "description": "check that a board you name speaks the protocol (1 if a check fails): it posts, and deletes what it posted",
-      "arguments": [],
-      "options": [
-        {
-          "name": "channel",
-          "type": "string",
-          "value": "c",
-          "description": "the channel to check in (default: conformance)"
-        }
-      ],
-      "examples": [
-        {
-          "name": "check the board",
-          "value": "conformance"
-        }
-      ]
-    },
-    {
       "group": "agents",
       "name": "tasks",
       "description": "open tasks, oldest first: threads agents are to do, each with a state the board keeps",
