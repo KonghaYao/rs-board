@@ -262,6 +262,8 @@ dependencies = [
  "base64 0.22.1",
  "rmcp",
  "rs-board",
+ "schemars",
+ "serde",
  "serde_json",
  "tempfile",
  "tokio",
