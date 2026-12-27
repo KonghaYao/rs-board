@@ -280,7 +280,7 @@ fn recover(a: &mut Args, error: clap::Error, partial: &ArgMatches) -> Result<()>
         _ => return Err(diagnostic(error, a).into()),
     }
     validate(a, partial)?;
-    if !a.has("help") && !a.has("version") && a.cmd != "typing" {
+    if !a.has("help") && !a.has("version") {
         let sub = c.find_subcommand(&a.sub);
         return Err(usage_errors::arity(
             a,

@@ -183,6 +183,21 @@ mod tests {
         assert!(parse("tasks run 42 43 -- echo").is_err());
     }
     #[test]
+    fn only_explicit_defaults_replace_parent_commands() {
+        let a = parse("typing 42 checking results --lease 20s --as ci").unwrap();
+        assert_eq!(a.sub, "");
+        assert_eq!(a.pos, ["42", "checking", "results"]);
+        assert_eq!(parse("typing list").unwrap().sub, "list");
+        assert!(parse("typing").is_err());
+        assert!(parse("typing list dev extra").is_err());
+        for command in ["tasks", "inbox", "schedule dev tomorrow --in 1d"] {
+            assert_eq!(parse(command).unwrap().sub, "", "{command}");
+        }
+        for command in ["projects", "channels", "grants", "schemas"] {
+            assert_eq!(parse(command).unwrap().sub, "list", "{command}");
+        }
+    }
+    #[test]
     fn projects_default_to_filtered_list_and_validate_subcommands() {
         let a = parse("projects --state archived --q release").unwrap();
         assert_eq!(a.sub, "list");
