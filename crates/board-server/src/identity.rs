@@ -199,9 +199,10 @@ mod tests {
     use super::*;
 
     fn request(headers: Value) -> Request {
-        let mut r = Request::default();
-        r.headers = headers;
-        r
+        Request {
+            headers,
+            ..Request::default()
+        }
     }
 
     #[test]
