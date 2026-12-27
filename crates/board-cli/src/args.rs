@@ -244,7 +244,7 @@ impl Args {
             args.pos.remove(subpos);
         } else if !args.has("help") {
             let unknown = match args.cmd.as_str() {
-                "inbox" | "grants" | "schemas" => args.arg(0),
+                "inbox" | "grants" | "schemas" | "projects" => args.arg(0),
                 "sources" => args.arg(1),
                 "channels" | "tasks" if args.pos.len() > 1 => args.arg(0),
                 "hooks" => Some(args.arg(0).unwrap_or("")),

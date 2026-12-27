@@ -176,6 +176,7 @@ fn stopped(a: &Args, timed_out: bool) -> Fault {
         a.sub.as_str(),
         "create" | "update" | "rename" | "revoke" | "cancel" | "join"
     ) || a.cmd == "tasks" && !a.sub.is_empty()
+        || a.cmd == "projects" && !matches!(a.sub.as_str(), "list" | "show")
     {
         f.doc["hint"] = json!("It may have happened anyway: read before you run it again.")
     }

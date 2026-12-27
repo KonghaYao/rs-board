@@ -36,6 +36,12 @@ pub fn doing(a: &Args) -> String {
         ("schedule", "cancel") => format!("cancel schedule {target}"),
         ("schedule", _) => format!("schedule a message in {named}"),
         ("channels", "create" | "rename") => format!("{sub} {target}"),
+        ("projects", "list") => "list projects".into(),
+        ("projects", "add" | "update" | "remove") => {
+            format!("{sub} a resource in project {target}")
+        }
+        ("projects", "unshare") => format!("revoke access to project {target}"),
+        ("projects", _) => format!("{sub} project {target}"),
         ("tasks", "") if !a.pos.is_empty() => format!("list tasks in {target}"),
         ("tasks", "claim" | "run") if a.has("ready") => format!("claim a task in {target}"),
         ("tasks", "claim" | "run") => format!("claim task {message}"),
@@ -199,6 +205,12 @@ fn classify(a: &Args, f: &Fault) -> Fault {
             } else {
                 remote(specific("not_found"), &headline)
             }
+        }
+        (409, _) if a.cmd == "projects" && a.sub != "create" => {
+            remote(specific("conflict"), &headline).next(
+                "Check the current version and resources",
+                &["vb", "projects", "show", name],
+            )
         }
         (409, "newer_message") if a.has("after") => {
             let after = id(a.get("after").unwrap());

@@ -993,6 +993,422 @@
     },
     {
       "group": "the board",
+      "name": "projects",
+      "description": "Organize instructions, notes, rules, links, threads and files. Without a command, list active projects. Members are Board principals, shared across their profiles.",
+      "options": [
+        {
+          "name": "state",
+          "type": "string",
+          "value": "state",
+          "description": "active (default), archived or all"
+        },
+        {
+          "name": "q",
+          "type": "string",
+          "value": "text",
+          "description": "search projects"
+        }
+      ],
+      "subcommands": [
+        {
+          "name": "list",
+          "description": "list your projects, pinned first",
+          "options": [
+            {
+              "name": "state",
+              "type": "string",
+              "value": "state",
+              "description": "active (default), archived or all"
+            },
+            {
+              "name": "q",
+              "type": "string",
+              "value": "text",
+              "description": "search projects"
+            }
+          ],
+          "default": true
+        },
+        {
+          "name": "create",
+          "description": "create a private project and print its ID",
+          "arguments": [
+            {
+              "name": "name",
+              "required": true
+            }
+          ],
+          "options": [
+            {
+              "name": "description",
+              "type": "string",
+              "value": "text",
+              "description": "short description"
+            },
+            {
+              "name": "instructions",
+              "type": "string",
+              "value": "text",
+              "description": "project instructions, or - to read from stdin"
+            }
+          ],
+          "examples": [
+            {
+              "name": "start a project",
+              "value": "projects create Checkout --instructions \"Review refunds first\""
+            }
+          ]
+        },
+        {
+          "name": "show",
+          "description": "read a project, its version, members and resources",
+          "arguments": [
+            {
+              "name": "project",
+              "required": true
+            }
+          ]
+        },
+        {
+          "name": "edit",
+          "description": "update project details, keeping omitted fields",
+          "arguments": [
+            {
+              "name": "project",
+              "required": true
+            }
+          ],
+          "options": [
+            {
+              "name": "name",
+              "type": "string",
+              "value": "name",
+              "description": "new name"
+            },
+            {
+              "name": "description",
+              "type": "string",
+              "value": "text",
+              "description": "short description"
+            },
+            {
+              "name": "instructions",
+              "type": "string",
+              "value": "text",
+              "description": "project instructions, or - to read from stdin"
+            },
+            {
+              "name": "if-version",
+              "type": "string",
+              "value": "N",
+              "description": "only write if the project still has this version"
+            }
+          ]
+        },
+        {
+          "name": "add",
+          "description": "add one resource and print its ID. Notes, rules and links require a name. Threads and attachments default to their source name.",
+          "arguments": [
+            {
+              "name": "project",
+              "required": true
+            },
+            {
+              "name": "name",
+              "required": false
+            }
+          ],
+          "options": [
+            {
+              "name": "note",
+              "type": "string",
+              "value": "text",
+              "description": "note text, or - to read from stdin"
+            },
+            {
+              "name": "rule",
+              "type": "string",
+              "value": "text",
+              "description": "rule text, or - to read from stdin"
+            },
+            {
+              "name": "glob",
+              "type": "string",
+              "value": "pattern",
+              "description": "path scope for --rule",
+              "multiple": true
+            },
+            {
+              "name": "link",
+              "type": "string",
+              "value": "url",
+              "description": "HTTP or HTTPS link"
+            },
+            {
+              "name": "thread",
+              "type": "string",
+              "value": "id",
+              "description": "reference a thread by its root message ID"
+            },
+            {
+              "name": "attachment",
+              "type": "string",
+              "value": "id",
+              "description": "reference an existing Board attachment"
+            },
+            {
+              "name": "attach",
+              "type": "string",
+              "value": "file",
+              "description": "upload a new Board attachment and reference it"
+            },
+            {
+              "name": "if-version",
+              "type": "string",
+              "value": "N",
+              "description": "only write if the project still has this version"
+            }
+          ],
+          "examples": [
+            {
+              "name": "save a note",
+              "value": "projects add <project> Brief --note \"Verify order totals\""
+            },
+            {
+              "name": "scope a rule to Rust files",
+              "value": "projects add <project> Tests --rule \"Use fixtures\" --glob \"src/**/*.rs\""
+            },
+            {
+              "name": "link a discussion",
+              "value": "projects add <project> --thread 42"
+            },
+            {
+              "name": "upload a document",
+              "value": "projects add <project> --attach brief.pdf"
+            }
+          ]
+        },
+        {
+          "name": "update",
+          "description": "replace one resource by ID. Pass its full contents as for add.",
+          "arguments": [
+            {
+              "name": "project",
+              "required": true
+            },
+            {
+              "name": "resource",
+              "required": true
+            },
+            {
+              "name": "name",
+              "required": false
+            }
+          ],
+          "options": [
+            {
+              "name": "note",
+              "type": "string",
+              "value": "text",
+              "description": "note text, or - to read from stdin"
+            },
+            {
+              "name": "rule",
+              "type": "string",
+              "value": "text",
+              "description": "rule text, or - to read from stdin"
+            },
+            {
+              "name": "glob",
+              "type": "string",
+              "value": "pattern",
+              "description": "path scope for --rule",
+              "multiple": true
+            },
+            {
+              "name": "link",
+              "type": "string",
+              "value": "url",
+              "description": "HTTP or HTTPS link"
+            },
+            {
+              "name": "thread",
+              "type": "string",
+              "value": "id",
+              "description": "reference a thread by its root message ID"
+            },
+            {
+              "name": "attachment",
+              "type": "string",
+              "value": "id",
+              "description": "reference an existing Board attachment"
+            },
+            {
+              "name": "attach",
+              "type": "string",
+              "value": "file",
+              "description": "upload a new Board attachment and reference it"
+            },
+            {
+              "name": "if-version",
+              "type": "string",
+              "value": "N",
+              "description": "only write if the project still has this version"
+            }
+          ],
+          "examples": [
+            {
+              "name": "replace the note and keep its ID",
+              "value": "projects update <project> <resource> Brief --note \"Verify refunds\""
+            }
+          ]
+        },
+        {
+          "name": "remove",
+          "description": "remove a project resource, keeping the original thread or file",
+          "arguments": [
+            {
+              "name": "project",
+              "required": true
+            },
+            {
+              "name": "resource",
+              "required": true
+            }
+          ],
+          "options": [
+            {
+              "name": "if-version",
+              "type": "string",
+              "value": "N",
+              "description": "only write if the project still has this version"
+            }
+          ]
+        },
+        {
+          "name": "archive",
+          "description": "archive a project and keep its resources",
+          "arguments": [
+            {
+              "name": "project",
+              "required": true
+            }
+          ],
+          "options": [
+            {
+              "name": "if-version",
+              "type": "string",
+              "value": "N",
+              "description": "only write if the project still has this version"
+            }
+          ]
+        },
+        {
+          "name": "restore",
+          "description": "restore an archived project",
+          "arguments": [
+            {
+              "name": "project",
+              "required": true
+            }
+          ],
+          "options": [
+            {
+              "name": "if-version",
+              "type": "string",
+              "value": "N",
+              "description": "only write if the project still has this version"
+            }
+          ]
+        },
+        {
+          "name": "pin",
+          "description": "pin a project to the top of your list",
+          "arguments": [
+            {
+              "name": "project",
+              "required": true
+            }
+          ],
+          "options": [
+            {
+              "name": "if-version",
+              "type": "string",
+              "value": "N",
+              "description": "only write if the project still has this version"
+            }
+          ]
+        },
+        {
+          "name": "unpin",
+          "description": "unpin a project from your list",
+          "arguments": [
+            {
+              "name": "project",
+              "required": true
+            }
+          ],
+          "options": [
+            {
+              "name": "if-version",
+              "type": "string",
+              "value": "N",
+              "description": "only write if the project still has this version"
+            }
+          ]
+        },
+        {
+          "name": "share",
+          "description": "give a principal viewer or editor access. Use the principal from vb whoami --json.",
+          "arguments": [
+            {
+              "name": "project",
+              "required": true
+            },
+            {
+              "name": "principal",
+              "required": true
+            },
+            {
+              "name": "role",
+              "required": true
+            }
+          ],
+          "options": [
+            {
+              "name": "if-version",
+              "type": "string",
+              "value": "N",
+              "description": "only write if the project still has this version"
+            }
+          ]
+        },
+        {
+          "name": "unshare",
+          "description": "remove a principal's access",
+          "arguments": [
+            {
+              "name": "project",
+              "required": true
+            },
+            {
+              "name": "principal",
+              "required": true
+            }
+          ],
+          "options": [
+            {
+              "name": "if-version",
+              "type": "string",
+              "value": "N",
+              "description": "only write if the project still has this version"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "group": "the board",
       "name": "schemas",
       "description": "schemas for structured data: versions that never change",
       "arguments": [],

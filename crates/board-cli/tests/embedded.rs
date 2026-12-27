@@ -4,7 +4,7 @@ use board_client::Board;
 use serde_json::{Value, json};
 use std::time::Duration;
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
     sync::watch,
     time::timeout,
@@ -22,14 +22,14 @@ async fn fixture() -> (TcpListener, Session) {
     (listener, Session::new(board))
 }
 
-async fn headers(listener: &TcpListener) -> (TcpStream, String) {
+async fn headers(listener: &TcpListener) -> (BufReader<TcpStream>, String) {
     let (stream, _) = listener.accept().await.unwrap();
     let mut reader = BufReader::new(stream);
     let mut request = String::new();
     while !request.ends_with("\r\n\r\n") {
         assert_ne!(reader.read_line(&mut request).await.unwrap(), 0);
     }
-    (reader.into_inner(), request.to_ascii_lowercase())
+    (reader, request.to_ascii_lowercase())
 }
 
 fn error(out: &VbResult, expected: u8) -> Value {
@@ -152,4 +152,47 @@ async fn refuses_only_the_canonical_command_and_handles_ambiguous_option_arity()
         )
         .await;
     assert_eq!(error(&rejected, 2)["reason"], "invalid_arguments");
+}
+
+#[tokio::test]
+async fn project_text_uses_the_embedded_input_provider() {
+    let (listener, session) = fixture().await;
+    let args = [
+        "projects", "add", "proj_1", "Design", "--note", "-", "--json",
+    ];
+    let unavailable = session.vb(args, VbOptions::default()).await;
+    assert_eq!(error(&unavailable, 2)["reason"], "not_available");
+    let input = "First line\nSecond line";
+    let serve = async {
+        let (mut socket, headers) = headers(&listener).await;
+        assert!(headers.starts_with("post /api/board/projects/proj_1/resources "));
+        assert!(headers.contains("\r\nx-board-can: dev=read,post\r\n"));
+        let size = headers
+            .lines()
+            .find_map(|line| line.strip_prefix("content-length: "))
+            .unwrap();
+        let mut sent = vec![0; size.parse().unwrap()];
+        socket.read_exact(&mut sent).await.unwrap();
+        let sent: Value = serde_json::from_slice(&sent).unwrap();
+        assert_eq!(sent, json!({"name":"Design","kind":"note","value":input}));
+        let body = json!({"resourceId":"res_1","project":{"id":"proj_1"}}).to_string();
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        socket.write_all(response.as_bytes()).await.unwrap();
+    };
+    let write = session.vb(
+        args,
+        VbOptions {
+            stdin: Some(input.into()),
+            ..Default::default()
+        },
+    );
+    let (_, result) = timeout(LIMIT, async { tokio::join!(serve, write) })
+        .await
+        .unwrap();
+    assert_eq!(result.code, 0, "{result:?}");
+    let doc: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(doc["resourceId"], "res_1");
 }

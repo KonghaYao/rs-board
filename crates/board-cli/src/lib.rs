@@ -23,6 +23,7 @@ mod failure;
 mod hooks;
 mod http;
 mod messages;
+mod projects;
 mod render;
 mod tasks;
 use anyhow::{Context, Result, ensure};
@@ -367,6 +368,7 @@ impl Args {
                 .await?
             }
             "download" => api.download(self).await?,
+            "projects" => projects::dispatch(self, &api).await?,
             "tasks" => return tasks::dispatch(self, &api).await,
             "inbox" | "wait" | "tail" | "read" | "post" | "reply" | "schedule" | "schedules"
             | "edit" | "delete" | "label" | "react" | "typing" => {
