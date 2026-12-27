@@ -97,7 +97,10 @@ impl Args {
 fn usage(c: &Command, sub: Option<&Command>) -> String {
     let mut s = c.get_name().to_owned();
     if let Some(sc) = sub {
-        for p in c.get_positionals().filter(|a| a.get_help_heading() == Some("before-subcommand")) {
+        for p in c
+            .get_positionals()
+            .filter(|a| a.get_help_heading() == Some("before-subcommand"))
+        {
             s.push_str(&format!(" <{}>", value(p)));
         }
         s.push(' ');

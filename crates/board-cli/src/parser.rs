@@ -42,11 +42,14 @@ static PARSER: LazyLock<Command> = LazyLock::new(parser);
 // Relax required arguments only when reconstructing diagnostics or displaying
 // help. clap discards an incomplete nested subcommand with ignore_errors alone.
 fn relaxed(cmd: Command) -> Command {
-    let mut cmd = cmd.subcommand_required(false).mut_args(|a| a.required(false)).mut_subcommands(relaxed);
+    let mut cmd = cmd
+        .subcommand_required(false)
+        .mut_args(|a| a.required(false))
+        .mut_subcommands(relaxed);
     // Capture the old `inbox <source> [channel]` syntax for the migration
     // hint, including options after the unknown name. Never used for dispatch.
-    if cmd.get_name()=="inbox" {
-        cmd=cmd.arg(Arg::new("pos:legacy").num_args(1..).hide(true));
+    if cmd.get_name() == "inbox" {
+        cmd = cmd.arg(Arg::new("pos:legacy").num_args(1..).hide(true));
     }
     cmd
 }
@@ -61,7 +64,11 @@ fn normalize(raw: &[String]) -> Vec<String> {
         if word == "--" {
             // Only a separator before the command is redundant. Let clap
             // distinguish option values from command names in that prefix.
-            if PARTIAL.clone().try_get_matches_from(&words).is_ok_and(|m| m.subcommand().is_none()) {
+            if PARTIAL
+                .clone()
+                .try_get_matches_from(&words)
+                .is_ok_and(|m| m.subcommand().is_none())
+            {
                 continue;
             }
             words.push(word.clone());
@@ -84,11 +91,14 @@ fn normalize(raw: &[String]) -> Vec<String> {
 /// is incomplete or has an invalid option. Return the canonical static name.
 pub fn command_word(argv: &[String]) -> Option<&'static str> {
     let mut words = normalize(argv);
-    let lookup=|words:&[String]|{
-        let matches=PARTIAL.clone().try_get_matches_from(words).ok()?;
-        CLI.find_subcommand(matches.subcommand_name()?).map(Command::get_name)
+    let lookup = |words: &[String]| {
+        let matches = PARTIAL.clone().try_get_matches_from(words).ok()?;
+        CLI.find_subcommand(matches.subcommand_name()?)
+            .map(Command::get_name)
     };
-    if let Some(id)=lookup(&words){return Some(id);}
+    if let Some(id) = lookup(&words) {
+        return Some(id);
+    }
     // Ignore unrecognized prefix switches only for the host probe. In a
     // malformed cluster (-an 1 delete), clap still decides the arity of -n.
     let shorts = PARSER
@@ -150,10 +160,13 @@ fn diagnostic(error: clap::Error, a: &Args) -> Fault {
     let context = |k| error.get(k).map(|v| v.to_string()).unwrap_or_default();
     let bad = context(ContextKind::InvalidArg);
     let key = bad.split_whitespace().next().unwrap_or_default();
-    if error.kind()==ErrorKind::UnknownArgument && !a.cmd.is_empty() && bad.starts_with('-')
-        && a.raw.iter().skip_while(|s|*s!="--").any(|s|s==&bad) {
-        let c=CLI.find_subcommand(&a.cmd).unwrap();
-        return usage_errors::arity(a,&usage(c,c.find_subcommand(&a.sub)),false);
+    if error.kind() == ErrorKind::UnknownArgument
+        && !a.cmd.is_empty()
+        && bad.starts_with('-')
+        && a.raw.iter().skip_while(|s| *s != "--").any(|s| s == &bad)
+    {
+        let c = CLI.find_subcommand(&a.cmd).unwrap();
+        return usage_errors::arity(a, &usage(c, c.find_subcommand(&a.sub)), false);
     }
     match error.kind() {
         ErrorKind::InvalidSubcommand => {
@@ -190,13 +203,19 @@ pub(super) fn parse(a: &mut Args) -> Result<()> {
         let partial = PARTIAL.clone().try_get_matches_from(&words)?;
         collect(a, &partial);
 
-        if a.cmd=="inbox" && a.sub.is_empty() && let Some(name)=a.arg(0){
-            return Err(usage_errors::command(a,name).into());
+        if a.cmd == "inbox"
+            && a.sub.is_empty()
+            && let Some(name) = a.arg(0)
+        {
+            return Err(usage_errors::command(a, name).into());
         }
         if a.cmd == "download"
             && a.pos.is_empty()
             && error.kind() == ErrorKind::UnknownArgument
-            && let Some(id) = words.iter_mut().skip_while(|s| *s != "download").find(|s| s.starts_with('-') && !s.starts_with("--") && s.len() > 5)
+            && let Some(id) = words
+                .iter_mut()
+                .skip_while(|s| *s != "download")
+                .find(|s| s.starts_with('-') && !s.starts_with("--") && s.len() > 5)
         {
             id.insert(0, '\u{1f}');
             result = parser.try_get_matches_from_mut(&words);

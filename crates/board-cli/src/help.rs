@@ -7,26 +7,14 @@ type Row = (String, String);
 const WIDTH: usize = 80;
 const MATCHING: &str =
     "Labels match a message or its thread's root. Repeated flags must all match.";
-fn wrap(text: &str, width: usize, gap: &str) -> Vec<String> {
-    let mut lines = Vec::new();
-    let mut line = String::new();
-    for word in text.split(gap) {
-        if !line.is_empty() {
-            if line.chars().count() + gap.len() + word.chars().count() > width {
-                lines.push(std::mem::take(&mut line))
-            } else {
-                line.push_str(gap)
-            }
-        }
-        line.push_str(word)
-    }
-    if !line.is_empty() {
-        lines.push(line)
-    }
-    lines
+fn wrap(text: &str, width: usize) -> Vec<String> {
+    textwrap::wrap(text, width)
+        .into_iter()
+        .map(|line| line.into_owned())
+        .collect()
 }
-fn label(out: &mut Vec<String>, label: &str, text: &str, separator: &str) {
-    for (i, line) in wrap(text, WIDTH - 10, separator).iter().enumerate() {
+fn label(out: &mut Vec<String>, label: &str, text: &str) {
+    for (i, line) in wrap(text, WIDTH - 10).iter().enumerate() {
         out.push(format!("{:10}{line}", if i == 0 { label } else { "" }))
     }
 }
@@ -78,7 +66,7 @@ fn rows(out: &mut Vec<String>, items: &[Row], pad: usize) {
             out.push(format!("  {subject}"));
             first = indent.clone()
         }
-        let mut lines = wrap(text, WIDTH - indent.len(), " ").into_iter();
+        let mut lines = wrap(text, WIDTH - indent.len()).into_iter();
         first.push_str(&lines.next().unwrap_or_default());
         out.push(first.trim_end().to_owned());
         out.extend(lines.map(|s| format!("{indent}{s}")))
@@ -142,26 +130,23 @@ fn root(embedded: bool) -> String {
             .collect::<Vec<_>>()
             .join("  ")
     };
-    label(&mut out, "filters:", &flags("filters"), "  ");
-    label(&mut out, "", MATCHING, " ");
-    label(&mut out, "global:", &flags("globals"), "  ");
+    label(&mut out, "filters:", &flags("filters"));
+    label(&mut out, "", MATCHING);
+    label(&mut out, "global:", &flags("globals"));
     label(
         &mut out,
         "json:",
         "one object with { threads, cursor } for read <channel> or { message, replies, cursor } for read <id> (message is the thread root)",
-        " ",
     );
     label(
         &mut out,
         "text:",
         "Pass - to read from stdin. You may omit the text with --attach.",
-        " ",
     );
     label(
         &mut out,
         "env:",
         "BOARD_URL  BOARD_TOKEN  BOARD_PROFILE  BOARD_AVATAR",
-        "  ",
     );
     out.push("\na command's own help: vb <command> --help".into());
     out.join("\n")
@@ -182,7 +167,7 @@ pub fn page(a: &Args, embedded: bool) -> String {
         format!("usage: vb {}{suffix}", usage(c, sub)),
         String::new(),
     ];
-    out.extend(wrap(&note(own), WIDTH, " "));
+    out.extend(wrap(&note(own), WIDTH));
     if own.get_all_aliases().next().is_some() {
         let parent = if sub.is_some() {
             format!("{} ", a.cmd)
@@ -216,18 +201,8 @@ pub fn page(a: &Args, embedded: bool) -> String {
         out.push(format!("\nexamples:\n{examples}"));
     }
     out.push(String::new());
-    label(
-        &mut out,
-        "global:",
-        "--json  --as <profile>  --url <url>",
-        "  ",
-    );
-    label(
-        &mut out,
-        "",
-        "and the rest every command takes: vb help",
-        " ",
-    );
+    label(&mut out, "global:", "--json  --as <profile>  --url <url>");
+    label(&mut out, "", "and the rest every command takes: vb help");
     out.join("\n")
 }
 #[cfg(test)]

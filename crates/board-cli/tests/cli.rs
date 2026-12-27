@@ -101,10 +101,18 @@ impl Board {
 #[test]
 fn clap_diagnostics_keep_the_machine_contract() {
     let home = tempfile::tempdir().unwrap();
-    let migrated = cli(home.path()).args(["--json", "inbox", "slack", "dev", "-n10", "--as=robot"]).output().unwrap();
-    assert_eq!(migrated.status.code(),Some(2));
-    let doc:Value=serde_json::from_slice(&migrated.stderr).unwrap();
-    assert_eq!(doc["next"][0]["argv"],json!(["vb","sources","slack","events","dev","--limit","10","--as","robot"]));
+    let migrated = cli(home.path())
+        .args(["--json", "inbox", "slack", "dev", "-n10", "--as=robot"])
+        .output()
+        .unwrap();
+    assert_eq!(migrated.status.code(), Some(2));
+    let doc: Value = serde_json::from_slice(&migrated.stderr).unwrap();
+    assert_eq!(
+        doc["next"][0]["argv"],
+        json!([
+            "vb", "sources", "slack", "events", "dev", "--limit", "10", "--as", "robot"
+        ])
+    );
     for (argv, reason, message) in [
         ("raed", "unknown_command", "Did you mean read?"),
         ("read --lmit 3", "unknown_option", "Did you mean --limit?"),
