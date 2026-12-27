@@ -256,6 +256,62 @@ fn profile_authority_and_mentions() {
 }
 
 #[test]
+fn markdown_code_does_not_settle_or_index_mentions() {
+    let s = &mut fixture();
+    let code = concat!(
+        "    @[local:user:agent] @agent\r\n\r\n",
+        "> ~~~~md\r\n> ~~~\r\n> @agent\r\n> ~~~~\t\r\n\r\n",
+        "- ```\r\n  @agent\r\n  ```\r\n\r\n",
+        "😀 ``@agent\r\n  @agent``\r\n\r\n",
+    );
+    let code_only = format!("{code}```\r\n@agent");
+    let example = send(s, "/messages", json!({"channel":"dev","text":code_only}));
+    assert_eq!(example["message"]["text"], code_only);
+    assert!(example.get("mentions").is_none());
+    let prose = "😀 [@agent](https://example.org/)";
+    let post = send(
+        s,
+        "/messages",
+        json!({"channel":"dev","text":format!("{code}{prose}")}),
+    );
+    assert_eq!(post["mentions"].as_array().unwrap().len(), 1);
+    assert_eq!(post["mentions"][0]["actor"]["id"], "local:user:agent");
+    assert_eq!(
+        post["message"]["text"],
+        format!("{code}😀 [@[local:user:agent]](https://example.org/)")
+    );
+    let threads = get(s, "/threads?mentions=me");
+    assert_eq!(threads["threads"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        threads["threads"][0]["message"]["id"],
+        post["message"]["id"]
+    );
+}
+
+#[test]
+fn schema_records_respect_the_message_utf16_limit() {
+    let s = &mut fixture();
+    let record = "```json#vercel-deployment@1\n{\"url\":\"https://example.org/\"}\n```";
+    let prefix = "😀".repeat((10_000 - record.len() - 1) / 2);
+    let pad = "x".repeat(10_000 - prefix.encode_utf16().count() - record.len() - 1);
+    let text = format!("{prefix}{pad}\n{record}");
+    assert_eq!(text.encode_utf16().count(), 10_000);
+    let response = send(s, "/messages", json!({"channel":"dev","text":text}));
+    assert_eq!(
+        response["message"]["blocks"],
+        json!([{
+            "schema":"vercel-deployment", "version":1, "data":{"url":"https://example.org/"}
+        }])
+    );
+    fails(
+        s,
+        "/messages",
+        json!({"channel":"dev","text":format!("{text}x")}),
+        "text_too_long",
+    );
+}
+
+#[test]
 fn typing_is_a_renewable_lease_until_post_or_expiry() {
     let s = &mut fixture();
     let id = post(s, json!({"channel":"dev","text":"writing"}));

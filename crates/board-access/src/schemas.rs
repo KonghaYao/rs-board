@@ -1,8 +1,9 @@
+use crate::markdown::{fence_marker, parser_source};
 use crate::{allowed, check_definition, check_value, forbidden, invalid, items, missing};
 use board_core::{Error, Request, Result, State, now};
-use regex::Regex;
+use pulldown_cmark::{CodeBlockKind, Event, Parser, Tag};
 use serde_json::{Value, json};
-use std::sync::LazyLock;
+use std::{ops::Range, sync::LazyLock};
 
 static BUILT_INS: LazyLock<Vec<Value>> = LazyLock::new(|| {
     let sha = json!({"type":"string","pattern":"^(?:[0-9a-f]{40}|[0-9a-f]{64})$","description":"Full lowercase commit SHA"});
@@ -166,153 +167,83 @@ pub fn validate_data(s: &State, data: &Value) -> Result<()> {
     Ok(())
 }
 
-#[derive(Copy, Clone)]
-struct Fence<'a> {
-    marker: &'a str,
-    info: &'a str,
-}
-impl<'a> Fence<'a> {
-    fn parse(line: &'a str) -> Option<Self> {
-        let rest = line.trim_start_matches(' ');
-        if line.len() - rest.len() > 3 {
-            return None;
-        }
-        let mark = rest.chars().next().filter(|c| matches!(c, '`' | '~'))?;
-        let info = rest.trim_start_matches(mark);
-        let n = rest.len() - info.len();
-        if n < 3 || mark == '`' && info.contains('`') {
-            return None;
-        }
-        Some(Self {
-            marker: &rest[..n],
-            info: info.trim(),
-        })
-    }
-    fn closes(&self, line: &str) -> bool {
-        Fence::parse(line).is_some_and(|f| f.marker.starts_with(self.marker) && f.info.is_empty())
-    }
-    fn id(&self) -> Option<&'a str> {
-        self.info
-            .strip_prefix("json#")
-            .map(|p| p.split_whitespace().next().unwrap_or(""))
-    }
+fn fenced_record<'a>(text: &'a str, range: &Range<usize>) -> Option<(&'a str, &'a str, bool)> {
+    let fenced = &text[range.clone()];
+    let (opening, body) = fenced.split_once('\n').unwrap_or((fenced, ""));
+    let marker = fence_marker(opening)?;
+    let id = opening[marker.len()..]
+        .trim()
+        .strip_prefix("json#")?
+        .split_whitespace()
+        .next()
+        .unwrap_or("");
+
+    // 事件也会在 EOF 结束；只有原文末行符合围栏规则时，才算显式闭合。
+    let (source, last) = body.rsplit_once('\n').unwrap_or(("", body));
+    let rest = last.trim_start_matches(' ');
+    let closed = opening.len() < fenced.len()
+        && last.len() - rest.len() <= 3
+        && fence_marker(rest).is_some_and(|closing| {
+            closing.starts_with(marker) && rest[closing.len()..].trim().is_empty()
+        });
+    Some((id, if closed { source } else { body }, closed))
 }
 
-struct Opening<'a> {
-    fence: Fence<'a>,
-    start: usize,
-    content: usize,
-}
-
-impl Opening<'_> {
-    fn found(&self, source: &str, end: usize, unclosed: bool) -> Option<Value> {
-        let id = self.fence.id()?;
-        let mut out = json!({"id":id,"source":source,"start":self.start,"end":end});
-        let named = parse_id(id);
-        if let Some((name, version)) = named {
-            out["name"] = json!(name);
-            out["version"] = json!(version);
-        }
-        if unclosed {
-            out["problem"] = json!(format!("the {id} block's fence never closes"));
-        } else if named.is_none() {
-            out["problem"] = json!(format!(
-                "{} names no schema: one is name@version, like sandbox@1",
-                if id.is_empty() { "json#" } else { id }
-            ));
-        } else {
-            match serde_json::from_str::<Value>(source) {
-                Ok(data) if data.is_object() => out["data"] = data,
-                Ok(_) => out["problem"] = json!(format!("the {id} block isn't a JSON object")),
-                Err(_) => out["problem"] = json!(format!("the {id} block isn't JSON")),
-            }
-        }
-        Some(out)
+fn found_block(id: &str, source: &str, start: usize, end: usize, closed: bool) -> Value {
+    let mut out = json!({"id":id,"source":source,"start":start,"end":end});
+    let named = parse_id(id);
+    if let Some((name, version)) = named {
+        out["name"] = json!(name);
+        out["version"] = json!(version);
     }
+    if !closed {
+        out["problem"] = json!(format!("the {id} block's fence never closes"));
+    } else if named.is_none() {
+        out["problem"] = json!(format!(
+            "{} names no schema: one is name@version, like sandbox@1",
+            if id.is_empty() { "json#" } else { id }
+        ));
+    } else {
+        match serde_json::from_str::<Value>(source) {
+            Ok(data) if data.is_object() => out["data"] = data,
+            Ok(_) => out["problem"] = json!(format!("the {id} block isn't a JSON object")),
+            Err(_) => out["problem"] = json!(format!("the {id} block isn't JSON")),
+        }
+    }
+    out
 }
 
 /// Find the message's own fences. A list or quote can contain a displayed
 /// example of a block. A container's fence closes with that container.
 /// Wire offsets count UTF-16 code units, matching Board's text indexes.
 pub fn find_blocks(text: &str) -> Vec<Value> {
-    static QUOTE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^ {0,3}>[ \t]?").unwrap());
-    static LIST: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"^ {0,3}(?:[-*+]|[0-9]{1,9}[.)])(?: {1,4}|\t|$)").unwrap());
-    static INTERRUPT: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(
-            r"^ {0,3}(?:#{1,6}(?:[ \t]|$)|(?:-[ \t]*){3,}$|(?:\*[ \t]*){3,}$|(?:_[ \t]*){3,}$|<)",
-        )
-        .unwrap()
-    });
-    let plain = |line: &str| {
-        !line.trim().is_empty()
-            && Fence::parse(line).is_none()
-            && !QUOTE.is_match(line)
-            && !LIST.is_match(line)
-            && !INTERRUPT.is_match(line)
-    };
-    let mut out = vec![];
     if !text.contains("json#") {
-        return out;
+        return vec![];
     }
-    let mut open: Option<Opening> = None;
-    let mut nested: Option<Fence> = None;
-    let mut indent = None;
-    let mut paragraph = false;
-    let (mut offset, mut position) = (0, 0);
-    for part in text.split_inclusive('\n') {
-        let start = offset;
-        let wire_start = position;
-        offset += part.len();
-        position += part.encode_utf16().count();
-        let line = part.trim_end_matches(['\r', '\n']);
-        if let Some(f) = &open {
-            if f.fence.closes(line) {
-                let content_end = start.saturating_sub(1).max(f.content);
-                let source = &text[f.content..content_end];
-                out.extend(f.found(source, wire_start + line.encode_utf16().count(), false));
-                open = None;
+    let input = parser_source(text);
+    let (mut depth, mut byte_end, mut wire_end) = (0, 0, 0);
+    let mut out = vec![];
+    for (event, range) in Parser::new(&input).into_offset_iter() {
+        match event {
+            Event::Start(tag) => {
+                if depth == 0
+                    && matches!(&tag, Tag::CodeBlock(CodeBlockKind::Fenced(_)))
+                    && let Some((id, source, closed)) = fenced_record(text, &range)
+                {
+                    // 事件从第一个围栏字符开始，而 Board 的 start 包含行首缩进。
+                    let line_start = text[byte_end..range.start]
+                        .rfind('\n')
+                        .map_or(byte_end, |i| byte_end + i + 1);
+                    let start = wire_end + text[byte_end..line_start].encode_utf16().count();
+                    wire_end = start + text[line_start..range.end].encode_utf16().count();
+                    byte_end = range.end;
+                    out.push(found_block(id, source, start, wire_end, closed));
+                }
+                depth += 1;
             }
-            continue;
+            Event::End(_) => depth -= 1,
+            _ => {}
         }
-        let inner = if let Some(q) = QUOTE.find(line) {
-            if indent != Some(0) {
-                nested = None
-            }
-            indent = Some(0);
-            Some(&line[q.end()..])
-        } else if let Some(n) = indent.filter(|&n| {
-            n != 0 && (line.trim().is_empty() || line.len() - line.trim_start().len() >= n)
-        }) {
-            Some(line.get(n..).unwrap_or(""))
-        } else if indent.is_some() && paragraph && nested.is_none() && plain(line) {
-            Some(line)
-        } else if let Some(m) = LIST.find(line) {
-            indent = Some(m.end() + usize::from(line.len() == m.end()));
-            nested = None;
-            Some(&line[m.end()..])
-        } else {
-            indent = None;
-            nested = None;
-            None
-        };
-        if let Some(inner) = inner {
-            match nested {
-                Some(f) if f.closes(inner) => nested = None,
-                None => nested = Fence::parse(inner),
-                _ => {}
-            }
-        } else {
-            open = Fence::parse(line).map(|fence| Opening {
-                fence,
-                start: wire_start,
-                content: offset,
-            });
-        }
-        paragraph = nested.is_none() && inner.is_some_and(plain);
-    }
-    if let Some(f) = open {
-        out.extend(f.found(&text[f.content..], position, true))
     }
     out
 }
