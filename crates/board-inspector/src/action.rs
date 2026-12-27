@@ -107,6 +107,14 @@ impl Form {
             }
             _ => "/messages",
         };
+        let attachments = self.upload(s).await?;
+        if !attachments.is_empty() {
+            data["attachments"] = json!(attachments)
+        }
+        s.post(route, data).await
+    }
+
+    async fn upload(&mut self, s: &Session) -> Result<Vec<Value>> {
         let mut attachments = Vec::new();
         for (name, mime, data) in std::mem::take(&mut self.files) {
             let uploaded = s
@@ -119,10 +127,73 @@ impl Form {
                 .await?;
             attachments.push(uploaded["attachment"]["id"].clone())
         }
-        if !attachments.is_empty() {
-            data["attachments"] = json!(attachments)
+        Ok(attachments)
+    }
+
+    async fn project(&mut self, s: &Session, action: &str) -> Result<Option<String>> {
+        let mut path = "/projects".to_owned();
+        let mut body = json!({});
+        if action != "create" {
+            let id = projects::segment(self.get("id"))?;
+            path.push_str(&format!("/{id}"));
+            body["ifVersion"] = json!(self.get("ifVersion").parse::<u64>().map_err(invalid)?);
         }
-        s.post(route, data).await
+        match action {
+            "create" | "edit" => {
+                for key in ["name", "description", "instructions"] {
+                    body[key] = json!(self.get(key).replace("\r\n", "\n"));
+                }
+            }
+            "archive" | "restore" | "pin" | "unpin" => path.push_str(&format!("/{action}")),
+            "members" => {
+                path.push_str("/members");
+                self.set(&mut body, &["principal", "role"]);
+            }
+            "resource" | "remove" => {
+                path.push_str("/resources");
+                if self.flag("resource") || action == "remove" {
+                    let rid = projects::segment(self.get("resource"))?;
+                    path.push_str(&format!("/{rid}"));
+                }
+                if action == "remove" {
+                    path.push_str("/remove");
+                } else {
+                    self.set(&mut body, &["name", "kind"]);
+                    body["value"] = match self.get("kind") {
+                        "attachment" if !self.files.is_empty() => {
+                            if self.files.len() != 1 || self.flag("value") {
+                                return Err(invalid("select one file or enter one attachment ID"));
+                            }
+                            self.upload(s).await?.remove(0)
+                        }
+                        "thread" => json!(self.get("value").trim().trim_start_matches('#')),
+                        _ => json!(self.get("value").replace("\r\n", "\n")),
+                    };
+                    if self.get("kind") == "rule" {
+                        body["globs"] = json!(
+                            self.get("globs")
+                                .lines()
+                                .map(str::trim)
+                                .filter(|g| !g.is_empty())
+                                .collect::<Vec<_>>()
+                        );
+                    }
+                }
+            }
+            _ => return Err(invalid("unknown project action")),
+        }
+        let result = s.post(&path, body).await?;
+        if action == "create" || self.flag("openProject") {
+            let id = projects::segment(field(&result["project"], "id"))?;
+            if action == "create" && self.flag("attach") {
+                return Ok(Some(format!(
+                    "/projects/{id}?attach={}",
+                    enc(self.get("attach"))
+                )));
+            }
+            return Ok(Some(format!("/projects/{id}")));
+        }
+        Ok(None)
     }
 
     async fn task(&self, s: &Session, id: &str, action: &str) -> Result<()> {
@@ -336,6 +407,11 @@ pub(super) async fn handle(s: &Session, req: Request) -> Result<Response> {
                 format!("/grants/{}/{op}", enc(&id))
             };
             s.post(&path, body).await?;
+        }
+        op if op.starts_with("project-") => {
+            if let Some(location) = form.project(s, &op[8..]).await? {
+                next = location;
+            }
         }
         op if op.starts_with("task-") => form.task(s, &id, &op[5..]).await?,
         _ => return Err(invalid("unknown action")),

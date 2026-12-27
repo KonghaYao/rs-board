@@ -37,6 +37,16 @@ async fn backend() -> (String, Calls) {
             Json(match (parts.method.as_str(),path){
                 ("GET","/me")=>json!({"actor":"user:sam","handle":"sam"}),
                 ("GET","/channels")=>json!({"channels":[{"path":"dev"}]}),
+                ("GET","/projects")=>json!({"projects":[{"id":"proj_a","name":"<design>","role":"owner","archived":false,"version":3,"resourceCount":1}]}),
+                ("GET","/projects/proj_a"|"/projects/proj_v"|"/projects/proj_x")=>json!({"project":{
+                    "id":"proj_a","name":"<design>","role":if path.ends_with('v'){"viewer"}else{"owner"},
+                    "version":3,"archived":path.ends_with('x'),"instructions":"</textarea><script>alert(1)</script>",
+                    "resources":[{"kind":"thread","id":"res_b","value":"2","name":"Topic"},
+                                 {"kind":"link","id":"res_c","value":"javascript:alert(1)","name":"Bad"},
+                                 {"kind":"unavailable","id":"res_d"}]
+                }}),
+                ("POST","/projects"|"/projects/proj_a/resources")=>json!({"project":{"id":"proj_a"}}),
+                ("POST","/attachments")=>json!({"attachment":{"id":"file1"}}),
                 ("GET","/events")=>json!({"events":[{"message":root}]}),
                 ("GET","/messages/2")=>json!({"message":root,"replies":[]}),
                 ("POST","/messages")=>json!({"message":{"id":"3"}}),
@@ -371,4 +381,115 @@ async fn scoped_and_fallback_inspectors_use_the_same_proxy_and_write_rules() {
         let sent = calls.lock().unwrap();
         assert_eq!(sent.last().unwrap()["query"], "text=test");
     }
+}
+
+#[tokio::test]
+async fn project_pages_escape_content_and_offer_role_specific_actions() {
+    let (app, calls) = board().await;
+    let (_, thread) = page(&app).await;
+    assert!(thread.contains(r#"href="/projects?attach=2""#));
+    let list = body(get(&app, "/projects?attach=2&q=design&state=all", HOST, &[]).await).await;
+    assert!(list.contains(r#"href="/projects/proj_a""#));
+    assert!(list.contains("add thread"));
+    assert!(
+        calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|r| r["path"] == "/projects" && r["query"] == "q=design&state=all")
+    );
+    let detail = body(get(&app, "/projects/proj_a", HOST, &[]).await).await;
+    assert!(detail.contains("&lt;design&gt;"));
+    assert!(detail.contains("&lt;/textarea&gt;&lt;script&gt;"));
+    assert!(!detail.contains("<script>alert"));
+    assert!(!detail.contains(r#"href="javascript:"#));
+    assert!(detail.contains(r#"href="/projects/proj_a?thread=2""#));
+    assert!(detail.contains("Source unavailable"));
+    assert!(detail.contains(r#"name="ifVersion" value="3""#));
+    assert!(detail.contains("project-edit") && detail.contains("project-archive"));
+    for id in ["proj_v", "proj_x"] {
+        let html = body(get(&app, &format!("/projects/{id}"), HOST, &[]).await).await;
+        assert!(!html.contains("project-resource") && !html.contains("project-remove"));
+        assert!(!html.contains("project-archive"));
+        assert!(html.contains("project-pin"));
+        assert_eq!(html.contains("project-restore"), id == "proj_x");
+        assert_eq!(html.contains("project-members"), id == "proj_x");
+    }
+}
+
+#[tokio::test]
+async fn project_forms_send_versioned_writes_and_keep_inspector_secrets_local() {
+    let (app, calls) = board().await;
+    let (token, _) = page(&app).await;
+    let fields = "action=project-create&name=Plan&instructions=one%0D%0Atwo";
+    let count = calls.lock().unwrap().len();
+    assert_eq!(action(&app, "wrong", fields, COOKIE).await.status(), 403);
+    assert_eq!(
+        action(&app, &token, "action=project-pin&id=..&ifVersion=3", COOKIE)
+            .await
+            .status(),
+        400
+    );
+    assert_eq!(calls.lock().unwrap().len(), count);
+    let created = action(&app, &token, fields, COOKIE).await;
+    assert_eq!(created.headers()["location"], "/projects/proj_a");
+    assert_eq!(
+        calls.lock().unwrap().last().unwrap()["body"]["instructions"],
+        "one\ntwo"
+    );
+    let fields = "action=project-resource&id=proj_a&ifVersion=3&kind=rule&resource=res_b&name=Rust&value=fmt&globs=*.rs%0D%0Asrc%2F**";
+    assert_eq!(action(&app, &token, fields, COOKIE).await.status(), 303);
+    let call = calls.lock().unwrap().last().unwrap().clone();
+    assert_eq!(call["path"], "/projects/proj_a/resources/res_b");
+    assert_eq!(
+        call["body"],
+        json!({"ifVersion":3,"name":"Rust","kind":"rule","value":"fmt","globs":["*.rs","src/**"]})
+    );
+    assert_eq!(call["token"], "");
+    let fields =
+        "action=project-resource&id=proj_a&ifVersion=4&kind=thread&value=%232&openProject=yes";
+    assert_eq!(
+        action(&app, &token, fields, COOKIE).await.headers()["location"],
+        "/projects/proj_a"
+    );
+    assert_eq!(
+        calls.lock().unwrap().last().unwrap()["body"],
+        json!({"ifVersion":4,"kind":"thread","value":"2"})
+    );
+}
+
+#[tokio::test]
+async fn project_files_use_the_existing_board_upload() {
+    let (app, calls) = board().await;
+    let (token, _) = page(&app).await;
+    let mut body = String::new();
+    for (key, value) in [
+        ("token", token.as_str()),
+        ("action", "project-resource"),
+        ("id", "proj_a"),
+        ("ifVersion", "3"),
+        ("kind", "attachment"),
+    ] {
+        body.push_str(&format!(
+            "--bound\r\nContent-Disposition: form-data; name=\"{key}\"\r\n\r\n{value}\r\n"
+        ));
+    }
+    body.push_str("--bound\r\nContent-Disposition: form-data; name=\"file\"; filename=\"notes.txt\"\r\nContent-Type: text/plain\r\n\r\nhello\r\n--bound--\r\n");
+    let request = Request::builder()
+        .uri("/action")
+        .method("POST")
+        .header("host", HOST)
+        .header("origin", format!("http://{HOST}"))
+        .header("content-type", "multipart/form-data; boundary=bound")
+        .body(Body::from(body))
+        .unwrap();
+    assert_eq!(app.oneshot(request).await.unwrap().status(), 303);
+    let calls = calls.lock().unwrap();
+    let writes = &calls[calls.len() - 2..];
+    assert_eq!(writes[0]["path"], "/attachments");
+    assert_eq!(writes[1]["path"], "/projects/proj_a/resources");
+    assert_eq!(
+        writes[1]["body"],
+        json!({"kind":"attachment","ifVersion":3,"value":"file1"})
+    );
 }

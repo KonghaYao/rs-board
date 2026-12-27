@@ -20,6 +20,7 @@ use std::{
 use subtle::ConstantTimeEq;
 
 mod action;
+mod projects;
 mod render;
 mod view;
 

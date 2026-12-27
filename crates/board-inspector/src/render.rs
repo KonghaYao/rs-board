@@ -426,6 +426,14 @@ impl<'a> Page<'a> {
             row+=&self.form(&edit,&format!(r#"<textarea name="text" rows="2" required>{}</textarea><button name="action" value="edit">save edit</button>"#,self.message_text(field(m,"text"),true)));
             row += &self.form(&input, &button("add", "add to inbox"));
             row += &self.form(&edit, &button("delete", "delete"));
+            if id == root {
+                write!(
+                    row,
+                    r#"<a href="/projects?attach={}">add to project</a>"#,
+                    enc(id)
+                )
+                .unwrap();
+            }
             if id == root && m["task"].is_null() {
                 row += &self.form(&input, &button("make-task", "make task"))
             }

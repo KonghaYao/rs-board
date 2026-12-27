@@ -88,13 +88,20 @@ impl Page<'_> {
             ("/", "inbox"),
             ("/activity", "activity"),
             ("/tasks", "tasks"),
+            ("/projects", "projects"),
         ] {
             let count = if link == "/" && unread > 0 {
                 format!("<b>{unread}</b>")
             } else {
                 String::new()
             };
-            let mark = if self.path == link { "current" } else { "" };
+            let mark = if self.path == link
+                || (link == "/projects" && self.path.starts_with("/projects/"))
+            {
+                "current"
+            } else {
+                ""
+            };
             write!(
                 result,
                 r#"<a class="entry {mark}" href="{link}">{title}{count}</a>"#
@@ -226,6 +233,14 @@ impl Page<'_> {
                 }
                 content += &self.older(&inbox);
                 "inbox".into()
+            }
+            "/projects" => {
+                content = self.projects(&self.query(&["state", "q"])).await?;
+                "projects".into()
+            }
+            path if path.starts_with("/projects/") => {
+                content = self.project(&path["/projects/".len()..]).await?;
+                "projects".into()
             }
             "/tasks" => {
                 let keys = ["channel", "state", "label", "by", "owner", "for", "needs"];
