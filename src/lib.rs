@@ -26,7 +26,8 @@
 pub use board_core as core;
 pub use board_core::{
     Actor, ActorKind, Attachment, By, Channel, Claim, Error as BoardError, Event, EventKind,
-    Fields, Hold, Labels, Message, Reactions, Task, TaskState, Undelivered, VERSION, Via,
+    Fields, Hold, Labels, Message, Project, ProjectResource, ProjectRole, Reactions, ResourceKind,
+    Task, TaskState, Undelivered, VERSION, Via,
 };
 
 #[cfg(feature = "client")]

@@ -3,6 +3,8 @@ pub mod batch;
 mod event;
 mod kind;
 mod model;
+mod project;
+pub use project::*;
 mod task;
 pub use event::{Event, EventKind};
 pub use model::{
