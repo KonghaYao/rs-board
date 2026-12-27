@@ -3,7 +3,10 @@
 use super::*;
 use regex::Regex;
 use reqwest::{Client, Method};
+use std::time::Duration;
 use unicode_normalization::UnicodeNormalization;
+
+const RETRY_AFTER_MAX_MS: u64 = 5 * 60 * 1000;
 
 mod files;
 mod github;
@@ -57,6 +60,29 @@ fn network(e: reqwest::Error) -> Error {
         e.without_url().to_string(),
     )
 }
+fn retry_after_ms(response: &reqwest::Response) -> Option<i64> {
+    let raw = response
+        .headers()
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim();
+    let millis = if let Ok(seconds) = raw.parse::<u64>() {
+        seconds.saturating_mul(1000)
+    } else {
+        let when = httpdate::parse_http_date(raw).ok()?;
+        when.duration_since(std::time::SystemTime::now())
+            .map(|delay| delay.as_millis().min(u64::MAX as u128) as u64)
+            .unwrap_or(0)
+    };
+    Some(millis.min(RETRY_AFTER_MAX_MS) as i64)
+}
+fn with_retry_after(error: Error, retry_after: Option<i64>) -> Error {
+    match retry_after {
+        Some(ms) => error.with(json!({"retryAfterMs": ms})),
+        None => error,
+    }
+}
 fn string(v: &Value) -> &str {
     v.as_str().unwrap_or_default()
 }
@@ -86,6 +112,8 @@ impl<'a> Api<'a> {
             options,
             client: Client::builder()
                 .user_agent("board-rs")
+                .connect_timeout(Duration::from_secs(10))
+                .timeout(Duration::from_secs(60))
                 .build()
                 .map_err(network)?,
         })
@@ -120,8 +148,12 @@ impl<'a> Api<'a> {
         }
         let response = request.send().await.map_err(network)?;
         let status = response.status();
+        let retry_after = retry_after_ms(&response);
         if status.as_u16() == 429 {
-            return Err(err("ratelimited", "rate limited"));
+            return Err(with_retry_after(
+                err("ratelimited", "rate limited"),
+                retry_after,
+            ));
         }
         if status.as_u16() == 204 {
             return Ok(json!({}));
@@ -134,9 +166,9 @@ impl<'a> Api<'a> {
             let reason = first(&value, &["message"])
                 .or_else(|| value["errors"][0]["message"].as_str())
                 .unwrap_or("provider error");
-            return Err(err(
-                "platform_error",
-                format!("{}: {reason}", self.platform),
+            return Err(with_retry_after(
+                err("platform_error", format!("{}: {reason}", self.platform)),
+                retry_after,
             ));
         }
         Ok(value)

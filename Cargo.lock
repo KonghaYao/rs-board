@@ -129,6 +129,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "backon"
+version = "1.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cffb0e931875b666fc4fcb20fee52e9bbd1ef836fd9e9e04ec21555f9f85f7ef"
+dependencies = [
+ "fastrand",
+ "gloo-timers",
+ "tokio",
+]
+
+[[package]]
 name = "base64"
 version = "0.22.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -329,6 +340,7 @@ dependencies = [
 name = "board-sync"
 version = "0.93.0"
 dependencies = [
+ "backon",
  "base64 0.22.1",
  "board-access",
  "board-core",
@@ -336,6 +348,7 @@ dependencies = [
  "chrono",
  "hex",
  "hmac 0.12.1",
+ "httpdate",
  "rand 0.8.8",
  "regex",
  "reqwest",
@@ -807,6 +820,18 @@ dependencies = [
  "libc",
  "r-efi",
  "rand_core 0.10.1",
+ "wasm-bindgen",
+]
+
+[[package]]
+name = "gloo-timers"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bbb143cf96099802033e0d4f4963b19fd2e0b728bcf076cd9cf7f6634f092994"
+dependencies = [
+ "futures-channel",
+ "futures-core",
+ "js-sys",
  "wasm-bindgen",
 ]
 

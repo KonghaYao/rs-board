@@ -24,6 +24,7 @@ struct Reply {
     status: u16,
     content_type: &'static str,
     body: Body,
+    headers: Vec<(&'static str, String)>,
 }
 impl Reply {
     fn json(value: Value) -> Self {
@@ -31,6 +32,7 @@ impl Reply {
             status: 200,
             content_type: "application/json",
             body: Body::Json(value.to_string()),
+            headers: Vec::new(),
         }
     }
     fn status(status: u16, value: Value) -> Self {
@@ -38,6 +40,7 @@ impl Reply {
             status,
             content_type: "application/json",
             body: Body::Json(value.to_string()),
+            headers: Vec::new(),
         }
     }
     fn raw(status: u16, content_type: &'static str, body: impl Into<Vec<u8>>) -> Self {
@@ -45,7 +48,12 @@ impl Reply {
             status,
             content_type,
             body: Body::Raw(body.into()),
+            headers: Vec::new(),
         }
+    }
+    fn header(mut self, name: &'static str, value: impl Into<String>) -> Self {
+        self.headers.push((name, value.into()));
+        self
     }
 }
 
@@ -104,12 +112,16 @@ async fn serve_replies(replies: Vec<Reply>) -> (String, JoinHandle<Calls>) {
                 500 => "Internal Server Error",
                 _ => "Status",
             };
-            let head = format!(
-                "HTTP/1.1 {} {reason}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            let mut head = format!(
+                "HTTP/1.1 {} {reason}\r\nContent-Type: {}\r\nContent-Length: {}\r\n",
                 reply.status,
                 reply.content_type,
-                data.len()
+                data.len(),
             );
+            for (name, value) in &reply.headers {
+                head.push_str(&format!("{name}: {value}\r\n"));
+            }
+            head.push_str("Connection: close\r\n\r\n");
             let _ = write_half.write_all(head.as_bytes()).await;
             let _ = write_half.write_all(&data).await;
             let _ = write_half.shutdown().await;
@@ -699,6 +711,78 @@ async fn provider_status_mapping_keeps_429_204_and_428_behavior() {
     assert_eq!(error.status, 502);
     assert_eq!(error.code, "platform_error");
     assert_eq!(error.message, "slack: precondition required");
+    assert_eq!(worker.await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn provider_429_retry_after_is_exposed_in_error_details() {
+    let (api, worker) = serve_replies(vec![
+        Reply::status(429, json!({"ok":false})).header("Retry-After", "1"),
+    ])
+    .await;
+    let s = configured("slack", &api);
+    let error = resolve(&s, &Request::new("GET", "/sources/work/read?target=C1"))
+        .await
+        .unwrap_err();
+    assert_eq!(error.status, 429);
+    assert_eq!(error.code, "ratelimited");
+    assert_eq!(error.details.as_ref(), &json!({"retryAfterMs": 1000}));
+    assert_eq!(worker.await.unwrap().len(), 1);
+
+    let (api, worker) = serve_replies(vec![
+        Reply::status(429, json!({"ok":false})).header("Retry-After", "999999"),
+    ])
+    .await;
+    let s = configured("slack", &api);
+    let error = resolve(&s, &Request::new("GET", "/sources/work/read?target=C1"))
+        .await
+        .unwrap_err();
+    assert_eq!(error.details.as_ref(), &json!({"retryAfterMs": 300_000}));
+    assert_eq!(worker.await.unwrap().len(), 1);
+
+    let when = std::time::SystemTime::now() + std::time::Duration::from_secs(3);
+    let (api, worker) = serve_replies(vec![
+        Reply::status(429, json!({"ok":false}))
+            .header("Retry-After", httpdate::fmt_http_date(when)),
+    ])
+    .await;
+    let s = configured("slack", &api);
+    let error = resolve(&s, &Request::new("GET", "/sources/work/read?target=C1"))
+        .await
+        .unwrap_err();
+    let ms = error.details["retryAfterMs"].as_i64().unwrap();
+    assert!((1500..=3000).contains(&ms), "retryAfterMs={ms}");
+    assert_eq!(worker.await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn rate_limited_delivery_settles_with_retry_after_delay() {
+    let (api, worker) = serve_replies(vec![
+        Reply::status(429, json!({"ok":false})).header("Retry-After", "1"),
+    ])
+    .await;
+    let mut s = configured("slack", &api);
+    s.extra.providers["work"]["channels"] = json!({"C1":"chat"});
+    let post =
+        Request::new("POST", "/messages").with_body(json!({"channel":"chat","text":"hello"}));
+    board_messages::post(&mut s, &post).unwrap();
+    observe(&mut s, &post, 0).unwrap();
+    let job = lease(&mut s).unwrap();
+    let error = deliver(&job).await.unwrap_err();
+    assert_eq!(error.status, 429);
+    assert_eq!(error.code, "ratelimited");
+    assert_eq!(error.details["retryAfterMs"], 1000);
+    let before = board_core::millis();
+    settle(&mut s, &job, Err(error)).unwrap();
+    let after = board_core::millis();
+    let row = &s.extra.sync["outbox"][0];
+    assert_eq!(row["attempt"], 1);
+    assert!(row["lease"].is_null());
+    let until = row["until"].as_i64().unwrap();
+    assert!(
+        until >= before + 1000 && until <= after + 1000,
+        "until={until} before={before} after={after}"
+    );
     assert_eq!(worker.await.unwrap().len(), 1);
 }
 

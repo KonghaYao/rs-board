@@ -19,6 +19,8 @@ regex.workspace = true
 hex.workspace = true
 ring.workspace = true
 subtle.workspace = true
+backon = "1.6"
+httpdate = "1"
 reqwest = { workspace = true, features = ["stream"] }
 url.workspace = true
 

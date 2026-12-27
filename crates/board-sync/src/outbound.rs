@@ -1,9 +1,38 @@
 //! Delivery is split into a short transaction that claims a job, a provider
 //! call with no storage lock held, and a transaction committing its receipt.
 use super::*;
+use backon::{BackoffBuilder, ExponentialBuilder};
 use board_core::millis;
-use std::collections::{BTreeMap, HashSet};
+use std::{
+    collections::{BTreeMap, HashSet},
+    time::Duration,
+};
 const PRINCIPAL: &str = "board:sync";
+const BACKOFF_MIN: Duration = Duration::from_millis(1000);
+const BACKOFF_MAX: Duration = Duration::from_secs(30);
+const RETRY_AFTER_MAX_MS: u64 = 5 * 60 * 1000;
+
+fn backoff_delay(attempt: u64) -> Duration {
+    let mut backoff = ExponentialBuilder::default()
+        .with_min_delay(BACKOFF_MIN)
+        .with_max_delay(BACKOFF_MAX)
+        .with_factor(2.0)
+        .with_jitter()
+        .without_max_times()
+        .build();
+    let mut delay = backoff.next().unwrap_or(BACKOFF_MIN);
+    for _ in 1..attempt.max(1) {
+        delay = backoff.next().unwrap_or(delay);
+    }
+    delay
+}
+
+fn retry_delay(attempt: u64, error: &Error) -> Duration {
+    if let Some(ms) = error.details.get("retryAfterMs").and_then(Value::as_u64) {
+        return Duration::from_millis(ms.min(RETRY_AFTER_MAX_MS));
+    }
+    backoff_delay(attempt)
+}
 
 fn enqueue(sync: &mut Value, config: &Value, event: &Event, message: &Message, target: &str) {
     let key = key_of(target);
@@ -308,10 +337,11 @@ pub fn settle(s: &mut State, job: &Value, result: Result<Value>) -> Result<()> {
             }
             body["external"] = value;
         }
-        Err(_) if attempt < 5 => {
+        Err(error) if attempt < 5 => {
+            let delay = retry_delay(attempt, &error);
             queue[index]["attempt"] = json!(attempt);
             queue[index]["lease"] = Value::Null;
-            queue[index]["until"] = json!(millis() + (1000i64 << (attempt - 1)));
+            queue[index]["until"] = json!(millis() + delay.as_millis() as i64);
             return Ok(());
         }
         Err(error) => {
@@ -386,5 +416,51 @@ impl Typing {
             }
         }
         json!({"targets":targets})
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backoff_delay_grows_with_attempt_and_stays_bounded() {
+        let mut previous_max = 0;
+        for attempt in 1..=4u64 {
+            let base = 1000u64 << (attempt - 1);
+            let mut samples = Vec::new();
+            for _ in 0..32 {
+                let delay = backoff_delay(attempt).as_millis() as u64;
+                assert!(delay >= base, "attempt={attempt} delay={delay}");
+                assert!(delay <= base * 2, "attempt={attempt} delay={delay}");
+                samples.push(delay);
+            }
+            let max = samples.iter().max().copied().unwrap();
+            assert!(max >= base);
+            if attempt > 1 {
+                assert!(max >= previous_max);
+            }
+            previous_max = max;
+        }
+        for (attempt, base) in [(5u64, 16_000u64), (6, 30_000), (10, 30_000), (50, 30_000)] {
+            for _ in 0..16 {
+                let delay = backoff_delay(attempt).as_millis() as u64;
+                assert!(delay >= base, "attempt={attempt} delay={delay}");
+                assert!(delay <= base * 2, "attempt={attempt} delay={delay}");
+            }
+        }
+    }
+
+    #[test]
+    fn retry_after_details_take_priority_over_backoff() {
+        let error =
+            Error::new(429, "ratelimited", "rate limited").with(json!({"retryAfterMs": 1000}));
+        assert_eq!(retry_delay(1, &error), Duration::from_millis(1000));
+        let capped = Error::new(429, "ratelimited", "rate limited")
+            .with(json!({"retryAfterMs": 10_000_000}));
+        assert_eq!(retry_delay(1, &capped), Duration::from_millis(300_000));
+        let fallback = Error::new(429, "ratelimited", "rate limited");
+        let delay = retry_delay(1, &fallback).as_millis();
+        assert!((1000..=2000).contains(&delay));
     }
 }

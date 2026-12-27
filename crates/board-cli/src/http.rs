@@ -6,7 +6,7 @@ use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode
 use reqwest::{Client, RequestBuilder, Response};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{env, path::Path};
+use std::{env, path::Path, time::Duration};
 use url::Url;
 pub fn component(s: &str) -> String {
     const SET: &percent_encoding::AsciiSet = &NON_ALPHANUMERIC
@@ -152,6 +152,8 @@ impl Api {
         }
         let client = Client::builder()
             .user_agent(concat!("vb/", env!("CARGO_PKG_VERSION")))
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(60))
             .redirect(reqwest::redirect::Policy::none())
             .build()?;
         let mut board = if let Some(handle) = embedded {

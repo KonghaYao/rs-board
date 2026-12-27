@@ -14,9 +14,12 @@ fn digits(input: &str) -> bool {
 
 /// Return the platform IDs independent of a particular installation's key.
 pub fn locate(url: &str) -> Option<Location> {
-    let raw = url.trim().strip_prefix("https://")?;
-    let (host, path) = raw.split_once('/')?;
-    let segments: Vec<_> = path.split(['?', '#']).next()?.split('/').collect();
+    let parsed = url::Url::parse(url.trim()).ok()?;
+    if parsed.scheme() != "https" {
+        return None;
+    }
+    let host = parsed.host_str()?;
+    let segments: Vec<_> = parsed.path_segments()?.collect();
     if host == "github.com" {
         let [owner, repo, kind, number, ..] = segments[..] else {
             return None;
@@ -29,8 +32,8 @@ pub fn locate(url: &str) -> Option<Location> {
             "issues" => "issue:",
             _ => return None,
         };
-        let message = match path.split_once('#') {
-            Some((_, anchor)) => {
+        let message = match parsed.fragment() {
+            Some(anchor) => {
                 let id = anchor.strip_prefix("issuecomment-").or_else(|| {
                     (kind == "pull")
                         .then(|| anchor.strip_prefix("discussion_r"))
@@ -71,14 +74,11 @@ pub fn locate(url: &str) -> Option<Location> {
         }
         let (seconds, micros) = raw.split_at(raw.len() - 6);
         let ts = format!("{seconds}.{micros}");
-        let thread = path
-            .split_once('?')
-            .and_then(|(_, options)| {
-                options
-                    .split('&')
-                    .find_map(|arg| arg.strip_prefix("thread_ts="))
-            })
-            .unwrap_or(&ts);
+        let thread = parsed
+            .query_pairs()
+            .find_map(|(key, value)| (key == "thread_ts").then_some(value))
+            .map(|value| value.into_owned())
+            .unwrap_or_else(|| ts.clone());
         return Some(Location {
             platform: "slack",
             thread: format!("{channel}:{thread}"),
@@ -145,5 +145,54 @@ mod tests {
         assert_eq!(locate("https://team.slack.com/archives/C42/p1727000001123456?thread_ts=1727000000.123456&cid=C42").unwrap(),
             Location{platform:"slack",thread:"C42:1727000000.123456".into(),message:Some("1727000001.123456".into())});
         assert!(locate("https://github.com/x/y/issues/12#discussion_r13").is_none());
+    }
+
+    #[test]
+    fn link_parsing_decodes_queries_handles_fragments_and_rejects_other_schemes() {
+        assert_eq!(
+            locate(
+                "https://team.slack.com/archives/C42/p1727000001123456/?thread_ts=1727000000%2E654321#reply"
+            )
+            .unwrap(),
+            Location {
+                platform: "slack",
+                thread: "C42:1727000000.654321".into(),
+                message: Some("1727000001.123456".into())
+            }
+        );
+        assert_eq!(
+            locate("https://github.com/a/repo/pull/12/#discussion_r13").unwrap(),
+            Location {
+                platform: "github",
+                thread: "a/repo:12".into(),
+                message: Some("13".into())
+            }
+        );
+        assert_eq!(
+            locate("https://app.plain.com/workspace/w_1/thread/th_2/?tab=timeline").unwrap(),
+            Location {
+                platform: "plain",
+                thread: "w_1:th_2".into(),
+                message: None
+            }
+        );
+        assert_eq!(
+            locate("https://team.slack.com/archives/C42/p1727000001123456").unwrap(),
+            Location {
+                platform: "slack",
+                thread: "C42:1727000001.123456".into(),
+                message: Some("1727000001.123456".into())
+            }
+        );
+        for rejected in [
+            "http://github.com/a/repo/pull/12",
+            "http://team.slack.com/archives/C42/p1727000001123456",
+            "ftp://app.plain.com/workspace/w_1/thread/th_2",
+            "https://[invalid",
+            "https://team.slack.com/archives/C42/p123",
+            "https://example.com/archives/C42/p1727000001123456",
+        ] {
+            assert!(locate(rejected).is_none(), "{rejected}");
+        }
     }
 }

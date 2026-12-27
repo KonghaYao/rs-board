@@ -61,6 +61,20 @@ fn author(key: &str, user: &Value) -> Value {
 fn unauthorized() -> Error {
     Error::new(401, "invalid_signature", "invalid signature")
 }
+fn basic_authorized(header: Option<&str>, credentials: &str) -> bool {
+    let Some(value) = header else {
+        return false;
+    };
+    let mut parts = value.split_whitespace();
+    let (Some(scheme), Some(encoded), None) = (parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("Basic") {
+        return false;
+    }
+    let expected = STANDARD.encode(credentials);
+    encoded.as_bytes().ct_eq(expected.as_bytes()).into()
+}
 fn verify(platform: &str, options: &Value, r: &Request) -> Result<()> {
     let secret = providers::setting(options, "secret").ok_or_else(unauthorized)?;
     let key = hmac::Key::new(hmac::HMAC_SHA256, secret.as_bytes());
@@ -81,7 +95,7 @@ fn verify(platform: &str, options: &Value, r: &Request) -> Result<()> {
         "jira" => string(&h["x-hub-signature"]).strip_prefix("sha256="),
         "plain" => {
             if let Some(credentials) = providers::setting(options, "basicAuth")
-                && h["authorization"] != format!("Basic {}", STANDARD.encode(credentials))
+                && !basic_authorized(h["authorization"].as_str(), &credentials)
             {
                 return Err(unauthorized());
             }

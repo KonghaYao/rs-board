@@ -19,6 +19,10 @@ use std::{
 };
 use tokio::fs as disk;
 
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+const TRANSFER_TIMEOUT: Duration = Duration::from_secs(120);
+
 pub fn config_dir() -> Result<PathBuf> {
     let home = env::var_os("XDG_CONFIG_HOME")
         .filter(|s| !s.is_empty())
@@ -139,6 +143,7 @@ impl Board {
             profile: None,
             can: None,
             client: reqwest::Client::builder()
+                .connect_timeout(CONNECT_TIMEOUT)
                 .redirect(reqwest::redirect::Policy::none())
                 .build()?,
         })
@@ -175,11 +180,25 @@ impl Board {
         }
         r
     }
+    fn timed(&self, method: Method, path: &str, timeout: Duration) -> reqwest::RequestBuilder {
+        self.request(method, path).timeout(timeout)
+    }
     pub async fn get(&self, path: &str) -> Result<Value> {
-        decode(self.request(Method::GET, path).send().await?).await
+        decode(
+            self.timed(Method::GET, path, REQUEST_TIMEOUT)
+                .send()
+                .await?,
+        )
+        .await
     }
     pub async fn send(&self, path: &str, data: Value) -> Result<Value> {
-        decode(self.request(Method::POST, path).json(&data).send().await?).await
+        decode(
+            self.timed(Method::POST, path, REQUEST_TIMEOUT)
+                .json(&data)
+                .send()
+                .await?,
+        )
+        .await
     }
     pub async fn post(&self, channel: &str, text: &str) -> Result<Value> {
         self.post_with(json!({"channel":channel,"text":text})).await
@@ -224,7 +243,7 @@ impl Board {
     }
     pub async fn upload(&self, name: &str, media: &str, bytes: Vec<u8>) -> Result<Value> {
         let r = self
-            .request(Method::POST, "/attachments")
+            .timed(Method::POST, "/attachments", TRANSFER_TIMEOUT)
             .header("content-type", media)
             .header("x-board-filename", part(name))
             .body(bytes)
@@ -234,7 +253,11 @@ impl Board {
     }
     pub async fn download(&self, id: &str) -> Result<Vec<u8>> {
         let response = self
-            .request(Method::GET, &format!("/attachments/{}", part(id)))
+            .timed(
+                Method::GET,
+                &format!("/attachments/{}", part(id)),
+                TRANSFER_TIMEOUT,
+            )
             .send()
             .await?;
         if !response.status().is_success() {
@@ -296,6 +319,22 @@ mod requests {
             assert_eq!(request.url().host_str(), Some("board.example"));
             assert_eq!(request.url().path(), expected);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn non_streaming_requests_time_out_but_streams_keep_no_total_timeout() -> Result<()> {
+        let board = Board::new("https://board.example/api/board", None)?;
+        let stream = board.request(Method::GET, "events").build()?;
+        assert_eq!(stream.timeout(), None);
+        let json = board
+            .timed(Method::GET, "/messages", REQUEST_TIMEOUT)
+            .build()?;
+        assert_eq!(json.timeout(), Some(&REQUEST_TIMEOUT));
+        let upload = board
+            .timed(Method::POST, "/attachments", TRANSFER_TIMEOUT)
+            .build()?;
+        assert_eq!(upload.timeout(), Some(&TRANSFER_TIMEOUT));
         Ok(())
     }
 }
