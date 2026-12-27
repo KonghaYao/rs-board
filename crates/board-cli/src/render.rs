@@ -2,6 +2,7 @@
 use super::*;
 use board_messages::display_emoji;
 use std::collections::HashMap;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 pub fn terminal(s: &str) -> String {
     s.replace("\r\n", "\n")
@@ -139,15 +140,24 @@ pub fn lease_left(iso: &str) -> String {
         (ms + 30000) / 60000 * 60
     })
 }
+fn pad(s: &str, width: usize) -> String {
+    let used = UnicodeWidthStr::width(s);
+    format!("{s}{}", " ".repeat(width.saturating_sub(used)))
+}
 pub fn table(rows: Vec<Vec<String>>) -> String {
     let widths = (0..rows.first().map(Vec::len).unwrap_or(0))
-        .map(|i| rows.iter().map(|r| r[i].chars().count()).max().unwrap_or(0))
+        .map(|i| {
+            rows.iter()
+                .map(|r| UnicodeWidthStr::width(r[i].as_str()))
+                .max()
+                .unwrap_or(0)
+        })
         .collect::<Vec<_>>();
     rows.iter()
         .map(|r| {
             r.iter()
                 .zip(&widths)
-                .map(|(s, &width)| format!("{s:width$}"))
+                .map(|(s, &width)| pad(s, width))
                 .collect::<Vec<_>>()
                 .join("  ")
                 .trim_end()
@@ -157,13 +167,21 @@ pub fn table(rows: Vec<Vec<String>>) -> String {
         .join("\n")
 }
 pub fn fit(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
+    if UnicodeWidthStr::width(s) <= max {
         s.into()
     } else {
-        format!(
-            "{}…",
-            s.chars().take(max.saturating_sub(1)).collect::<String>()
-        )
+        let budget = max.saturating_sub(1);
+        let mut used = 0;
+        let mut kept = String::new();
+        for ch in s.chars() {
+            let width = UnicodeWidthChar::width(ch).unwrap_or(0);
+            if used + width > budget {
+                break;
+            }
+            used += width;
+            kept.push(ch);
+        }
+        format!("{kept}…")
     }
 }
 fn text(m: &Value) -> String {
@@ -605,13 +623,13 @@ pub fn tasks(tasks: &[Value]) -> String {
         rows.push(vec![
             format!("#{}", str_at(m, "id")),
             format!("{state:9}"),
-            format!("{:30}", first(m, 40)),
+            pad(&first(m, 40), 30),
             note,
         ]);
     }
     let widest = rows
         .iter()
-        .map(|r| r[..3].join("  ").chars().count())
+        .map(|r| UnicodeWidthStr::width(r[..3].join("  ").as_str()))
         .max()
         .unwrap_or_default();
     let room = 78usize.saturating_sub(widest).max(20);
@@ -709,7 +727,12 @@ pub fn inbox(list: &[Value], me: Option<&Value>) -> String {
     }
     let used = 6 + [0, 1, 3]
         .iter()
-        .map(|&i| rows.iter().map(|r| r[i].chars().count()).max().unwrap_or(0))
+        .map(|&i| {
+            rows.iter()
+                .map(|r| UnicodeWidthStr::width(r[i].as_str()))
+                .max()
+                .unwrap_or(0)
+        })
         .sum::<usize>();
     for row in &mut rows {
         row[2] = fit(&row[2], 80usize.saturating_sub(used).max(24))
@@ -909,4 +932,26 @@ fn event_actor(event: &Value) -> String {
     }
     actor["via"] = Value::Null;
     actor_with(&actor, str_at(&actor, "id"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn table_aligns_by_terminal_display_width() {
+        let rows = vec![
+            vec!["名字".into(), "x".into()],
+            vec!["ab".into(), "y".into()],
+        ];
+        assert_eq!(table(rows), "名字  x\nab    y");
+    }
+
+    #[test]
+    fn fit_counts_display_width_and_keeps_ellipsis() {
+        assert_eq!(fit("你好", 4), "你好");
+        assert_eq!(fit("你好世界", 5), "你好…");
+        assert_eq!(fit("abcdef", 4), "abc…");
+        assert_eq!(fit("", 0), "");
+    }
 }

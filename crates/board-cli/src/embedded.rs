@@ -2,54 +2,34 @@
 //! File access is supplied by the caller and never falls through to the host.
 use super::*;
 use board_client::Board;
+use futures_util::future::BoxFuture;
 use std::{
     collections::BTreeMap,
-    future::Future,
     io,
-    pin::Pin,
     sync::{Arc, Mutex},
 };
 use tokio::sync::{Mutex as AsyncMutex, watch};
 
 /// File providers return NotFound or AlreadyExists using ordinary I/O errors.
-pub type ReadFile = Arc<
-    dyn for<'a> Fn(&'a str) -> Pin<Box<dyn Future<Output = io::Result<Vec<u8>>> + Send + 'a>>
-        + Send
-        + Sync,
->;
+pub type ReadFile =
+    Arc<dyn for<'a> Fn(&'a str) -> BoxFuture<'a, io::Result<Vec<u8>>> + Send + Sync>;
 /// The last argument is true for an inferred file name (exclusive create).
-pub type WriteFile = Arc<
-    dyn for<'a> Fn(
-            &'a str,
-            &'a [u8],
-            bool,
-        ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>>
-        + Send
-        + Sync,
->;
+pub type WriteFile =
+    Arc<dyn for<'a> Fn(&'a str, &'a [u8], bool) -> BoxFuture<'a, io::Result<()>> + Send + Sync>;
 
 /// Credentials used to release, renew or settle a task. Treat them as secrets.
 /// A shared implementation must keep board URLs, tasks and profiles distinct.
+#[async_trait::async_trait]
 pub trait ClaimStore: Send + Sync {
-    fn get<'a>(
-        &'a self,
-        board: &'a str,
-        task: &'a str,
-        profile: Option<&'a str>,
-    ) -> Pin<Box<dyn Future<Output = Option<Value>> + Send + 'a>>;
-    fn put<'a>(
-        &'a self,
-        board: &'a str,
-        task: &'a str,
-        profile: Option<&'a str>,
-        claim: &'a Value,
-    ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>>;
-    fn remove<'a>(
-        &'a self,
-        board: &'a str,
-        task: &'a str,
-        profile: Option<&'a str>,
-    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
+    async fn get(&self, board: &str, task: &str, profile: Option<&str>) -> Option<Value>;
+    async fn put(
+        &self,
+        board: &str,
+        task: &str,
+        profile: Option<&str>,
+        claim: &Value,
+    ) -> Result<()>;
+    async fn remove(&self, board: &str, task: &str, profile: Option<&str>);
 }
 type Key = (String, String, Option<String>);
 fn key(board: &str, task: &str, profile: Option<&str>) -> Key {
@@ -62,45 +42,30 @@ fn key(board: &str, task: &str, profile: Option<&str>) -> Key {
 /// Isolated, process-local claims. A new session gets a fresh store.
 #[derive(Default)]
 pub struct MemoryClaims(Mutex<BTreeMap<Key, Value>>);
+#[async_trait::async_trait]
 impl ClaimStore for MemoryClaims {
-    fn get<'a>(
-        &'a self,
-        board: &'a str,
-        task: &'a str,
-        profile: Option<&'a str>,
-    ) -> Pin<Box<dyn Future<Output = Option<Value>> + Send + 'a>> {
-        Box::pin(async move {
-            self.0
-                .lock()
-                .unwrap()
-                .get(&key(board, task, profile))
-                .cloned()
-        })
+    async fn get(&self, board: &str, task: &str, profile: Option<&str>) -> Option<Value> {
+        self.0
+            .lock()
+            .unwrap()
+            .get(&key(board, task, profile))
+            .cloned()
     }
-    fn put<'a>(
-        &'a self,
-        board: &'a str,
-        task: &'a str,
-        profile: Option<&'a str>,
-        claim: &'a Value,
-    ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> {
-        Box::pin(async move {
-            self.0
-                .lock()
-                .unwrap()
-                .insert(key(board, task, profile), claim.clone());
-            Ok(())
-        })
+    async fn put(
+        &self,
+        board: &str,
+        task: &str,
+        profile: Option<&str>,
+        claim: &Value,
+    ) -> Result<()> {
+        self.0
+            .lock()
+            .unwrap()
+            .insert(key(board, task, profile), claim.clone());
+        Ok(())
     }
-    fn remove<'a>(
-        &'a self,
-        board: &'a str,
-        task: &'a str,
-        profile: Option<&'a str>,
-    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
-        Box::pin(async move {
-            self.0.lock().unwrap().remove(&key(board, task, profile));
-        })
+    async fn remove(&self, board: &str, task: &str, profile: Option<&str>) {
+        self.0.lock().unwrap().remove(&key(board, task, profile));
     }
 }
 /// Arguments beyond the command words for one embedded call.

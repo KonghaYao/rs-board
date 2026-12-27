@@ -33,6 +33,10 @@ anyhow.workspace = true
 mime_guess.workspace = true
 libc.workspace = true
 percent-encoding.workspace = true
+unicode-width = "0.1"
+content_disposition = "0.4"
+async-trait = "0.1"
+futures-util.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["net", "io-util"] }

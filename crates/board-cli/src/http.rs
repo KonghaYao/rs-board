@@ -2,12 +2,40 @@
 use crate::{Args, Fault, str_at};
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
+use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use reqwest::{Client, RequestBuilder, Response};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{env, path::Path, time::Duration};
+use std::{env, path::Path, sync::LazyLock, time::Duration};
 use url::Url;
+
+static UNSAFE_FILENAME: LazyLock<regex::Regex> =
+    LazyLock::new(|| regex::Regex::new(r"[\p{Cc}\p{Cf}\x{2028}\x{2029}]").unwrap());
+
+fn disposition_filename(disposition: &str) -> Option<String> {
+    let parsed = content_disposition::parse_content_disposition(disposition);
+    if let Some(encoded) = parsed.params.get("filename*") {
+        let header = format!("attachment; filename*={encoded}");
+        if let Some(decoded) = content_disposition::parse_content_disposition(&header)
+            .params
+            .get("filename")
+        {
+            return Some(decoded.clone());
+        }
+    }
+    parsed.params.get("filename").cloned()
+}
+
+fn safe_filename(name: &str, fallback: &str) -> String {
+    let file = name.rsplit(['\\', '/']).next().unwrap_or(fallback);
+    let clean = UNSAFE_FILENAME.replace_all(file, "");
+    let clean = clean.trim_start_matches(|c: char| c == '.' || c.is_whitespace());
+    if clean.is_empty() {
+        fallback.into()
+    } else {
+        clean.to_owned()
+    }
+}
 pub fn component(s: &str) -> String {
     const SET: &percent_encoding::AsciiSet = &NON_ALPHANUMERIC
         .remove(b'-')
@@ -359,17 +387,9 @@ impl Api {
             .get("content-disposition")
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
-        let encoded = disposition
-            .split_once("filename*=UTF-8''")
-            .map(|(_, v)| v.split(';').next().unwrap_or(id))
-            .unwrap_or(id);
-        let name = percent_decode_str(encoded).decode_utf8_lossy().into_owned();
-        let file = name.rsplit(['\\', '/']).next().unwrap_or(id);
-        let clean = regex::Regex::new(r"[\p{Cf}\x{2028}\x{2029}]")?.replace_all(file, "");
-        let clean = clean.trim_start_matches(|c: char| c == '.' || c.is_whitespace());
-        let path = a
-            .arg(1)
-            .unwrap_or(if clean.is_empty() { id } else { clean });
+        let name = disposition_filename(disposition).unwrap_or_default();
+        let safe = safe_filename(&name, id);
+        let path = a.arg(1).unwrap_or(safe.as_str());
         let bytes = res.bytes().await?;
         if path == "-" {
             a.bytes(&bytes)?;
@@ -411,5 +431,40 @@ impl Api {
             path,
         );
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn content_disposition_prefers_rfc5987_and_supports_plain_filenames() {
+        assert_eq!(
+            disposition_filename("attachment; filename*=UTF-8''%E8%AE%B0%E5%BD%95.txt").as_deref(),
+            Some("记录.txt")
+        );
+        assert_eq!(
+            disposition_filename(r#"attachment; filename="plain.txt""#).as_deref(),
+            Some("plain.txt")
+        );
+        assert_eq!(
+            disposition_filename(
+                r#"attachment; filename="plain.txt"; filename*=UTF-8''%E8%AE%B0%E5%BD%95.txt"#
+            )
+            .as_deref(),
+            Some("记录.txt")
+        );
+        assert_eq!(disposition_filename("inline"), None);
+    }
+
+    #[test]
+    fn download_name_sanitizes_paths_controls_and_dots() {
+        assert_eq!(safe_filename("../evil.txt", "id"), "evil.txt");
+        assert_eq!(safe_filename(r"C:\temp\file.bin", "id"), "file.bin");
+        assert_eq!(safe_filename("a\u{202e}b\u{0007}.txt", "id"), "ab.txt");
+        assert_eq!(safe_filename("...hidden", "id"), "hidden");
+        assert_eq!(safe_filename("dir/", "id"), "id");
+        assert_eq!(safe_filename("", "id"), "id");
     }
 }
