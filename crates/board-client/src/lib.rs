@@ -17,6 +17,7 @@ use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
+pub use streams::{backoff_delay, poll_pause};
 use tokio::fs as disk;
 
 pub fn config_dir() -> Result<PathBuf> {

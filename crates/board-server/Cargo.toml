@@ -5,7 +5,6 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-async-stream = "0.3"
 board-core = { path = "../board-core" }
 board-store = { path = "../board-store", default-features = false }
 board-messages = { path = "../board-messages" }
@@ -34,6 +33,7 @@ futures-util.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread"] }
 tempfile.workspace = true
 sqlx.workspace = true
+reqwest = { workspace = true, features = ["stream"] }
 
 [features]
 default = ["inspector", "postgres"]

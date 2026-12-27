@@ -27,8 +27,9 @@ where
         if !response["task"].is_null() || left <= 0.0 {
             return Ok(response);
         }
-        // Boards without long polling can answer immediately.
-        let pause = left.min(1.0 - asked.elapsed().as_secs_f64());
+        // Boards without long polling can answer immediately. Space early
+        // responses with the shared backoff's first step, capped by the wait.
+        let pause = left.min(backoff_delay(1).as_secs_f64() - asked.elapsed().as_secs_f64());
         if pause > 0.0 {
             sleep(Duration::from_secs_f64(pause)).await;
         }
