@@ -144,7 +144,10 @@ def exercise(browser, binary, home):
         expect(picker).to_contain_text('Members of the destination project')
         expect(picker.get_by_role('radio')).to_have_count(2)
         check_width()
-        picker.get_by_role('radio', name='Handoff ' + target).check()
+        choice = picker.get_by_role('radio', name='Handoff ' + target)
+        check(choice.evaluate('el => el.offsetWidth < el.parentElement.clientWidth / 2'),
+              'radio takes a full row instead of sitting beside the destination')
+        choice.check()
         click('move resource')
         expect(main.locator('h1')).to_have_text('Handoff')
         expect(main).to_contain_text('Shipping docs')

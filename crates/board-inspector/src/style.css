@@ -33,7 +33,7 @@ button:hover,.send{color:var(--bg);background:var(--ink);border-color:var(--ink)
 .send:hover{opacity:.84}
 button+button,select+button{margin-left:5px}
 label{color:var(--dim);font-size:12px}
-label input:not([type=checkbox]){width:100%;display:block}
+label input:not([type=checkbox],[type=radio]){width:100%;display:block}
 form{display:inline-block;vertical-align:middle;max-width:100%}
 form+form{margin-left:4px}
 nav,main,aside{display:flex;flex-direction:column;min-width:0;min-height:0;overflow-wrap:anywhere}
