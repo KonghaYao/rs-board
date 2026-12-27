@@ -208,14 +208,23 @@ pub(crate) async fn upload(job: &Value, files: &BTreeMap<String, Vec<u8>>) -> Re
             .await?;
         let url = required(&target, "upload_url")?;
         let id = required(&target, "file_id")?;
-        api.client
+        let response = api
+            .client
             .post(url)
             .header("content-type", "application/octet-stream")
             .body(data.clone())
             .send()
             .await
-            .and_then(|r| r.error_for_status())
             .map_err(network)?;
+        let status = response.status();
+        let retry_after = retry_after_ms(&response);
+        if status.as_u16() == 429 {
+            return Err(with_retry_after(
+                err("ratelimited", "rate limited"),
+                retry_after,
+            ));
+        }
+        response.error_for_status().map_err(network)?;
         uploaded.push(json!({"id":id,"title":file["name"]}));
         ids.push(id.to_owned());
     }

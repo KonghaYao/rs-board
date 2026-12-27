@@ -375,6 +375,39 @@ async fn slack_attachment_upload_has_its_own_lease_and_never_reposts_the_message
 }
 
 #[tokio::test]
+async fn slack_upload_429_retry_after_is_exposed_and_settled() {
+    let (api, worker) = serve_replies(vec![
+        Reply::json(json!({"ok":true,"upload_url":"PROVIDER/upload","file_id":"F007"})),
+        Reply::status(429, json!({"ok":false})).header("Retry-After", "17"),
+    ])
+    .await;
+    let job = json!({
+        "event":"files","key":"work","platform":"slack","place":"work:C1:10.001","attempt":0,
+        "lease":"lease-1",
+        "options":{"token":"testing","api":api},
+        "message":{"text":"trace","author":{"name":"Ada"},"attachments":[{"id":"f_1","name":"run.log","type":"text/plain"}]},
+        "copy":{"thread":"work:C1:10.001","message":"10.001"}
+    });
+    let mut payload = BTreeMap::new();
+    payload.insert("f_1".to_owned(), b"trace".to_vec());
+    let error = deliver_with_files(&job, &payload).await.unwrap_err();
+    assert_eq!(error.status, 429);
+    assert_eq!(error.code, "ratelimited");
+    assert_eq!(error.details.as_ref(), &json!({"retryAfterMs": 17000}));
+    let calls = worker.await.unwrap();
+    assert_eq!(calls[1].0, "POST /upload");
+
+    let mut s = State::default();
+    s.extra.sync = json!({"outbox":[{
+        "lease":"lease-1","event":"files","id":"f_1","target":"work:C1","attempt":0,"until":0
+    }]});
+    settle(&mut s, &job, Err(error)).unwrap();
+    let until = s.extra.sync["outbox"][0]["until"].as_i64().unwrap();
+    let delay = until - board_core::millis();
+    assert!((16_000..=17_000).contains(&delay), "delay={delay}");
+}
+
+#[tokio::test]
 async fn deliver_with_files_degrades_to_an_edited_note_after_retries_are_exhausted() {
     let (api, worker) = serve(vec![
         json!({"ok":false,"error":"upload_failed"}),
