@@ -1,11 +1,12 @@
 //! Native board operations for trusted local stdio clients.
+mod args;
 mod claims;
-mod schema;
 #[cfg(test)]
 mod tests;
 
+pub use args::list;
+pub(super) use args::parse;
 use rs_board::Client;
-pub use schema::list;
 use serde_json::{Value, json};
 use url::form_urlencoded::Serializer;
 
@@ -63,8 +64,12 @@ fn actor(client: &Client, profile: &str) -> Result<String> {
     Ok(format!("{principal}+{}", profile.to_ascii_lowercase()))
 }
 
-pub async fn call(client: &Client, name: &str, mut args: Value) -> Result<Value> {
-    schema::validate(name, &args)?;
+#[cfg(test)]
+pub async fn call(client: &Client, name: &str, args: Value) -> Result<Value> {
+    execute(client, name, parse(name, args)?).await
+}
+
+pub(super) async fn execute(client: &Client, name: &str, mut args: Value) -> Result<Value> {
     if client.local_board().is_none() {
         return Err(invalid("expected a local board"));
     }

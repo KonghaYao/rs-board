@@ -2,7 +2,7 @@
 //! database and identity once. No tool accepts a URL, directory or credentials.
 mod tools;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use rmcp::{
     ErrorData, ServerHandler, ServiceExt,
     model::{
@@ -80,7 +80,7 @@ impl BoardMcp {
                 json!({"code":"busy","message":"too many concurrent Board calls"}),
             ));
         };
-        let call = tools::call(&self.client, name, args);
+        let call = tools::execute(&self.client, name, args);
         let response = if matches!(name, "events" | "wait") {
             tokio::select! {
                 value = call => value,
@@ -126,6 +126,14 @@ impl ServerHandler for BoardMcp {
             return Err(ErrorData::invalid_params("unknown Board tool", None));
         }
         let args = Value::Object(request.arguments.unwrap_or_default());
+        let args = match tools::parse(name, args) {
+            Ok(args) => args,
+            Err(error) => {
+                return Ok(CallToolResponse::Complete(
+                    CallToolResult::structured_error(error),
+                ));
+            }
+        };
         Ok(self
             .dispatch(name, args, ctx.ct.cancelled(), self.eof.clone())
             .await)
@@ -135,11 +143,7 @@ impl ServerHandler for BoardMcp {
 /// Serve a single host until stdin closes, without starting an HTTP listener.
 pub async fn serve(dir: &Path, profile: Option<&str>) -> Result<()> {
     let profile = profile.map(rs_board::server::profile_name).transpose()?;
-    let catalog = tools::list()
-        .into_iter()
-        .map(serde_json::from_value)
-        .collect::<Result<Vec<Tool>, _>>()
-        .context("invalid Board tool schema")?;
+    let catalog = tools::list();
     let board = LocalBoard::open_sqlite(dir).await?;
     let principal = format!("local:user:{}", rs_board::server::local_handle());
     let (closed, eof) = watch::channel(false);
