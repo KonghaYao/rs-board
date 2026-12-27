@@ -45,10 +45,110 @@ type Source = Pin<
             > + Send,
     >,
 >;
+type SeenIds = std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<String>>>;
+
+// eventsource-stream intentionally does not dispatch frames without data, so
+// it drops cursor-only `id:` frames on the floor. Track complete frame ids
+// from the raw stream to preserve Last-Event-ID across reconnects.
+struct TrackedIds<S> {
+    inner: Pin<Box<S>>,
+    line: Vec<u8>,
+    pending: Option<String>,
+    skip_lf: bool,
+    seen: SeenIds,
+}
+
+impl<S> TrackedIds<S> {
+    fn new(inner: S, seen: SeenIds) -> Self {
+        Self {
+            inner: Box::pin(inner),
+            line: Vec::new(),
+            pending: None,
+            skip_lf: false,
+            seen,
+        }
+    }
+    fn finish_line(&mut self) {
+        let raw = std::mem::take(&mut self.line);
+        if raw.is_empty() {
+            if let Some(id) = self.pending.take() {
+                self.seen.lock().unwrap().push_back(id);
+            }
+            return;
+        }
+        let Some(value) = raw.strip_prefix(b"id") else {
+            return;
+        };
+        let value = if let Some(value) = value.strip_prefix(b":") {
+            value.strip_prefix(b" ").unwrap_or(value)
+        } else {
+            return;
+        };
+        if value.contains(&0) {
+            return;
+        }
+        if let Ok(id) = std::str::from_utf8(value)
+            && !id.is_empty()
+        {
+            self.pending = Some(id.to_owned());
+        }
+    }
+}
+
+impl<S, B, E> TrackedIds<S>
+where
+    S: Stream<Item = std::result::Result<B, E>>,
+    B: AsRef<[u8]>,
+{
+    fn observe(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            if self.skip_lf {
+                self.skip_lf = false;
+                if byte == b'\n' {
+                    continue;
+                }
+            }
+            match byte {
+                b'\r' => {
+                    self.finish_line();
+                    self.skip_lf = true;
+                }
+                b'\n' => self.finish_line(),
+                _ => self.line.push(byte),
+            }
+        }
+    }
+}
+
+impl<S, B, E> Stream for TrackedIds<S>
+where
+    S: Stream<Item = std::result::Result<B, E>>,
+    B: AsRef<[u8]>,
+{
+    type Item = std::result::Result<B, E>;
+    fn poll_next(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        match this.inner.as_mut().poll_next(cx) {
+            std::task::Poll::Ready(Some(Ok(chunk))) => {
+                this.observe(chunk.as_ref());
+                std::task::Poll::Ready(Some(Ok(chunk)))
+            }
+            other => other,
+        }
+    }
+}
+
+struct Listening {
+    events: Source,
+    ids: SeenIds,
+}
 
 enum Phase {
     Connect,
-    Listening(Source),
+    Listening(Listening),
     Backoff(Duration),
     Done,
 }
@@ -67,6 +167,30 @@ impl Feed {
         let pause = backoff_delay(self.failures);
         self.failures = self.failures.saturating_add(1);
         self.phase = Phase::Backoff(pause);
+    }
+    fn set_after(&mut self, id: &str) {
+        self.filter["after"] = json!(id);
+        if let Some(map) = self.filter.as_object_mut() {
+            map.remove("last");
+        }
+    }
+    fn consume_ids(&mut self, seen: &SeenIds, id: &str) {
+        let mut seen = seen.lock().unwrap();
+        while let Some(next) = seen.pop_front() {
+            if next == id {
+                break;
+            }
+        }
+        drop(seen);
+        if !id.is_empty() {
+            self.set_after(id);
+        }
+    }
+    fn flush_ids(&mut self, seen: &SeenIds) {
+        let last = seen.lock().unwrap().drain(..).next_back();
+        if let Some(id) = last {
+            self.set_after(&id);
+        }
     }
 }
 
@@ -141,19 +265,19 @@ impl Board {
                             .into();
                             return Some((Err(err), feed));
                         }
-                        feed.phase =
-                            Phase::Listening(response.bytes_stream().eventsource().boxed());
+                        let ids: SeenIds = Default::default();
+                        let events = TrackedIds::new(response.bytes_stream(), ids.clone())
+                            .eventsource()
+                            .boxed();
+                        feed.phase = Phase::Listening(Listening { events, ids });
                     }
-                    Phase::Listening(mut events) => match events.next().await {
+                    Phase::Listening(Listening { mut events, ids }) => match events.next().await {
                         Some(Ok(event)) => {
                             if !event.id.is_empty() {
-                                feed.filter["after"] = json!(event.id);
-                                if let Some(map) = feed.filter.as_object_mut() {
-                                    map.remove("last");
-                                }
+                                feed.consume_ids(&ids, &event.id);
                             }
                             if event.event != feed.kind {
-                                feed.phase = Phase::Listening(events);
+                                feed.phase = Phase::Listening(Listening { events, ids });
                                 continue;
                             }
                             feed.failures = 0;
@@ -161,10 +285,13 @@ impl Board {
                                 Ok(row) => row,
                                 Err(err) => return Some((Err(err.into()), feed)),
                             };
-                            feed.phase = Phase::Listening(events);
+                            feed.phase = Phase::Listening(Listening { events, ids });
                             return Some((Ok(row), feed));
                         }
-                        Some(Err(_)) | None => feed.retry_later(),
+                        Some(Err(_)) | None => {
+                            feed.flush_ids(&ids);
+                            feed.retry_later();
+                        }
                     },
                 }
             }
@@ -421,6 +548,42 @@ mod tests {
             assert_eq!(mock.seen.lock().unwrap().len(), 1);
             let next = tokio::time::timeout(Duration::from_millis(200), stream.next()).await;
             assert!(matches!(next, Ok(None)), "stream must end after {status}");
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn cursor_only_frame_advances_after_before_reconnecting() {
+        let first = sse_reply(": connected\n\nid: 41\n\n");
+        let second = sse_reply("event: board\nid: 42\ndata: {\"n\":42}\n\n");
+        let mock = Mock::start(vec![first, second]).await;
+        let mut stream = Box::pin(mock.board.subscribe(json!({"channel":"dev"})));
+        let row = tokio::time::timeout(Duration::from_secs(3), stream.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(row, json!({"n":42}));
+        let second_path = mock.path(1);
+        assert!(second_path.contains("after=41"), "{second_path}");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn wait_stops_on_plain_text_client_errors() {
+        for status in [
+            "401 Unauthorized",
+            "429 Too Many Requests",
+            "501 Not Implemented",
+        ] {
+            let plain = http_reply(status, "text/plain", "no");
+            let mock = Mock::start(vec![plain.clone(), plain]).await;
+            let err = mock
+                .board
+                .wait(json!({}), Duration::from_millis(900))
+                .await
+                .unwrap_err();
+            let error = err.downcast_ref::<board_core::Error>().unwrap();
+            assert_eq!(error.status, status[..3].parse::<u16>().unwrap());
+            assert_eq!(mock.seen.lock().unwrap().len(), 1, "{status}");
         }
     }
 }

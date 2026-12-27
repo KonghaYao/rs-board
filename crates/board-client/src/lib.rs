@@ -282,14 +282,27 @@ async fn decode(r: Response) -> Result<Value> {
 // envelope as JSON commands on failure.
 async fn response_error(r: Response) -> anyhow::Error {
     let status = r.status();
-    let mut data: Value = match r.json().await {
+    let body = match r.text().await {
+        Ok(body) => body,
+        Err(err) => return err.into(),
+    };
+    let mut data: Value = match serde_json::from_str(&body) {
         Ok(data) => data,
         // A proxy or Axum's body limit can return plain text before
         // the attachment endpoint has a chance to build its JSON error.
         Err(_) if status == reqwest::StatusCode::PAYLOAD_TOO_LARGE => {
             return board_core::Error::new(413, "too_large", "request body too large").into();
         }
-        Err(err) => return err.into(),
+        // Preserve the HTTP status so retry decisions see client errors even
+        // when an intermediary answers with a plain text body.
+        Err(_) => {
+            return board_core::Error::new(
+                status.as_u16(),
+                "request_failed",
+                status.canonical_reason().unwrap_or("Request failed"),
+            )
+            .into();
+        }
     };
     let error = data["error"].take();
     board_core::Error::new(
