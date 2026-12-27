@@ -253,7 +253,7 @@ pub fn option(a: &Args, token: &str) -> Fault {
     if !cmd.is_empty() {
         location.push(cmd)
     }
-    if !a.sub.is_empty() && matches!(cmd, "tasks" | "inbox") {
+    if !a.sub.is_empty() && matches!(cmd, "tasks" | "inbox" | "projects") {
         location.push(&a.sub)
     }
     let mut headline = format!("Unknown option {word} for {}.", location.join(" "));

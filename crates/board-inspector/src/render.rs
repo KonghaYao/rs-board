@@ -515,6 +515,10 @@ impl<'a> Page<'a> {
             ));
             actions.push(self.form(&input, html! { (button("add", "add to inbox")) }));
             actions.push(self.form(&edit, html! { (button("delete", "delete")) }));
+            if id == root {
+                let attach = self.url(&format!("/projects?attach={}", enc(id)));
+                actions.push(html! { a href=(attach) { "add to project" } });
+            }
             if id == root && m["task"].is_null() {
                 actions.push(self.form(&input, html! { (button("make-task", "make task")) }));
             }

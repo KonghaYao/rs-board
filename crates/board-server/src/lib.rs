@@ -179,6 +179,7 @@ impl Board {
         }
         match path.split('/').nth(1).unwrap_or("") {
             "tasks" => board_tasks::handle(s, r),
+            "projects" => board_projects::handle(s, r),
             "grants" | "me" | "schemas" => board_access::handle(s, r),
             "watchers" => watch::handle(s, r),
             "sync" | "webhooks" | "sources" | "inbox" | "links" => board_sync::handle(s, r),
@@ -565,7 +566,7 @@ async fn respond(
     let created = method == Method::POST
         && (matches!(
             path.as_ref(),
-            "/messages" | "/tasks" | "/tasks/batch" | "/schedules"
+            "/messages" | "/tasks" | "/tasks/batch" | "/schedules" | "/projects"
         ) || (path == "/channels" && data["created"] == true));
     Ok((
         if created {

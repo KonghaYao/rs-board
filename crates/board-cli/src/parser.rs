@@ -280,7 +280,7 @@ fn recover(a: &mut Args, error: clap::Error, partial: &ArgMatches) -> Result<()>
         _ => return Err(diagnostic(error, a).into()),
     }
     validate(a, partial)?;
-    if !a.has("help") && !a.has("version") && a.cmd != "typing" {
+    if !a.has("help") && !a.has("version") {
         let sub = c.find_subcommand(&a.sub);
         return Err(usage_errors::arity(
             a,
@@ -377,7 +377,7 @@ fn validate(a: &mut Args, m: &ArgMatches) -> Result<()> {
     }
     if sub.is_none() {
         let unknown = match a.cmd.as_str() {
-            "inbox" | "grants" | "schemas" => a.arg(0),
+            "inbox" | "grants" | "schemas" | "projects" => a.arg(0),
             "sources" => a.arg(1),
             "channels" | "tasks" if a.pos.len() > 1 => a.arg(0),
             "hooks" => Some(a.arg(0).unwrap_or_default()),

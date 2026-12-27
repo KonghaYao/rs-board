@@ -36,6 +36,8 @@ fn value(a: &Arg) -> &str {
 }
 pub struct Args {
     pub(crate) io: Option<super::embedded::Invocation>,
+    // A project upload can finish even if the following resource write is canceled.
+    pub(crate) project_upload: std::sync::OnceLock<String>,
     pub cmd: String,
     pub sub: String,
     pub pos: Vec<String>,
@@ -74,6 +76,7 @@ impl Args {
     pub fn parse(argv: impl IntoIterator<Item = String>) -> Result<Self> {
         let mut a = Self {
             io: None,
+            project_upload: Default::default(),
             cmd: String::new(),
             sub: String::new(),
             pos: vec![],
@@ -178,6 +181,41 @@ mod tests {
         assert!(parse("tasks run 42 cmd").is_err());
         assert!(parse("tasks run -- echo foo").is_err());
         assert!(parse("tasks run 42 43 -- echo").is_err());
+    }
+    #[test]
+    fn only_explicit_defaults_replace_parent_commands() {
+        let a = parse("typing 42 checking results --lease 20s --as ci").unwrap();
+        assert_eq!(a.sub, "");
+        assert_eq!(a.pos, ["42", "checking", "results"]);
+        assert_eq!(parse("typing list").unwrap().sub, "list");
+        assert!(parse("typing").is_err());
+        assert!(parse("typing list dev extra").is_err());
+        for command in ["tasks", "inbox", "schedule dev tomorrow --in 1d"] {
+            assert_eq!(parse(command).unwrap().sub, "", "{command}");
+        }
+        for command in ["projects", "channels", "grants", "schemas"] {
+            assert_eq!(parse(command).unwrap().sub, "list", "{command}");
+        }
+    }
+    #[test]
+    fn projects_default_to_filtered_list_and_validate_subcommands() {
+        let a = parse("projects --state archived --q release").unwrap();
+        assert_eq!(a.sub, "list");
+        assert_eq!(a.get("state"), Some("archived"));
+        assert_eq!(a.get("q"), Some("release"));
+        assert!(parse("projects unknown").is_err());
+        assert!(parse("projects move src res").is_err());
+        assert!(parse("projects --glob foo show p").is_err());
+        let a = parse("projects update p r --attachment=f --if-version 2 -- --label").unwrap();
+        assert_eq!(a.pos, ["p", "r", "--label"]);
+        assert_eq!(a.number("if-version").unwrap(), Some(2));
+        assert_eq!(a.get("attachment"), Some("f"));
+        assert!(
+            parse("help projects move")
+                .unwrap()
+                .help()
+                .contains("--destination-version")
+        );
     }
     #[test]
     fn parse_command_forms() {

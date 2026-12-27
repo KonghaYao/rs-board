@@ -399,6 +399,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "board-projects"
+version = "0.93.0"
+dependencies = [
+ "board-access",
+ "board-core",
+ "board-messages",
+ "serde",
+ "serde_json",
+ "url",
+ "uuid",
+]
+
+[[package]]
 name = "board-server"
 version = "0.93.0"
 dependencies = [
@@ -410,6 +423,7 @@ dependencies = [
  "board-core",
  "board-inspector",
  "board-messages",
+ "board-projects",
  "board-store",
  "board-sync",
  "board-tasks",

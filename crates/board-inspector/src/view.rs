@@ -106,8 +106,15 @@ impl Page<'_> {
             ("/", "inbox"),
             ("/activity", "activity"),
             ("/tasks", "tasks"),
+            ("/projects", "projects"),
         ] {
-            let mark = if self.path == link { "current" } else { "" };
+            let mark = if self.path == link
+                || (link == "/projects" && self.path.starts_with("/projects/"))
+            {
+                "current"
+            } else {
+                ""
+            };
             entries.push(html! {
                 a class={ "entry " (mark) } href=(self.url(link)) {
                     (title)
@@ -316,6 +323,14 @@ impl Page<'_> {
                 }
                 content.push(self.older(&inbox));
                 "inbox".into()
+            }
+            "/projects" => {
+                content.push(self.projects(&self.query(&["state", "q"])).await?);
+                "projects".into()
+            }
+            path if path.starts_with("/projects/") => {
+                content.push(self.project(&path["/projects/".len()..]).await?);
+                "projects".into()
             }
             "/tasks" => {
                 let keys = ["channel", "state", "label", "by", "owner", "for", "needs"];

@@ -9,6 +9,7 @@ board-core = { path = "../board-core" }
 board-store = { path = "../board-store", default-features = false }
 board-messages = { path = "../board-messages" }
 board-tasks = { path = "../board-tasks" }
+board-projects = { path = "../board-projects" }
 board-access = { path = "../board-access" }
 board-sync = { path = "../board-sync" }
 board-client = { path = "../board-client" }

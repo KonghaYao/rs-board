@@ -1,10 +1,10 @@
 //! These exercise the embedded API even when the binary and server are omitted.
 use board_cli::{ClaimStore, MemoryClaims, Session, VbOptions, VbResult};
 use board_client::Board;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
     sync::{Notify, watch},
     time::timeout,
@@ -22,14 +22,14 @@ async fn fixture() -> (TcpListener, Session) {
     (listener, Session::new(board))
 }
 
-async fn headers(listener: &TcpListener) -> (TcpStream, String) {
+async fn headers(listener: &TcpListener) -> (BufReader<TcpStream>, String) {
     let (stream, _) = listener.accept().await.unwrap();
     let mut reader = BufReader::new(stream);
     let mut request = String::new();
     while !request.ends_with("\r\n\r\n") {
         assert_ne!(reader.read_line(&mut request).await.unwrap(), 0);
     }
-    (reader.into_inner(), request.to_ascii_lowercase())
+    (reader, request.to_ascii_lowercase())
 }
 
 fn error(out: &VbResult, expected: u8) -> Value {
@@ -227,4 +227,212 @@ async fn memory_claims_expose_the_dyn_async_interface() {
     store.remove("http://b", "1", Some("dev")).await;
     assert!(store.get("http://b", "1", Some("dev")).await.is_none());
     assert!(store.get("http://b", "2", Some("dev")).await.is_some());
+}
+
+#[tokio::test]
+async fn project_text_uses_the_embedded_input_provider() {
+    let (listener, session) = fixture().await;
+    let args = [
+        "projects", "add", "proj_1", "Design", "--note", "-", "--json",
+    ];
+    let unavailable = session.vb(args, VbOptions::default()).await;
+    assert_eq!(error(&unavailable, 2)["reason"], "not_available");
+    let input = "First line\nSecond line";
+    let serve = async {
+        let (socket, sent) =
+            project_request(&listener, "post /api/board/projects/proj_1/resources ").await;
+        let sent: Value = serde_json::from_slice(&sent).unwrap();
+        assert_eq!(sent, json!({"name":"Design","kind":"note","value":input}));
+        respond(
+            socket,
+            "200 OK",
+            json!({"resourceId":"res_1","project":{"id":"proj_1"}}),
+        )
+        .await;
+    };
+    let write = session.vb(
+        args,
+        VbOptions {
+            stdin: Some(input.into()),
+            ..Default::default()
+        },
+    );
+    let (_, result) = timeout(LIMIT, async { tokio::join!(serve, write) })
+        .await
+        .unwrap();
+    assert_eq!(result.code, 0, "{result:?}");
+    let doc: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(doc["resourceId"], "res_1");
+}
+
+async fn project_request(listener: &TcpListener, path: &str) -> (BufReader<TcpStream>, Vec<u8>) {
+    let (mut socket, head) = headers(listener).await;
+    assert!(head.starts_with(path), "{head}");
+    assert!(head.contains("\r\nx-board-can: dev=read,post\r\n"));
+    assert!(head.contains("\r\nx-board-profile: triage\r\n"));
+    let size = head
+        .lines()
+        .find_map(|line| line.strip_prefix("content-length: "))
+        .unwrap_or("0");
+    let mut body = vec![0; size.parse().unwrap()];
+    socket.read_exact(&mut body).await.unwrap();
+    (socket, body)
+}
+
+async fn respond(mut socket: BufReader<TcpStream>, status: &str, value: Value) {
+    let body = value.to_string();
+    let response = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    socket.write_all(response.as_bytes()).await.unwrap();
+}
+
+#[tokio::test]
+async fn project_upload_recovers_after_a_conflict_or_canceled_link() {
+    for (cancel_link, json) in [(true, true), (false, true), (false, false)] {
+        let (listener, session) = fixture().await;
+        let (cancel, signal) = watch::channel(false);
+        let serve = async {
+            let (socket, _) = project_request(&listener, "get /api/board/projects/proj_1 ").await;
+            let project = json!({"role":"editor", "archived":false, "version":1,"resources":[{"id":"res_1"}]});
+            respond(socket, "200 OK", json!({"project":project})).await;
+            let (socket, file) = project_request(&listener, "post /api/board/attachments ").await;
+            assert_eq!(file, b"from callback");
+            respond(socket, "201 Created", json!({"attachment":{"id":"file_1"}})).await;
+            let (socket, body) = project_request(
+                &listener,
+                "post /api/board/projects/proj_1/resources/res_1 ",
+            )
+            .await;
+            assert_eq!(
+                serde_json::from_slice::<Value>(&body).unwrap(),
+                json!({"ifVersion":1,"kind":"attachment","value":"file_1","name":"Release notes"})
+            );
+            if cancel_link {
+                cancel.send(true).unwrap();
+                cancel.closed().await;
+            } else {
+                respond(
+                    socket,
+                    "409 Conflict",
+                    json!({"error":{"code":"project_conflict","message":"project changed"}}),
+                )
+                .await;
+            }
+        };
+        let mut args = vec![
+            "projects",
+            "update",
+            "proj_1",
+            "res_1",
+            "Release notes",
+            "--attach",
+            "notes.txt",
+            "--if-version",
+            "1",
+        ];
+        if json {
+            args.push("--json");
+        }
+        let write = session.vb(
+            args,
+            VbOptions {
+                signal: Some(signal),
+                read_file: Some(Arc::new(|name| {
+                    assert_eq!(name, "notes.txt");
+                    Box::pin(async { Ok(b"from callback".to_vec()) })
+                })),
+                ..Default::default()
+            },
+        );
+        let (_, out) = timeout(LIMIT, async { tokio::join!(serve, write) })
+            .await
+            .unwrap();
+        if !json {
+            assert_eq!(out.code, 1);
+            assert!(out.stderr.contains("project changed"));
+            assert!(out.stderr.contains("vb projects update proj_1 res_1 --attachment file_1 --if-version <VERSION> -- 'Release notes'"));
+            continue;
+        }
+        let result = error(&out, if cancel_link { 130 } else { 1 });
+        if cancel_link {
+            assert_eq!(result["reason"], "canceled");
+        } else {
+            assert_eq!(result["reason"], "project_conflict");
+            assert_eq!(result["data"]["error"]["status"], 409);
+            assert_eq!(result["data"]["error"]["message"], "project changed");
+        }
+        assert_eq!(result["data"]["attachmentId"], "file_1");
+        let next = result["next"].as_array().unwrap().last().unwrap();
+        assert_eq!(
+            next["argv"],
+            json!([
+                "vb",
+                "projects",
+                "update",
+                "proj_1",
+                "res_1",
+                "--attachment",
+                "file_1",
+                "--if-version",
+                "<VERSION>",
+                "--",
+                "Release notes"
+            ])
+        );
+    }
+}
+
+#[tokio::test]
+async fn project_upload_checks_access_before_reading_and_requires_a_provider() {
+    for denied in [true, false] {
+        let (listener, session) = fixture().await;
+        let serve = async {
+            let (socket, _) = project_request(&listener, "get /api/board/projects/proj_1 ").await;
+            if denied {
+                respond(
+                    socket,
+                    "403 Forbidden",
+                    json!({"error":{"code":"forbidden","message":"scope"}}),
+                )
+                .await;
+            } else {
+                respond(
+                    socket,
+                    "200 OK",
+                    json!({"project":{"role":"owner","archived":false}}),
+                )
+                .await;
+            }
+        };
+        let mut options = VbOptions::default();
+        if denied {
+            options.read_file = Some(Arc::new(|_| panic!("read file despite denied access")));
+        }
+        let write = session.vb(
+            [
+                "projects",
+                "add",
+                "proj_1",
+                "--attach",
+                "Cargo.toml",
+                "--json",
+            ],
+            options,
+        );
+        let (_, out) = timeout(LIMIT, async { tokio::join!(serve, write) })
+            .await
+            .unwrap();
+        let result = error(&out, if denied { 1 } else { 2 });
+        assert_eq!(
+            result["reason"],
+            if denied {
+                "permission_denied"
+            } else {
+                "not_available"
+            }
+        );
+        assert!(result["data"]["attachmentId"].is_null());
+    }
 }

@@ -49,6 +49,9 @@ fn build(data: &Value, s: &Value) -> Command {
                 .filter_map(Value::as_str)
                 .map(str::to_owned),
         )
+        // default_sub reserves order 0 for an explicit default. Otherwise
+        // clap assigns it to the first child, e.g. "typing list".
+        .next_display_order(1)
         .subcommands(entries(s, "subcommands").iter().map(|sub| build(data, sub)))
         .subcommand_required(
             !entries(s, "subcommands").is_empty() && s["runsWithoutSubcommand"] != true,

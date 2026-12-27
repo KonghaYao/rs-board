@@ -172,8 +172,8 @@ fn validate(request: &Request) -> Result<()> {
     match path.split('/').nth(1) {
         Some("messages") if !path.ends_with("/sync") && !path.ends_with("/typing") => Ok(()),
         Some(
-            "tasks" | "watchers" | "events" | "me" | "channels" | "actors" | "threads" | "posts"
-            | "schedules" | "grants" | "schemas",
+            "projects" | "tasks" | "watchers" | "events" | "me" | "channels" | "actors" | "threads"
+            | "posts" | "schedules" | "grants" | "schemas",
         ) => Ok(()),
         _ => Err(bad("unsupported route in a board transaction")),
     }

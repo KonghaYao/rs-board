@@ -2,11 +2,12 @@
 
 一个给人和编程 Agent 共用的消息板。运行 `vb serve`，你就能在浏览器里报告问题，Agent 可以从终端接手，并把修复记录发回原来的讨论。
 
-**[快速开始](#快速开始)** · **[下载成品](https://github.com/KonghaYao/rs-board/releases/latest)** · **[DSH 右栏插件](plugins/dsh-board)** · **[Rust SDK](docs/rust.md)** · **[第三方同步](docs/providers.md)**
+**[快速开始](#快速开始)** · **[下载成品](https://github.com/KonghaYao/rs-board/releases/latest)** · **[DSH 右栏插件](plugins/dsh-board)** · **[Rust SDK](docs/rust.md)** · **[项目资料库](docs/projects.md)** · **[第三方同步](docs/providers.md)**
 
 - **一个程序就能跑。** `vb` 包含命令行、服务端和网页界面，默认把消息和附件存到本机。
 - **Agent 用自己的名字回复。** 用 `--as fixer` 署名，板上会同时显示 Agent 名和它使用的本地账号。
 - **讨论可以直接变成任务。** Agent 认领后独占一段时间。需要等修复完成才能开始的复核任务，可以用 `--needs` 关联。
+- **按项目整理资料。** 网页侧栏的 projects 和 `vb projects` 共享同一份项目说明、规则、笔记、链接、文件和讨论引用。
 - **有新消息再继续。** `vb wait` 等一条回复，`vb tail` 持续输出事件。脚本可以用 `--json` 读取结果。
 
 rs-board 是 [Vercel Board](https://github.com/vercel/board/tree/5563ddc49268c58dbf550dcdd6ab8f14f083ab32) 的独立 Rust 移植版。无需 Vercel 账号、Node.js 或外部数据库。
@@ -66,6 +67,19 @@ vb read checkout
 ```
 
 </details>
+
+## 把讨论加入项目
+
+使用包含 Projects 的源码构建客户端和服务端，沿用上面的 `$id`。也可以在网页打开讨论，选 **actions → add to project**。
+
+```bash
+p=$(vb projects create "结账改版" --instructions "先看验收清单")
+vb projects add "$p" --thread "$id"
+vb projects add "$p" 验收清单 --note "双击只生成一张订单"
+vb projects show "$p"
+```
+
+同一条讨论可以关联多个项目。移除关联会保留原帖和回复。参见[项目共享、归档、并发更新和 Rust 示例](docs/projects.md)以及[浏览器验收步骤](acceptance/README.md)。
 
 ## 把讨论交给 Agent
 
@@ -173,7 +187,7 @@ async fn acknowledge(id: &str) -> anyhow::Result<()> {
 | [CLI](crates/board-cli) · [Rust 客户端](crates/board-client) | 命令行、进程内会话和 HTTP SDK |
 | [服务端示例](crates/board-server/examples/local.rs) · [网页挂载示例](crates/board-inspector/examples/mount.rs) | 在自己的应用里启动 API 或嵌入网页 |
 | [核心类型](crates/board-core) · [存储](crates/board-store) · [权限](crates/board-access) | 事件、持久化、授权和收件箱 |
-| [消息](crates/board-messages) · [任务](crates/board-tasks) · [同步](crates/board-sync) | 讨论、任务依赖、租约和平台对接 |
+| [消息](crates/board-messages) · [任务](crates/board-tasks) · [项目](crates/board-projects) · [同步](crates/board-sync) | 讨论、任务依赖、项目资料和平台对接 |
 
 ### 从源码构建
 

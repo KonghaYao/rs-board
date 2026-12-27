@@ -1097,3 +1097,163 @@ fn serve_updates_gitignore_by_repository_root() {
     );
     drop(server);
 }
+
+#[test]
+fn projects_manage_reusable_resources_and_keep_unlinked_files() {
+    let b = Board::start();
+    let plain = |args: &[&str]| {
+        let out = b.run(args);
+        assert!(out.status.success(), "{args:?} {out:?}");
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    let project = plain(&["projects", "create", "发版", "--instructions", "核对版本"]);
+    assert!(project.starts_with("proj_"));
+    let p = project.as_str();
+    let rule = plain(&[
+        "projects",
+        "add",
+        p,
+        "测试",
+        "--rule",
+        "先写用例",
+        "--glob",
+        "src/**",
+        "--glob",
+        "tests/**",
+    ]);
+    assert!(rule.starts_with("res_"));
+    let initial = b.json(&["projects", "show", p]);
+    assert_eq!(
+        initial["project"]["resources"][0]["globs"],
+        json!(["src/**", "tests/**"])
+    );
+    let version = initial["project"]["version"].to_string();
+    let updated = b.json(&[
+        "projects",
+        "update",
+        p,
+        &rule,
+        "复验",
+        "--rule",
+        "验证结果",
+        "--if-version",
+        &version,
+    ]);
+    assert_eq!(updated["project"]["resources"][0]["id"], rule);
+    assert_eq!(updated["project"]["resources"][0]["globs"], json!([]));
+    b.failure(
+        &[
+            "projects",
+            "edit",
+            p,
+            "--name",
+            "stale",
+            "--if-version",
+            &version,
+        ],
+        1,
+    );
+    let file = "结果.bin";
+    let bytes = [0, 255, 42];
+    fs::write(b.home.path().join(file), bytes).unwrap();
+    let linked = b.json(&["projects", "add", p, "--attach", file]);
+    let attached = &linked["project"]["resources"][1];
+    let rid = attached["id"].as_str().unwrap();
+    let fid = attached["value"].as_str().unwrap();
+    assert_eq!(attached["kind"], "attachment");
+    let output = plain(&["projects", "show", p]);
+    for expected in ["核对版本", "验证结果", file, rid, fid] {
+        assert!(output.contains(expected), "{output}");
+    }
+    b.json(&["projects", "remove", p, rid]);
+    let downloaded = b.run(&["download", fid, "-"]);
+    assert!(downloaded.status.success());
+    assert_eq!(downloaded.stdout, bytes);
+    let reattached = b.json(&["projects", "add", p, &format!("--attachment={fid}")]);
+    assert_eq!(reattached["project"]["resources"][1]["value"], fid);
+    b.json(&["projects", "pin", p]);
+    b.json(&["projects", "archive", p]);
+    assert_eq!(b.json(&["projects"])["projects"], json!([]));
+    let archived = b.json(&["projects", "list", "--state", "archived", "--q", "发版"]);
+    assert_eq!(archived["projects"][0]["id"], project);
+    let restored = b.json(&["projects", "restore", p]);
+    assert_eq!(restored["project"]["resourceCount"], 2);
+    assert_eq!(restored["project"]["pinned"], true);
+}
+
+#[test]
+fn projects_reject_ambiguous_writes() {
+    let b = Board::start();
+    for args in [
+        vec!["projects", "add", "p", "name", "--rule", "a", "--note", "b"],
+        vec![
+            "projects",
+            "add",
+            "p",
+            "name",
+            "--link",
+            "https://example.org",
+            "--glob",
+            "*",
+        ],
+        vec!["projects", "add", "p", "--note", "missing name"],
+        vec!["projects", "share", "p", "alice", "remove"],
+        vec!["projects", "remove", "..", "res_invalid"],
+        vec!["projects", "edit", "p"],
+    ] {
+        assert_eq!(
+            b.failure(&args, 2)["reason"],
+            "invalid_arguments",
+            "{args:?}"
+        );
+    }
+}
+
+#[test]
+fn projects_move_checks_both_versions_and_preserves_the_resource() {
+    let b = Board::start();
+    let source = b.json(&["projects", "create", "草稿"]);
+    let destination = b.json(&["projects", "create", "发布"]);
+    let from = source["project"]["id"].as_str().unwrap();
+    let to = destination["project"]["id"].as_str().unwrap();
+    let added = b.json(&["projects", "add", from, "清单", "--note", "复查日志"]);
+    let resource = added["resourceId"].as_str().unwrap();
+    let source_version = added["project"]["version"].to_string();
+    let destination_version = destination["project"]["version"].to_string();
+    let command = |src, dst| {
+        [
+            "projects",
+            "move",
+            from,
+            resource,
+            to,
+            "--if-version",
+            src,
+            "--destination-version",
+            dst,
+        ]
+    };
+    for args in [
+        command("99", &destination_version),
+        command(&source_version, "99"),
+    ] {
+        let conflict = b.failure(&args, 1);
+        assert_eq!(conflict["data"]["error"]["status"], 409);
+        assert_eq!(
+            b.json(&["projects", "show", from])["project"],
+            added["project"]
+        );
+        assert_eq!(
+            b.json(&["projects", "show", to])["project"],
+            destination["project"]
+        );
+    }
+    let moved = b.json(&command(&source_version, &destination_version));
+    assert_eq!(moved["resourceId"], resource);
+    assert_eq!(moved["destination"], to);
+    assert_eq!(moved["project"]["resources"], json!([]));
+    assert_eq!(
+        b.json(&["projects", "show", to])["project"]["resources"],
+        added["project"]["resources"]
+    );
+}

@@ -112,5 +112,7 @@
       }
     }
   }
-  if (refresh && !location.pathname.startsWith(base + '/settings')) watch()
+  // Board events do not describe project edits. Preserve open drafts and
+  // leave the refresh link available for fetching the latest project version.
+  if (refresh && !one('.projects') && !location.pathname.startsWith(base + '/settings')) watch()
 })()

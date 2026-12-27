@@ -172,6 +172,8 @@ impl Message {
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Extra {
+    #[serde(skip_serializing_if = "crate::ProjectData::is_empty")]
+    pub projects: crate::ProjectData,
     #[serde(skip_serializing_if = "TaskData::is_empty")]
     pub tasks: TaskData,
     #[serde(skip_serializing_if = "Value::is_null")]

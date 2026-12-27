@@ -36,6 +36,13 @@ pub fn doing(a: &Args) -> String {
         ("schedule", "cancel") => format!("cancel schedule {target}"),
         ("schedule", _) => format!("schedule a message in {named}"),
         ("channels", "create" | "rename") => format!("{sub} {target}"),
+        ("projects", "list") => "list projects".into(),
+        ("projects", "add" | "update" | "remove") => {
+            format!("{sub} a resource in project {target}")
+        }
+        ("projects", "move") => format!("move {other} from project {target}"),
+        ("projects", "unshare") => format!("revoke access to project {target}"),
+        ("projects", _) => format!("{sub} project {target}"),
         ("tasks", "") if !a.pos.is_empty() => format!("list tasks in {target}"),
         ("tasks", "claim" | "run") if a.has("ready") => format!("claim a task in {target}"),
         ("tasks", "claim" | "run") => format!("claim task {message}"),
@@ -197,6 +204,20 @@ fn classify(a: &Args, f: &Fault) -> Fault {
                 Fault::new(specific("not_found"), format!("Couldn't find {what}."), 1)
             } else {
                 remote(specific("not_found"), &headline)
+            }
+        }
+        (409, _) if a.cmd == "projects" && a.sub != "create" => {
+            let issue = remote(specific("conflict"), &headline).next(
+                "Check the current version and resources",
+                &["vb", "projects", "show", name],
+            );
+            if a.sub == "move" {
+                issue.next(
+                    "Check the destination",
+                    &["vb", "projects", "show", &a.pos[2]],
+                )
+            } else {
+                issue
             }
         }
         (409, "newer_message") if a.has("after") => {
