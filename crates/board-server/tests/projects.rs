@@ -223,3 +223,52 @@ fn malformed_writes_leave_the_snapshot_intact() -> Result<()> {
     assert_eq!(view["project"]["resources"], json!([]));
     Ok(())
 }
+
+#[tokio::test]
+async fn file_aliases_and_search_respect_live_attachment_permissions() -> Result<()> {
+    let b = Board::memory();
+    let file = b
+        .upload(&read("/").by, "original.pdf", "application/pdf", vec![1, 2])
+        .await?;
+    b.execute(&write(
+        "/messages",
+        json!({"channel":"private","text":"report","attachments":[file.id]}),
+    ))?;
+    let path = create(&b)?;
+    let add = write(
+        &format!("{path}/resources"),
+        json!({"name":"alias","kind":"attachment","value":file.id}),
+    );
+    let saved = b.execute(&add)?;
+    let entry = &saved["project"]["resources"][0];
+    assert_eq!(entry["customName"], "alias");
+    assert_eq!(entry["sourceName"], "original.pdf");
+    assert_eq!(
+        b.execute(&read("/projects?q=original"))?["projects"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    b.execute(&write(
+        &format!("{path}/members"),
+        json!({"principal":GUEST,"role":"editor"}),
+    ))?;
+    let scoped = |req: Request| {
+        let mut r = req.as_user(GUEST, None);
+        r.headers["x-board-can"] = json!("*=read,post;private=");
+        r
+    };
+    for q in ["alias", "original", &file.id] {
+        assert_eq!(
+            b.execute(&scoped(read(&format!("/projects?q={q}"))))?["projects"],
+            json!([])
+        );
+    }
+    let view = b.execute(&scoped(read(&path)))?;
+    assert_eq!(view["project"]["resources"][0]["kind"], "unavailable");
+    assert!(!view.to_string().contains("original.pdf"));
+    assert!(!view.to_string().contains("alias"));
+    assert_eq!(b.execute(&scoped(add)).unwrap_err().status, 404);
+    Ok(())
+}

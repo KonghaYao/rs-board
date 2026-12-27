@@ -119,9 +119,7 @@ fn list(s: &State, r: &Request) -> Result<Value> {
     };
     let query = match r.query.get("q") {
         None => String::new(),
-        Some(v) if v.as_str().is_some_and(|q| q.len() <= 1024) => {
-            r.q("q").unwrap().trim().to_lowercase()
-        }
+        Some(Value::String(q)) if q.len() <= 1024 => q.trim().to_lowercase(),
         _ => return Err(invalid("q must be a string up to 1024 bytes")),
     };
     let mut matches = Vec::new();
@@ -176,7 +174,7 @@ fn show(s: &State, r: &Request, id: &str) -> Result<Value> {
     Ok(json!({"project":view}))
 }
 
-fn member(p: &mut Project, body: &Value) -> Result<String> {
+fn member(p: &mut Project, body: &Value) -> Result<Option<String>> {
     fields(body, &["principal", "role"])?;
     let who = string(body, "principal")?;
     if who == p.owner
@@ -191,12 +189,12 @@ fn member(p: &mut Project, body: &Value) -> Result<String> {
         "editor" => ProjectRole::Editor,
         "remove" => {
             p.members.remove(who);
-            return Ok(who.into());
+            return Ok(Some(who.into()));
         }
         _ => return Err(invalid("role must be viewer, editor or remove")),
     };
     p.members.insert(who.into(), role);
-    Ok(String::new())
+    Ok(None)
 }
 
 fn unpin(s: &mut State, principal: &str, id: &str) {
@@ -257,7 +255,7 @@ fn write(s: &mut State, r: &Request, id: &str, action: &[&str]) -> Result<Value>
 
     // Build a candidate before changing either the shared record or the pins.
     let mut p = current.clone();
-    let mut removed = String::new();
+    let mut removed = None;
     let mut added = None;
     match action {
         [] => edit(&mut p, &body)?,
@@ -273,7 +271,7 @@ fn write(s: &mut State, r: &Request, id: &str, action: &[&str]) -> Result<Value>
         p.version += 1;
         p.updated_at = now();
         s.extra.projects.records.insert(id.into(), p);
-        if !removed.is_empty() {
+        if let Some(removed) = removed {
             unpin(s, &removed, id);
         }
     }

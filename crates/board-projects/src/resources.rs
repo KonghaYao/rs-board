@@ -54,6 +54,12 @@ pub(super) fn view(s: &State, r: &Request, item: &ProjectResource) -> Value {
         return json!({"id":item.id,"kind":"unavailable","name":"","value":"","globs":[]});
     };
     let mut value = json!(item);
+    if matches!(item.kind, ResourceKind::Thread | ResourceKind::Attachment) {
+        value["customName"] = json!(item.name);
+    }
+    if item.kind == ResourceKind::Attachment {
+        value["sourceName"] = json!(s.attachments[&item.value].name);
+    }
     if item.name.is_empty() {
         value["name"] = json!(title.chars().take(160).collect::<String>());
     }
@@ -69,6 +75,11 @@ pub(super) fn matches(s: &State, r: &Request, item: &ProjectResource, query: &st
             .to_lowercase()
             .contains(query)
             || item.value.to_lowercase().contains(query)
+            || (item.kind == ResourceKind::Attachment
+                && s.attachments[&item.value]
+                    .name
+                    .to_lowercase()
+                    .contains(query))
             || item.globs.iter().any(|v| v.to_lowercase().contains(query))
     })
 }
