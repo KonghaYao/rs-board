@@ -48,6 +48,12 @@ python acceptance/projects_browser.py target/release/vb
 
 可追加 `--browser /path/to/chromium` 指定本地浏览器。Windows 下使用 `target/release/vb.exe`。该脚本独立于下方上游兼容性用例。
 
+[项目协作图解](../docs/projects-workflow.md)还演示了如何在项目、频道讨论、任务和 CLI 之间交接工作。下面的脚本在独立临时库中模拟开发和 QA，检查任务依赖、报告移动、重启后下载和归档恢复。省略 `--screenshots` 可以只跑断言。
+
+```sh
+python3 acceptance/projects_workflow.py target/release/vb --screenshots target/projects-workflow
+```
+
 ### 实际使用验收
 
 `dogfood.py` 为每对客户端和服务端分配独立的临时目录与随机端口。它验证多身份中文发帖回复、重复提交、条件回复冲突、消息修订、标签与检索、二进制附件往返、跨进程等待、输入状态、定时消息真实送达与取消、收件箱、批量任务依赖、四个工作进程竞争同一任务以及重启后数据恢复。
