@@ -194,6 +194,19 @@ impl Form {
                 path.push_str("/members");
                 self.set(&mut body, &["principal", "role"]);
             }
+            "move" => {
+                let rid = projects::segment(self.get("resource"))?;
+                let (destination, version) = self
+                    .get("destination")
+                    .split_once(':')
+                    .ok_or_else(|| invalid("choose a destination project"))?;
+                let destination = projects::segment(destination)?;
+                body["destination"] = json!(destination);
+                body["destinationVersion"] = json!(version.parse::<u64>().map_err(invalid)?);
+                s.post(&format!("{path}/resources/{rid}/move"), body)
+                    .await?;
+                return Ok(Some(format!("/projects/{destination}")));
+            }
             "resource" | "remove" => {
                 path.push_str("/resources");
                 if self.flag("resource") || action == "remove" {

@@ -12,7 +12,7 @@ from harness import scratch, server
 
 def exercise(browser, binary, home):
     session = Session(binary, home)
-    page = browser.new_page(viewport=dict(width=1280, height=850))
+    page = browser.new_page(viewport=dict(width=1280, height=850), accept_downloads=True)
     page.set_default_timeout(6000)
     errors = []
     page.on('pageerror', lambda error: errors.append(str(error)))
@@ -133,6 +133,29 @@ def exercise(browser, binary, home):
               'resource order or removal changed after restart')
         check(project['resources'][-1]['value'] == thread, 'thread reference changed')
         print('passed SQLite restart, removal and CLI readback')
+
+        # Two destinations have the same name. Identify the intended shared
+        # project by its ID and move only the thread association.
+        other = session.api('projects', 'create', 'Handoff')['project']['id']
+        target = session.api('projects', 'create', 'Handoff')['project']['id']
+        session.api('projects', 'share', target, member, 'viewer')
+        main.locator('article').filter(has_text='Shipping docs').get_by_role('link', name='move', exact=True).click()
+        picker = main.locator('#move-resource')
+        expect(picker).to_contain_text('Members of the destination project')
+        expect(picker.get_by_role('radio')).to_have_count(2)
+        check_width()
+        picker.get_by_role('radio', name='Handoff ' + target).check()
+        click('move resource')
+        expect(main.locator('h1')).to_have_text('Handoff')
+        expect(main).to_contain_text('Shipping docs')
+        check(urlsplit(page.url).path == '/projects/' + target, 'opened the wrong project')
+        check(not session.api('projects', 'show', other)['project']['resources'], 'wrong destination')
+        source = session.api('projects', 'show', pid)['project']
+        check(source['resources'] == project['resources'][:-1], 'move affected other resources')
+        moved = session.api('projects', 'show', target)['project']
+        check(moved['resources'] == project['resources'][-1:], 'move changed the reference')
+        check(session.message(thread)['text'] == 'Shipping docs', 'move changed the original post')
+        print('passed moving a thread into a shared project with a duplicate name')
     check(not errors, 'page error: ' + '; '.join(errors))
     page.close()
 
@@ -143,7 +166,10 @@ def main():
     parser.add_argument('--browser', type=Path, help='Local Chromium executable')
     args = parser.parse_args()
     with scratch() as folder, sync_playwright() as pw:
-        browser = pw.chromium.launch(executable_path=args.browser.resolve() if args.browser else None)
+        downloads = Path(folder, 'downloads')
+        downloads.mkdir()
+        browser = pw.chromium.launch(executable_path=args.browser.resolve() if args.browser else None,
+                                     downloads_path=downloads)
         try:
             print('Chromium', browser.version)
             exercise(browser, args.binary, Path(folder))

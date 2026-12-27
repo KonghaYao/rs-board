@@ -250,6 +250,13 @@ impl Page<'_> {
         }
         for r in resources {
             out += &self.project_resource(p, r);
+            if !self.q("move").is_empty()
+                && editable(p)
+                && r["kind"] != "unavailable"
+                && self.q("move") == field(r, "id")
+            {
+                out += &self.move_picker(p, r).await;
+            }
         }
         if owner {
             out += &self.sharing(p);
@@ -259,6 +266,43 @@ impl Page<'_> {
             write!(out, "<p><small>Owner · {}</small></p>", text(p, "owner")).unwrap();
         }
         Ok(out + "</div>")
+    }
+
+    // Load choices only for the selected resource. A failed list request must
+    // not prevent reading the source project or removing a stale reference.
+    async fn move_picker(&self, p: &Value, r: &Value) -> String {
+        let mut out = format!(
+            r#"<section id="move-resource"><a href="{}">cancel</a>"#,
+            self.here(&[("move", "")])
+        );
+        let Ok(data) = self.session.get("/projects").await else {
+            return out + "<p>Could not load projects. Refresh to retry.</p></section>";
+        };
+        let mut choices = String::new();
+        for target in list(&data, "projects") {
+            if !editable(target) || p["id"] == target["id"] {
+                continue;
+            }
+            let (Ok(id), Some(version)) =
+                (segment(field(target, "id")), target["version"].as_u64())
+            else {
+                continue;
+            };
+            write!(choices, r#"<label><input type="radio" name="destination" value="{id}:{version}" required> {} <small>{id}</small></label>"#, text(target,"name")).unwrap();
+        }
+        if choices.is_empty() {
+            return out
+                + r#"<p>No other active projects you can edit. <a href="/projects">Create a project</a></p></section>"#;
+        }
+        let body = format!(
+            r#"{}<fieldset><legend>Move “{}” to</legend>{choices}</fieldset>
+<p>Members of the destination project will see this resource. Linked threads and files keep their Board permissions.</p>{}"#,
+            hidden("resource", field(r, "id")),
+            text(r, "name"),
+            button("project-move", "move resource")
+        );
+        out += &self.project_form(p, &body);
+        out + "</section>"
     }
 
     fn sharing(&self, p: &Value) -> String {
@@ -336,6 +380,19 @@ impl Page<'_> {
                     out,
                     r#"<details class="project-editor"><summary>edit</summary>{}</details>"#,
                     self.project_form(p, &edit)
+                )
+                .unwrap();
+            }
+            if kind != "unavailable" {
+                write!(
+                    out,
+                    r#"<span><a href="{}#move-resource">move</a></span>"#,
+                    self.here(&[
+                        ("move", field(r, "id")),
+                        ("thread", ""),
+                        ("message", ""),
+                        ("after", "")
+                    ])
                 )
                 .unwrap();
             }

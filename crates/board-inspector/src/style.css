@@ -155,6 +155,10 @@ pre{display:block;padding:10px;white-space:pre-wrap;margin:5px 0}
 .project-bar>.project-editor[open]{order:1}
 .project-editor form{display:grid;grid-template-columns:minmax(0,1fr);gap:10px;padding:14px;border:1px solid var(--line);background:var(--wash)}
 .project-editor button{justify-self:start;background:var(--ink);color:var(--bg);padding:5px 12px}
+#move-resource{padding:12px;background:var(--wash);font-size:13px;scroll-margin-top:20px}
+#move-resource form{display:block;margin-top:8px}
+#move-resource fieldset{min-width:0;margin:0;border:1px solid var(--line);max-height:18em;overflow:auto}
+#move-resource label{display:block;padding:6px 0;color:var(--ink);cursor:pointer}
 .projects .body{max-height:24em;overflow:auto}
 @media(max-width:650px){
   .projects summary,.projects button,.projects select{font-size:14px;padding:7px 5px}

@@ -34,13 +34,22 @@ async fn backend() -> (String, Calls) {
             });
             seen.lock().unwrap().push(call);
             let root=json!({"id":"2","channel":"dev","text":"**ship** <img> & check","author":{"name":"Sam"},"task":{"state":"claimed"}});
+            if path == "/projects" && get("x-board-profile") == "offline" {
+                return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error":{"message":"offline"}})));
+            }
             if path == "/projects/proj_a/resources/res_file" && body["value"] == "file1" {
                 return (StatusCode::CONFLICT, Json(json!({"error":{"code":"project_conflict","message":"stale"}})));
             }
             (StatusCode::OK, Json(match (parts.method.as_str(),path){
                 ("GET","/me")=>json!({"actor":"user:sam","handle":"sam"}),
                 ("GET","/channels")=>json!({"channels":[{"path":"dev"}]}),
-                ("GET","/projects")=>json!({"projects":[{"id":"proj_a","name":"<design>","role":"owner","archived":false,"version":3,"resourceCount":1}]}),
+                ("GET","/projects")=>json!({"projects":[
+                    {"id":"proj_a","name":"<design>","role":"owner","archived":false,"version":3,"resourceCount":1},
+                    {"id":"proj_b","name":"Target","role":"editor","archived":false,"version":7},
+                    {"id":"proj_c","name":"Target","role":"owner","archived":false,"version":8},
+                    {"id":"proj_x","name":"Archive","role":"owner","archived":true,"version":2},
+                    {"id":"proj_v","name":"Viewer","role":"viewer","archived":false,"version":1}
+                ]}),
                 ("GET","/projects/proj_a"|"/projects/proj_v"|"/projects/proj_x")=>json!({"project":{
                     "id":"proj_a","name":"<design>","role":if path.ends_with('v'){"viewer"}else{"owner"},
                     "version":3,"archived":path.ends_with('x'),"instructions":"</textarea><script>alert(1)</script>",
@@ -551,5 +560,49 @@ async fn project_checks_before_upload_and_recovers_the_id_on_a_race() {
     assert_eq!(
         calls.lock().unwrap().last().unwrap()["body"],
         json!({"ifVersion":3,"kind":"attachment","value":"file0","name":"New label"})
+    );
+}
+
+#[tokio::test]
+async fn move_picker_is_lazy_scoped_and_sends_both_project_versions() {
+    let (app, calls) = board().await;
+    let (token, _) = page(&app).await;
+    let lists = || {
+        calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|call| call["path"] == "/projects")
+            .count()
+    };
+    for path in [
+        "/projects/proj_a",
+        "/projects/proj_a?move=res_d",
+        "/projects/proj_x?move=res_b",
+        "/projects/proj_v?move=res_b",
+    ] {
+        let html = body(get(&app, path, HOST, &[]).await).await;
+        assert!(!html.contains("move=res_d#move-resource"));
+        assert!(!html.contains(r#"name="destination""#));
+    }
+    assert_eq!(lists(), 0);
+    let path = "/projects/proj_a?move=res_b";
+    let html = body(get(&app, path, HOST, &[]).await).await;
+    assert_eq!(lists(), 1);
+    assert_eq!(html.matches(r#"name="destination""#).count(), 2);
+    assert!(html.contains(r#"value="proj_b:7" required> Target <small>proj_b</small>"#));
+    assert!(html.contains(r#"value="proj_c:8" required> Target <small>proj_c</small>"#));
+    assert!(html.contains("Members of the destination project"));
+    let offline =
+        body(get(&app, path, HOST, &[("cookie", "board-profile=b2ZmbGluZQ")]).await).await;
+    assert!(offline.contains("Could not load projects") && offline.contains("↓ Read this"));
+    let fields = "action=project-move&id=proj_a&resource=res_b&ifVersion=3&destination=proj_b%3A7";
+    let res = action(&app, &token, fields, COOKIE).await;
+    assert_eq!(res.headers()["location"], "/projects/proj_b");
+    let last = calls.lock().unwrap().last().unwrap().clone();
+    assert_eq!(last["path"], "/projects/proj_a/resources/res_b/move");
+    assert_eq!(
+        last["body"],
+        json!({"destination":"proj_b","ifVersion":3,"destinationVersion":7})
     );
 }
