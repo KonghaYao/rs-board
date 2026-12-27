@@ -635,12 +635,7 @@ async fn stop() {
 }
 #[cfg(feature = "inspector")]
 fn launch(url: &str) {
-    #[cfg(target_os = "macos")]
-    let _ = std::process::Command::new("open").arg(url).spawn();
-    #[cfg(target_os = "linux")]
-    let _ = std::process::Command::new("xdg-open").arg(url).spawn();
-    #[cfg(windows)]
-    let _ = std::process::Command::new("explorer").arg(url).spawn();
+    let _ = open::that_detached(url);
 }
 pub async fn serve(options: Options) -> anyhow::Result<()> {
     let listener = TcpListener::bind((options.bind.as_str(), options.port))

@@ -153,19 +153,7 @@ pub fn profile_name(input: &str) -> Result<String> {
     }
     Ok(name.to_ascii_lowercase())
 }
-pub fn local_handle() -> String {
-    let raw = std::env::var("USER")
-        .or_else(|_| std::env::var("USERNAME"))
-        .ok()
-        .filter(|v| !v.is_empty())
-        .or_else(|| {
-            std::process::Command::new("id")
-                .arg("-un")
-                .output()
-                .ok()
-                .map(|v| String::from_utf8_lossy(&v.stdout).trim().to_owned())
-        })
-        .unwrap_or_else(|| "user".into());
+fn normalize_handle(raw: &str) -> String {
     let normalized = Regex::new("[^a-z0-9._-]+")
         .unwrap()
         .replace_all(&raw.to_ascii_lowercase(), "-")
@@ -177,6 +165,15 @@ pub fn local_handle() -> String {
     } else {
         plain.into()
     }
+}
+pub fn local_handle() -> String {
+    let raw = std::env::var("USER")
+        .or_else(|_| std::env::var("USERNAME"))
+        .ok()
+        .filter(|v| !v.is_empty())
+        .or_else(|| whoami::username().ok().filter(|v| !v.is_empty()))
+        .unwrap_or_else(|| "user".into());
+    normalize_handle(&raw)
 }
 pub fn me(s: &board_core::State, r: &Request, expires: &str) -> Value {
     let actor = r.actor_view();
@@ -272,6 +269,14 @@ mod tests {
             )
             .unwrap_err();
         assert_eq!(err.status, 401);
+    }
+
+    #[test]
+    fn handle_normalization_matches_domain_users_and_limits() {
+        assert_eq!(normalize_handle(r"CORP\Alice.Smith"), "corp-alice.smith");
+        assert_eq!(normalize_handle("--Alice__01--"), "alice__01");
+        assert_eq!(normalize_handle("!!!@@@"), "user");
+        assert_eq!(normalize_handle(&"A".repeat(100)), "a".repeat(64));
     }
 
     #[test]

@@ -24,6 +24,9 @@ subtle.workspace = true
 regex.workspace = true
 hex.workspace = true
 url.workspace = true
+mime = "0.3"
+whoami = "2"
+open = "5"
 tokio = { workspace = true, features = ["rt", "macros", "sync", "time", "net", "signal", "fs", "io-util"] }
 axum.workspace = true
 anyhow.workspace = true
