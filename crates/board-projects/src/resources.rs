@@ -151,6 +151,8 @@ fn parse(s: &State, r: &Request, id: String, body: Value) -> Result<ProjectResou
     }
     let item = ProjectResource {
         id,
+        custom_name: None,
+        source_name: None,
         kind,
         name,
         value,

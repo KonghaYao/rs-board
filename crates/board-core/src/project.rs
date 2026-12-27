@@ -34,6 +34,20 @@ pub struct ProjectResource {
     pub value: String,
     #[serde(default)]
     pub globs: Vec<String>,
+    /// Present on readable thread and attachment views. Empty follows the source.
+    #[serde(
+        default,
+        rename = "customName",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub custom_name: Option<String>,
+    /// Original file name, independent of the project-specific display name.
+    #[serde(
+        default,
+        rename = "sourceName",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub source_name: Option<String>,
 }
 
 /// Project metadata and contents in insertion order. Membership keys are

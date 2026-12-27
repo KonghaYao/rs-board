@@ -406,3 +406,28 @@ async fn project_moves_check_both_revisions_and_never_drop_the_source() -> anyho
     assert_eq!(a.thread(&thread.id).await?.message.text, "shared thread");
     Ok(())
 }
+
+#[tokio::test]
+async fn project_resource_names_keep_source_and_alias_separate() -> anyhow::Result<()> {
+    use rs_board::{ProjectChange::Add, Resource};
+    let app = start().await?;
+    let view = app.http.create_project("files", "", "").await?;
+    let file = app
+        .http
+        .upload("report.pdf", "application/pdf", vec![42])
+        .await?;
+    let alias = Resource::Attachment {
+        name: "预览",
+        value: &file.id,
+    };
+    let linked = app
+        .embedded
+        .update_project(&view.project, Add(alias))
+        .await?;
+    let row = &linked.project.resources[0];
+    assert_eq!(row.source_name.as_deref(), Some("report.pdf"));
+    assert_eq!(row.custom_name.as_deref(), Some("预览"));
+    assert_eq!(row.name, "预览");
+    assert_eq!(app.http.project(&view.project.id).await?, linked);
+    Ok(())
+}
