@@ -1,5 +1,7 @@
 //! CLI reference pages rendered from the same specification as the parser.
-use super::{Args, TABLE, Value, entries, find, flag, name, spec, usage};
+use super::{Arg, Args, CLI, Command, default_sub, filters, usage, value};
+#[cfg(test)]
+use super::{TABLE, entries, name};
 
 type Row = (String, String);
 const WIDTH: usize = 80;
@@ -28,11 +30,38 @@ fn label(out: &mut Vec<String>, label: &str, text: &str, separator: &str) {
         out.push(format!("{:10}{line}", if i == 0 { label } else { "" }))
     }
 }
-fn shown<'a>(v: &'a Value, k: &str) -> impl Iterator<Item = &'a Value> {
-    entries(v, k).iter().filter(|item| item["hidden"] != true)
+fn shown(c: &Command) -> impl Iterator<Item = &Command> {
+    c.get_subcommands().filter(|s| !s.is_hide_set())
 }
-fn note(e: &Value) -> String {
-    e["description"].as_str().unwrap_or_default().to_owned()
+fn note(c: &Command) -> String {
+    c.get_about().map(ToString::to_string).unwrap_or_default()
+}
+fn visible(c: &Command, heading: &str) -> Vec<Row> {
+    c.get_arguments()
+        .filter(|a| !a.is_hide_set() && a.get_help_heading() == Some(heading))
+        .map(|a| {
+            (
+                flag(a),
+                a.get_help().map(ToString::to_string).unwrap_or_default(),
+            )
+        })
+        .collect()
+}
+fn flag(a: &Arg) -> String {
+    let mut s = a.get_short().map(|v| format!("-{v}, ")).unwrap_or_default();
+    s.push_str(&format!("--{}", a.get_long().unwrap()));
+    if a.get_num_args().is_none_or(|n| n.takes_values()) {
+        let v = value(a);
+        s.push_str(&if a.is_require_equals_set() {
+            format!(" [{v}]")
+        } else {
+            format!(" <{v}>")
+        });
+    }
+    if a.is_next_line_help_set() {
+        s.push_str("...");
+    }
+    s
 }
 fn width(rows: &[Row]) -> usize {
     rows.iter()
@@ -63,36 +92,30 @@ fn section(out: &mut Vec<String>, title: &str, items: Vec<Row>) {
 }
 fn root(embedded: bool) -> String {
     let mut out = vec![
-        format!(
-            "vb {}: a standalone message board for people and agents",
-            env!("CARGO_PKG_VERSION")
-        ),
+        format!("vb {}: {}", CLI.get_version().unwrap(), note(&CLI)),
         String::new(),
         "usage: vb <command> [options]".into(),
     ];
     let mut groups: Vec<Vec<Row>> = vec![];
     let mut last = None;
-    for c in shown(&TABLE, "commands") {
-        if embedded && c["group"] == "local" {
+    for c in shown(&CLI) {
+        if embedded && c.get_next_help_heading() == Some("local") {
             continue;
         }
-        if last != Some(&c["group"]) {
+        if last != c.get_next_help_heading() {
             groups.push(vec![]);
-            last = Some(&c["group"])
+            last = c.get_next_help_heading()
         }
         let group = groups.last_mut().unwrap();
-        let subs = entries(c, "subcommands");
-        if subs.is_empty()
-            || c["runsWithoutSubcommand"] == true && !subs.iter().any(|s| s["default"] == true)
-        {
+        if !c.has_subcommands() || !c.is_subcommand_required_set() && default_sub(c).is_none() {
             let mut item = usage(c, None);
-            if let Some(brief) = c["brief"].as_str() {
+            if let Some(brief) = c.get_before_help() {
                 item.push(' ');
-                item.push_str(brief)
+                item.push_str(&brief.to_string());
             }
             group.push((item, note(c)))
         }
-        for sub in shown(c, "subcommands") {
+        for sub in shown(c) {
             group.push((usage(c, Some(sub)), note(sub)))
         }
     }
@@ -103,8 +126,18 @@ fn root(embedded: bool) -> String {
     }
     out.push(String::new());
     let flags = |key| {
-        shown(&TABLE, key)
-            .filter(|item| !matches!(name(item), "help" | "version"))
+        let source = if key == "filters" {
+            CLI.get_subcommands().find(|c| filters(c)).unwrap()
+        } else {
+            &CLI
+        };
+        source
+            .get_arguments()
+            .filter(|a| {
+                a.get_help_heading() == Some(key)
+                    && !a.is_hide_set()
+                    && !matches!(a.get_long(), Some("help" | "version"))
+            })
             .map(flag)
             .collect::<Vec<_>>()
             .join("  ")
@@ -134,15 +167,13 @@ fn root(embedded: bool) -> String {
     out.join("\n")
 }
 pub fn page(a: &Args, embedded: bool) -> String {
-    let Some(c) = spec(&a.cmd) else {
+    let Some(c) = CLI.find_subcommand(&a.cmd) else {
         return root(embedded);
     };
-    let sub = find(entries(c, "subcommands"), &a.sub);
+    let sub = c.find_subcommand(&a.sub);
     let own = sub.unwrap_or(c);
-    let options = shown(own, "options")
-        .map(|v| (flag(v), note(v)))
-        .collect::<Vec<_>>();
-    let suffix = if options.is_empty() && own["filters"] != true {
+    let options = visible(own, "options");
+    let suffix = if options.is_empty() && !filters(own) {
         ""
     } else {
         " [options]"
@@ -152,15 +183,14 @@ pub fn page(a: &Args, embedded: bool) -> String {
         String::new(),
     ];
     out.extend(wrap(&note(own), WIDTH, " "));
-    if !entries(own, "aliases").is_empty() {
+    if own.get_all_aliases().next().is_some() {
         let parent = if sub.is_some() {
             format!("{} ", a.cmd)
         } else {
             String::new()
         };
-        let aliases = entries(own, "aliases")
-            .iter()
-            .filter_map(Value::as_str)
+        let aliases = own
+            .get_all_aliases()
             .map(|v| format!("vb {parent}{v}"))
             .collect::<Vec<_>>();
         out.push(format!("\nalso: {}", aliases.join(", ")));
@@ -168,41 +198,22 @@ pub fn page(a: &Args, embedded: bool) -> String {
     section(
         &mut out,
         "arguments",
-        shown(own, "arguments")
-            .filter(|v| v["description"].is_string())
-            .map(|v| (name(v).into(), note(v)))
+        own.get_positionals()
+            .filter_map(|a| Some((value(a).to_owned(), a.get_help()?.to_string())))
             .collect(),
     );
     section(
         &mut out,
         "commands",
-        shown(own, "subcommands")
-            .map(|s| (usage(c, Some(s)), note(s)))
-            .collect(),
+        shown(own).map(|s| (usage(c, Some(s)), note(s))).collect(),
     );
     section(&mut out, "options", options);
-    if own["filters"] == true {
-        section(
-            &mut out,
-            "filters",
-            shown(&TABLE, "filters")
-                .map(|v| (flag(v), note(v)))
-                .collect(),
-        );
+    if filters(own) {
+        section(&mut out, "filters", visible(own, "filters"));
         out.push(format!("  {MATCHING}"));
     }
-    if !entries(own, "examples").is_empty() {
-        out.push("\nexamples:".into());
-        for (i, e) in entries(own, "examples").iter().enumerate() {
-            if i > 0 {
-                out.push(String::new())
-            }
-            out.push(format!(
-                "  {}\n    vb {}",
-                name(e),
-                e["value"].as_str().unwrap_or_default()
-            ))
-        }
+    if let Some(examples) = own.get_after_help() {
+        out.push(format!("\nexamples:\n{examples}"));
     }
     out.push(String::new());
     label(

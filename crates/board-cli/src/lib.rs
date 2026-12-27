@@ -338,6 +338,10 @@ impl Args {
             self.line(self.help());
             return Ok(0);
         }
+        if self.cmd == "completions" {
+            self.line(self.completions()?);
+            return Ok(0);
+        }
         #[cfg(feature = "standalone")]
         match self.cmd.as_str() {
             "mcp" => {
@@ -426,12 +430,6 @@ fn as_fault(e: anyhow::Error) -> Fault {
         "network_error"
     } else if e.is::<std::io::Error>() {
         "io_error"
-    } else if e.to_string().starts_with("Unknown option") {
-        "unknown_option"
-    } else if e.to_string().starts_with("Unknown command") {
-        "unknown_command"
-    } else if e.to_string().starts_with("Missing") {
-        "missing_arguments"
     } else {
         "invalid_arguments"
     };

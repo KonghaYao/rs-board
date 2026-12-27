@@ -99,6 +99,73 @@ impl Board {
 }
 
 #[test]
+fn clap_diagnostics_keep_the_machine_contract() {
+    let home = tempfile::tempdir().unwrap();
+    let migrated = cli(home.path()).args(["--json", "inbox", "slack", "dev", "-n10", "--as=robot"]).output().unwrap();
+    assert_eq!(migrated.status.code(),Some(2));
+    let doc:Value=serde_json::from_slice(&migrated.stderr).unwrap();
+    assert_eq!(doc["next"][0]["argv"],json!(["vb","sources","slack","events","dev","--limit","10","--as","robot"]));
+    for (argv, reason, message) in [
+        ("raed", "unknown_command", "Did you mean read?"),
+        ("read --lmit 3", "unknown_option", "Did you mean --limit?"),
+        ("tasks claim", "missing_arguments", "Missing"),
+        (
+            "read --json=false",
+            "invalid_arguments",
+            "--json takes no value",
+        ),
+        ("read --as", "invalid_arguments", "--as needs a value"),
+        (
+            "--claim delete tasks 1",
+            "invalid_arguments",
+            "Put --claim after tasks.",
+        ),
+    ] {
+        let out = cli(home.path())
+            .arg("--json")
+            .args(argv.split_whitespace())
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "{argv}");
+        assert!(out.stdout.is_empty());
+        let doc: Value = serde_json::from_slice(&out.stderr).unwrap();
+        assert_eq!(doc["status"], "error");
+        assert_eq!(doc["reason"], reason, "{argv}: {doc}");
+        assert!(
+            doc["message"].as_str().unwrap().contains(message),
+            "{argv}: {doc}"
+        );
+        if reason != "invalid_arguments" {
+            assert_eq!(doc["next"][0]["argv"][0], "vb");
+        }
+    }
+}
+
+#[test]
+fn completions_are_local_and_hidden() {
+    let home = tempfile::tempdir().unwrap();
+    let overview = cli(home.path()).arg("--help").output().unwrap();
+    assert!(
+        !String::from_utf8(overview.stdout)
+            .unwrap()
+            .contains("completions")
+    );
+    for shell in ["bash", "zsh", "fish", "powershell", "elvish"] {
+        let out = cli(home.path())
+            .args(["completions", shell])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{shell}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let script = String::from_utf8(out.stdout).unwrap();
+        assert!(script.contains("vb") && script.contains("read"), "{shell}");
+    }
+}
+
+#[test]
 fn local_identity_and_profiles() {
     let b = Board::start();
     let who = b.json(&["whoami"]);
