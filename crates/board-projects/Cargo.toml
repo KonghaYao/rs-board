@@ -1,0 +1,14 @@
+[package]
+name = "board-projects"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+board-core = { path = "../board-core" }
+board-access = { path = "../board-access" }
+board-messages = { path = "../board-messages" }
+serde.workspace = true
+serde_json.workspace = true
+url.workspace = true
+uuid.workspace = true
