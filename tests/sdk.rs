@@ -283,3 +283,79 @@ async fn independent_sqlite_clients_observe_external_writes_and_fence_stale_proo
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn shared_project_commands_are_versioned_on_both_transports() -> anyhow::Result<()> {
+    use rs_board::{ProjectChange::*, ProjectEdit, ProjectRole, ProjectState, Resource};
+    let app = start().await?;
+    let board = app.embedded.clone();
+    let http = app.http.clone();
+    let p = board
+        .create_project("文档", "guide", "review")
+        .await?
+        .project;
+    let v = http
+        .update_project(
+            &p,
+            Add(Resource::Rule {
+                name: "验收",
+                value: "Rust & 测试",
+                globs: &["src/**/*.rs"],
+            }),
+        )
+        .await?;
+    assert_eq!(v, board.project(&p.id).await?);
+    let conflict = board.update_project(&p, Archive(true)).await.unwrap_err();
+    assert_eq!(conflict.code(), Some("project_conflict"));
+    assert_eq!(
+        board
+            .projects_with(ProjectState::All, "Rust & 测试")
+            .await?[0]
+            .id,
+        p.id
+    );
+    let p = v.project;
+    let id = &p.resources[0].id;
+    let v = board
+        .update_project(
+            &p,
+            Replace(
+                id,
+                Resource::Note {
+                    name: "备注",
+                    value: "one",
+                },
+            ),
+        )
+        .await?;
+    let v = http
+        .update_project(
+            &v.project,
+            Edit(ProjectEdit {
+                instructions: Some(""),
+                ..Default::default()
+            }),
+        )
+        .await?;
+    assert!(v.project.instructions.is_empty());
+    let v = http
+        .update_project(
+            &v.project,
+            Member("local:user:bob", Some(ProjectRole::Viewer)),
+        )
+        .await?;
+    let v = board.update_project(&v.project, Pin(true)).await?;
+    assert!(v.pinned);
+    let v = http.update_project(&v.project, Remove(id)).await?;
+    assert!(v.project.resources.is_empty());
+    let v = board.update_project(&v.project, Archive(true)).await?;
+    assert!(http.projects().await?.is_empty());
+    assert_eq!(
+        http.projects_with(ProjectState::Archived, "").await?[0].id,
+        p.id
+    );
+    let v = http.update_project(&v.project, Archive(false)).await?;
+    assert_eq!(v.project.members["local:user:bob"], ProjectRole::Viewer);
+    assert!(http.project("../me").await.is_err());
+    Ok(())
+}

@@ -55,3 +55,7 @@ pub use messages::*;
 mod tasks;
 #[cfg(feature = "client")]
 pub use tasks::*;
+#[cfg(feature = "client")]
+mod projects;
+#[cfg(feature = "client")]
+pub use projects::*;

@@ -28,6 +28,21 @@ async fn exercise(client: &Client, peer: &Client, channel: &str) -> Result<()> {
     assert_eq!(client.download(&file.id).await?, content);
     assert_eq!(peer.download(&file.id).await?, content);
 
+    let project = client
+        .create_project(channel, "Reports", "Read the source")
+        .await?;
+    let linked = client
+        .update_project(
+            &project.project,
+            rs_board::ProjectChange::Add(rs_board::Resource::Thread {
+                name: "",
+                value: &topic.id,
+            }),
+        )
+        .await?;
+    assert_eq!(client.project(&project.project.id).await?, linked);
+    assert_eq!(linked.project.resources[0].value, topic.id);
+
     let task = client.create_task(channel, "File the report").await?;
     assert_eq!(task.task.as_ref().unwrap().state, TaskState::Ready);
     let mut claim = client.claim(&task.id).await?;
