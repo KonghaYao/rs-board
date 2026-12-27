@@ -19,7 +19,7 @@ pub(super) fn segment(id: &str) -> Result<&str> {
     }
 }
 
-fn editable(p: &Value) -> bool {
+pub(super) fn editable(p: &Value) -> bool {
     p["archived"] == false && matches!(field(p, "role"), "owner" | "editor")
 }
 
@@ -62,6 +62,9 @@ fn resource_fields(kind: &str, r: &Value) -> String {
         )
         .unwrap();
     }
+    if matches!(kind, "thread" | "attachment") {
+        write!(form, r#"<label>Display name · optional<input name="name" maxlength="160" placeholder="use source name" value="{}"></label>"#,text(r, "customName")).unwrap();
+    }
     let value = text(r, "value");
     match kind {
         "rule" | "note" => {
@@ -75,9 +78,15 @@ fn resource_fields(kind: &str, r: &Value) -> String {
         "link" => write!(form, r#"<label>URL<input name="value" type="url" placeholder="https://…" value="{value}" required></label>"#).unwrap(),
         "thread" => write!(form, r#"<label>Root message ID<input name="value" placeholder="42" value="{value}" required></label>
 <small>You can also open a thread and choose actions → add to project.</small>"#).unwrap(),
-        "attachment" => form += r#"<label>Upload a Board file · up to 4 MiB<input name="file" type="file"></label>
+        "attachment" => {
+            if !r.is_null() {
+                form += &hidden("current", field(r, "value"));
+                form += "<small>Leave both file fields blank to keep the current file.</small>";
+            }
+            form += r#"<label>Upload a Board file · up to 4 MiB<input name="file" type="file"></label>
 <label>Or link an existing attachment ID<input name="value"></label>
-<small>Board file permissions still apply. Removing the reference keeps the file.</small>"#,
+<small>Board file permissions still apply. Removing the reference keeps the file.</small>"#;
+        }
         _ => return String::new(),
     }
     form + &button(
@@ -302,7 +311,13 @@ impl Page<'_> {
             .unwrap(),
             "attachment" => {
                 out += &self.form(
-                    &[("id", value), ("name", field(r, "name"))],
+                    &[
+                        ("id", value),
+                        (
+                            "name",
+                            r["sourceName"].as_str().unwrap_or_else(|| field(r, "name")),
+                        ),
+                    ],
                     &button("attachment", &format!("↓ {}", field(r, "name"))),
                 )
             }

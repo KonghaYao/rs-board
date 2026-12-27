@@ -130,8 +130,53 @@ impl Form {
         Ok(attachments)
     }
 
+    // Uploading a Board file and attaching it to the project are separate
+    // transactions. Reject stale or forbidden forms before creating a file.
+    async fn project_upload(&mut self, s: &Session, version: &Value) -> Result<Value> {
+        if self.files.len() != 1 || self.flag("value") {
+            return Err(invalid("select one file or enter one attachment ID"));
+        }
+        let id = projects::segment(self.get("id"))?;
+        let data = s.get(&format!("/projects/{id}")).await?;
+        let p = &data["project"];
+        if p["archived"] == true {
+            return Err(Error::new(
+                409,
+                "project_archived",
+                "restore the project before editing",
+            ));
+        }
+        if !projects::editable(p) {
+            return Err(Error::new(
+                403,
+                "forbidden",
+                "insufficient project permissions",
+            ));
+        }
+        if p["version"] != *version {
+            return Err(Error::new(
+                409,
+                "project_conflict",
+                "project changed, reload before editing",
+            ));
+        }
+        if self.flag("resource")
+            && !list(p, "resources")
+                .iter()
+                .any(|r| r["id"] == self.get("resource"))
+        {
+            return Err(Error::new(
+                404,
+                "resource_not_found",
+                "project resource not found",
+            ));
+        }
+        Ok(self.upload(s).await?.remove(0))
+    }
+
     async fn project(&mut self, s: &Session, action: &str) -> Result<Option<String>> {
         let mut path = "/projects".to_owned();
+        let mut uploaded = None;
         let mut body = json!({});
         if action != "create" {
             let id = projects::segment(self.get("id"))?;
@@ -161,11 +206,11 @@ impl Form {
                     self.set(&mut body, &["name", "kind"]);
                     body["value"] = match self.get("kind") {
                         "attachment" if !self.files.is_empty() => {
-                            if self.files.len() != 1 || self.flag("value") {
-                                return Err(invalid("select one file or enter one attachment ID"));
-                            }
-                            self.upload(s).await?.remove(0)
+                            let file = self.project_upload(s, &body["ifVersion"]).await?;
+                            uploaded = file.as_str().map(str::to_owned);
+                            file
                         }
+                        "attachment" if !self.flag("value") => json!(self.get("current")),
                         "thread" => json!(self.get("value").trim().trim_start_matches('#')),
                         _ => json!(self.get("value").replace("\r\n", "\n")),
                     };
@@ -182,7 +227,12 @@ impl Form {
             }
             _ => return Err(invalid("unknown project action")),
         }
-        let result = s.post(&path, body).await?;
+        let result = s.post(&path, body).await.map_err(|mut e| {
+            if let Some(id) = uploaded {
+                e.details = Box::new(json!({"hint":format!("Board uploaded attachment {id}. Refresh the project and reuse this ID if the file is missing.")}));
+            }
+            e
+        })?;
         if action == "create" || self.flag("openProject") {
             let id = projects::segment(field(&result["project"], "id"))?;
             if action == "create" && self.flag("attach") {
