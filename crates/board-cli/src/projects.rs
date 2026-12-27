@@ -175,11 +175,38 @@ async fn resource(
             }
             let mut files = json!({});
             api.attach(a, &mut files).await?;
-            files["attachments"][0].take()
+            let id = files["attachments"][0]
+                .as_str()
+                .context("Missing attachment ID")?;
+            a.project_upload.get_or_init(|| id.to_owned());
+            json!(id)
         }
         _ => json!(value),
     };
     Ok(())
+}
+
+/// A lost response can mean the link was already committed. Keep the original
+/// status and diagnostics and suggest checking the project before trying again.
+pub fn recover_upload(a: &Args, mut fault: Fault) -> Fault {
+    let Some(id) = a.project_upload.get() else {
+        return fault;
+    };
+    fault.doc["data"]["attachmentId"] = json!(id);
+    let mut retry = vec!["vb", "projects", &a.sub];
+    let count = if a.sub == "update" { 2 } else { 1 };
+    retry.extend(a.pos[..count].iter().map(String::as_str));
+    retry.extend(["--attachment", id]);
+    if a.has("if-version") {
+        retry.extend(["--if-version", "<VERSION>"]);
+    }
+    if let Some(name) = a.arg(count) {
+        retry.extend(["--", name]);
+    }
+    fault.next(
+        "After checking the project on the same board, reuse the uploaded attachment if needed",
+        &retry,
+    )
 }
 
 fn summary(p: &Value) -> String {

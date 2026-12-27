@@ -283,6 +283,7 @@ pub async fn vb(
         _=deadline(timeout)=>if live{Ok(0)}else{Err(stopped(&a,true))},
         done=async{let _permit=session.queue.lock().await;a.run().await}=>done.map_err(|e|failure::from_error(&a,e)),
     };
+    let result = result.map_err(|fault| projects::recover_upload(&a, fault));
     let mut output = a.io.unwrap().capture.into_inner().unwrap();
     match result {
         Ok(code) => {

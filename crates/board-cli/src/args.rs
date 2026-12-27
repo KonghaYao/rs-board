@@ -93,6 +93,8 @@ pub fn command_word(argv: &[String]) -> Option<&'static str> {
 }
 pub struct Args {
     pub(crate) io: Option<super::embedded::Invocation>,
+    // A project upload can finish even if the following resource write is canceled.
+    pub(crate) project_upload: std::sync::OnceLock<String>,
     pub cmd: String,
     pub sub: String,
     pub pos: Vec<String>,
@@ -132,6 +134,7 @@ impl Args {
         let collected = argv.into_iter().collect::<Vec<_>>();
         let mut args = Self {
             io: None,
+            project_upload: Default::default(),
             raw: collected.clone(),
             cmd: String::new(),
             sub: String::new(),

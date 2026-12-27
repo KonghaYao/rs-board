@@ -452,13 +452,27 @@ pub async fn run(argv: impl IntoIterator<Item = String>) -> std::process::ExitCo
     let parsed = Args::parse(words);
     let exit = match parsed {
         Ok(a) => {
-            let result =
-                if (a.cmd == "tasks" && a.sub == "run") || a.cmd == "serve" || a.cmd == "inspect" {
-                    a.run().await
-                } else {
-                    tokio::select! {done=a.run()=>done,_=tokio::signal::ctrl_c()=>Ok(130)}
-                };
-            result.unwrap_or_else(|e| report(failure::from_error(&a, e), json_mode))
+            let result = if (a.cmd == "tasks" && a.sub == "run")
+                || a.cmd == "serve"
+                || a.cmd == "inspect"
+            {
+                a.run().await
+            } else {
+                tokio::select! {
+                    done = a.run() => done,
+                    _ = tokio::signal::ctrl_c() => if a.project_upload.get().is_some() {
+                        Err(Fault::new("canceled", "Stopped while linking the upload.", 130).into())
+                    } else {
+                        Ok(130)
+                    }
+                }
+            };
+            result.unwrap_or_else(|e| {
+                report(
+                    projects::recover_upload(&a, failure::from_error(&a, e)),
+                    json_mode,
+                )
+            })
         }
         Err(e) => report(as_fault(e), json_mode),
     };
