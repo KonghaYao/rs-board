@@ -2,19 +2,23 @@
 use anyhow::Context;
 use axum::{
     Json, Router,
-    body::{Body, Bytes},
+    body::Bytes,
     extract::{DefaultBodyLimit, State as App},
     http::{HeaderMap, Method, StatusCode, Uri, header},
-    response::{IntoResponse, Response},
+    response::{
+        IntoResponse, Response,
+        sse::{Event as SseEvent, KeepAlive, Sse},
+    },
     routing::any,
 };
 use board_core::{Error, Request, Result, State, VERSION};
 use board_store::Store;
 pub use embedded::{BoardTransaction, Commands, EmbeddedBoard};
+use futures_util::stream;
 pub use identity::{Identity, LocalToken, local_handle, profile_name};
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
@@ -573,6 +577,41 @@ async fn respond(
     )
         .into_response())
 }
+fn sse_page(
+    queue: &mut VecDeque<SseEvent>,
+    request: &mut Request,
+    kind: &str,
+    page: &Value,
+) -> bool {
+    let mut last = request.q("after").unwrap_or_default().to_owned();
+    let rows = page["events"].as_array();
+    for event in rows.into_iter().flatten() {
+        last = event["cursor"].as_str().unwrap_or_default().into();
+        queue.push_back(
+            SseEvent::default()
+                .id(last.clone())
+                .event(kind)
+                .data(event.to_string()),
+        );
+    }
+    if let Some(cursor) = page["cursor"].as_str() {
+        if cursor != last {
+            queue.push_back(SseEvent::default().id(cursor));
+        }
+        if let Some(object) = request.query.as_object_mut() {
+            object.insert("after".into(), json!(cursor));
+        }
+    }
+    rows.is_some_and(|rows| !rows.is_empty())
+}
+
+struct SseFeed {
+    board: Board,
+    request: Request,
+    kind: &'static str,
+    queue: VecDeque<SseEvent>,
+}
+
 async fn sse(board: Board, mut r: Request) -> Result<Response> {
     let kind = if r.path == "/events" {
         "board"
@@ -583,31 +622,42 @@ async fn sse(board: Board, mut r: Request) -> Result<Response> {
         obj.remove("wait");
     }
     let first = board.request(r.clone()).await?;
-    let events = async_stream::stream! {
-    let mut page=first;
-    yield Ok::<_,std::convert::Infallible>(Bytes::from_static(b": connected\n\n"));
-    loop{
-    let mut last=r.q("after").unwrap_or_default().to_owned();
-    for e in page["events"].as_array().into_iter().flatten(){
-    last=e["cursor"].as_str().unwrap_or_default().into();
-    yield Ok(Bytes::from(format!("id: {last}\nevent: {kind}\ndata: {e}\n\n")));
-    }
-    if let Some(cursor)=page["cursor"].as_str(){
-    if cursor!=last{yield Ok(Bytes::from(format!("id: {cursor}\n\n")))}
-    r.query["after"]=json!(cursor);
-    }
-    r.query.as_object_mut().unwrap().remove("last");r.query["wait"]=json!("15");
-    match board.request(r.clone()).await{Ok(next)=>page=next,Err(_)=>break}
-    if page["events"].as_array().is_none_or(|v|v.is_empty()){yield Ok(Bytes::from_static(b": ping\n\n"));}
-    }
-    };
-    Ok((
-        [
-            (header::CONTENT_TYPE, "text/event-stream"),
-            (header::CACHE_CONTROL, "no-cache"),
-        ],
-        Body::from_stream(events),
-    )
+    let mut queue = VecDeque::new();
+    queue.push_back(SseEvent::default().comment("connected"));
+    sse_page(&mut queue, &mut r, kind, &first);
+    let events = stream::unfold(
+        SseFeed {
+            board,
+            request: r,
+            kind,
+            queue,
+        },
+        |mut feed| async move {
+            loop {
+                if let Some(event) = feed.queue.pop_front() {
+                    return Some((Ok::<_, std::convert::Infallible>(event), feed));
+                }
+                if let Some(object) = feed.request.query.as_object_mut() {
+                    object.remove("last");
+                    object.insert("wait".into(), json!("15"));
+                }
+                match feed.board.request(feed.request.clone()).await {
+                    Ok(next) => {
+                        if !sse_page(&mut feed.queue, &mut feed.request, feed.kind, &next) {
+                            feed.queue.push_back(SseEvent::default().comment("ping"));
+                        }
+                    }
+                    Err(_) => return None,
+                }
+            }
+        },
+    );
+    Ok(Sse::new(events)
+        .keep_alive(
+            KeepAlive::new()
+                .interval(Duration::from_secs(15))
+                .text("ping"),
+        )
         .into_response())
 }
 

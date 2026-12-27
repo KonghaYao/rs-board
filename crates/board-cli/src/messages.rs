@@ -606,7 +606,7 @@ async fn live(a: &Args, api: &Api) -> Result<()> {
                 .context("Timeout outside valid range")?,
         )
     };
-    let mut backoff = Duration::from_millis(500);
+    let mut failures = 0u32;
     loop {
         let remaining = deadline
             .map(|d| d.saturating_duration_since(Instant::now()))
@@ -647,15 +647,16 @@ async fn live(a: &Args, api: &Api) -> Result<()> {
                     .downcast_ref::<Fault>()
                     .and_then(|f| f.doc["data"]["error"]["status"].as_u64())
                     .unwrap_or_default();
-                if (400..500).contains(&status) || status == 501 || remaining <= backoff && !tail {
+                let pause = board_client::backoff_delay(failures);
+                if (400..500).contains(&status) || status == 501 || remaining <= pause && !tail {
                     return Err(e);
                 }
-                sleep(backoff).await;
-                backoff = (backoff * 2).min(Duration::from_secs(30));
+                sleep(pause).await;
+                failures = failures.saturating_add(1);
                 continue;
             }
         };
-        backoff = Duration::from_millis(500);
+        failures = 0;
         let events = items(&page, "events");
         if hold || tail && a.has("last") {
             for event in events {
@@ -673,8 +674,9 @@ async fn live(a: &Args, api: &Api) -> Result<()> {
             }
         }
         let next = page["cursor"].as_str().context("Missing event cursor")?;
-        if after.as_deref() == Some(next) && requested.elapsed() < Duration::from_millis(100) {
-            sleep(Duration::from_millis(100).min(remaining)).await
+        let pause = board_client::poll_pause();
+        if after.as_deref() == Some(next) && requested.elapsed() < pause {
+            sleep(pause.min(remaining)).await
         }
         after = Some(next.into())
     }

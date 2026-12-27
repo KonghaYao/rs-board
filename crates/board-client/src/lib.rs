@@ -17,6 +17,7 @@ use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
+pub use streams::{backoff_delay, poll_pause};
 use tokio::fs as disk;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
