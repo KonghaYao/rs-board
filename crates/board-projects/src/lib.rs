@@ -207,6 +207,58 @@ fn unpin(s: &mut State, principal: &str, id: &str) {
     }
 }
 
+fn check_version(current: &Project, version: Option<&Value>) -> Result<()> {
+    if let Some(version) = version {
+        let expected = version
+            .as_u64()
+            .ok_or_else(|| invalid("expected an integer version"))?;
+        if expected != current.version {
+            return Err(Error::new(
+                409,
+                "project_conflict",
+                "project changed, reload before editing",
+            )
+            .with(json!({"projectId":current.id,"version":current.version})));
+        }
+    }
+    Ok(())
+}
+
+// Both records are validated before either changes. The surrounding store
+// transaction persists the two new revisions as a single snapshot.
+fn move_resource(s: &mut State, r: &Request, id: &str, rid: &str, body: &Value) -> Result<Value> {
+    fields(body, &["destination", "destinationVersion"])?;
+    let destination = string(body, "destination")?;
+    if destination == id {
+        return Err(invalid("choose another project"));
+    }
+    let (target, role) = find(s, r, destination)?;
+    if role == ProjectRole::Viewer {
+        return Err(forbidden());
+    }
+    if target.archived {
+        return Err(Error::new(
+            409,
+            "project_archived",
+            "restore the destination before moving resources",
+        ));
+    }
+    check_version(target, body.get("destinationVersion"))?;
+    let mut source = s.extra.projects.records[id].clone();
+    let mut target = target.clone();
+    resources::transfer(s, r, &mut source, &mut target, rid)?;
+    let time = now();
+    for mut project in [source, target] {
+        project.version += 1;
+        project.updated_at.clone_from(&time);
+        s.extra.projects.records.insert(project.id.clone(), project);
+    }
+    let mut out = show(s, r, id)?;
+    out["destination"] = json!(destination);
+    out["resourceId"] = json!(rid);
+    Ok(out)
+}
+
 fn write(s: &mut State, r: &Request, id: &str, action: &[&str]) -> Result<Value> {
     let (current, role) = find(s, r, id)?;
     let personal = matches!(action, ["pin" | "unpin"]);
@@ -225,18 +277,10 @@ fn write(s: &mut State, r: &Request, id: &str, action: &[&str]) -> Result<Value>
     let obj = body
         .as_object_mut()
         .ok_or_else(|| invalid("expected an object"))?;
-    if let Some(version) = obj.remove("ifVersion") {
-        let expected = version
-            .as_u64()
-            .ok_or_else(|| invalid("ifVersion must be an integer"))?;
-        if expected != current.version {
-            return Err(Error::new(
-                409,
-                "project_conflict",
-                "project changed, reload before editing",
-            )
-            .with(json!({"version": current.version})));
-        }
+    check_version(current, obj.get("ifVersion"))?;
+    obj.remove("ifVersion");
+    if let ["resources", rid, "move"] = action {
+        return move_resource(s, r, id, rid, &body);
     }
     if personal {
         fields(&body, &[])?;

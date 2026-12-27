@@ -59,6 +59,13 @@ pub async fn dispatch(a: &Args, api: &Api) -> Result<()> {
             };
             body["role"] = json!(role);
         }
+        "move" => {
+            path.push_str(&format!("/resources/{}/move", segment(&a.pos[1])?));
+            body["destination"] = json!(segment(&a.pos[2])?);
+            if let Some(version) = a.number("destination-version")? {
+                body["destinationVersion"] = json!(version);
+            }
+        }
         "add" | "update" | "remove" => {
             let target = if op == "add" {
                 None
@@ -82,6 +89,7 @@ pub async fn dispatch(a: &Args, api: &Api) -> Result<()> {
     let text = match op {
         "create" => str_at(&doc["project"], "id").to_owned(),
         "add" => str_at(&doc, "resourceId").to_owned(),
+        "move" => format!("Moved {} to project {}.", a.pos[1], a.pos[2]),
         _ => summary(&doc["project"]),
     };
     a.output(doc, text);

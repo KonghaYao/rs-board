@@ -186,10 +186,22 @@ pub(super) fn write(
         _ => return Err(super::missing()),
     };
     let item = parse(s, r, id.clone(), body)?;
+    check_capacity(items, &item, index.is_none())?;
+    if let Some(i) = index {
+        items[i] = item;
+        Ok(None)
+    } else {
+        items.push(item);
+        Ok(Some(id))
+    }
+}
+
+fn check_capacity(items: &[ProjectResource], item: &ProjectResource, adding: bool) -> Result<()> {
+    let id = &item.id;
     if matches!(item.kind, ResourceKind::Thread | ResourceKind::Attachment)
         && items
             .iter()
-            .any(|v| v.id != id && v.kind == item.kind && v.value == item.value)
+            .any(|v| &v.id != id && v.kind == item.kind && v.value == item.value)
     {
         return Err(Error::new(
             409,
@@ -201,19 +213,37 @@ pub(super) fn write(
     let size = |v: &ProjectResource| {
         v.name.len() + v.value.len() + v.globs.iter().map(String::len).sum::<usize>()
     };
-    let existing = items.iter().filter(|v| v.id != id).map(size).sum::<usize>();
-    if (index.is_none() && items.len() >= 512) || existing + size(&item) > 2 * 1024 * 1024 {
+    let existing = items
+        .iter()
+        .filter(|v| &v.id != id)
+        .map(size)
+        .sum::<usize>();
+    if (adding && items.len() >= 512) || existing + size(item) > 2 * 1024 * 1024 {
         return Err(Error::new(
             413,
             "project_full",
             "a project holds 512 resources and 2 MiB of inline data",
         ));
     }
-    if let Some(i) = index {
-        items[i] = item;
-        Ok(None)
-    } else {
-        items.push(item);
-        Ok(Some(id))
-    }
+    Ok(())
+}
+
+pub(super) fn transfer(
+    s: &State,
+    r: &Request,
+    from: &mut Project,
+    to: &mut Project,
+    id: &str,
+) -> Result<()> {
+    let i = from
+        .resources
+        .iter()
+        .position(|v| v.id == id)
+        .ok_or_else(|| Error::new(404, "resource_not_found", "project resource not found"))?;
+    let item = &from.resources[i];
+    // A project editor might not be allowed to see a linked source.
+    title(s, r, item).ok_or_else(source_missing)?;
+    check_capacity(&to.resources, item, true)?;
+    to.resources.push(from.resources.remove(i));
+    Ok(())
 }

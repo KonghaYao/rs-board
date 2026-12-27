@@ -272,3 +272,49 @@ async fn file_aliases_and_search_respect_live_attachment_permissions() -> Result
     assert_eq!(b.execute(&scoped(add)).unwrap_err().status, 404);
     Ok(())
 }
+
+#[test]
+fn move_checks_access_on_both_projects_and_the_live_source() -> Result<()> {
+    let b = Board::memory();
+    let from = create(&b)?;
+    let to = create(&b)?;
+    let message = b.execute(&write(
+        "/messages",
+        json!({"channel":"private","text":"report"}),
+    ))?;
+    let linked = b.execute(&write(
+        &format!("{from}/resources"),
+        json!({"kind":"thread","value":message["message"]["id"]}),
+    ))?;
+    let id = linked["resourceId"].as_str().unwrap();
+    let transfer = write(
+        &format!("{from}/resources/{id}/move"),
+        json!({"destination":to.rsplit('/').next().unwrap()}),
+    )
+    .as_user(GUEST, None);
+    let share = |p: &str, role: &str| {
+        b.execute(&write(
+            &format!("{p}/members"),
+            json!({"principal":GUEST,"role":role}),
+        ))
+    };
+    share(&from, "editor")?;
+    assert_eq!(b.execute(&transfer).unwrap_err().status, 404);
+    share(&to, "viewer")?;
+    assert_eq!(b.execute(&transfer).unwrap_err().status, 403);
+    share(&to, "editor")?;
+    share(&from, "viewer")?;
+    assert_eq!(b.execute(&transfer).unwrap_err().status, 403);
+    share(&from, "editor")?;
+    let mut scoped = transfer.clone();
+    scoped.headers["x-board-can"] = json!("*=read,post;private=");
+    assert_eq!(b.execute(&scoped).unwrap_err().code, "source_not_found");
+    b.execute(&write(&format!("{to}/archive"), json!({})))?;
+    assert_eq!(b.execute(&transfer).unwrap_err().code, "project_archived");
+    assert_eq!(
+        b.execute(&read(&from))?["project"]["resources"],
+        linked["project"]["resources"]
+    );
+    assert_eq!(b.execute(&read(&to))?["project"]["resources"], json!([]));
+    Ok(())
+}

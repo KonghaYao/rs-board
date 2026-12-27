@@ -359,3 +359,50 @@ async fn shared_project_commands_are_versioned_on_both_transports() -> anyhow::R
     assert!(http.project("../me").await.is_err());
     Ok(())
 }
+
+#[tokio::test]
+async fn project_moves_check_both_revisions_and_never_drop_the_source() -> anyhow::Result<()> {
+    use rs_board::{ProjectChange::*, Resource};
+    let app = start().await?;
+    let a = &app.http;
+    let b = &app.embedded;
+    let source = a.create_project("source", "", "").await?.project;
+    let target = b.create_project("destination", "", "").await?.project;
+    let thread = a.post("dev", "shared thread").await?;
+    let add = || {
+        Add(Resource::Thread {
+            name: "alias",
+            value: &thread.id,
+        })
+    };
+    let source = a.update_project(&source, add()).await?.project;
+    let id = &source.resources[0].id;
+    let target2 = b.update_project(&target, add()).await?.project;
+    for (other, code) in [
+        (&target, "project_conflict"),
+        (&target2, "duplicate_resource"),
+        (&source, "invalid_project"),
+    ] {
+        assert_eq!(
+            a.update_project(&source, Move(id, other))
+                .await
+                .unwrap_err()
+                .code(),
+            Some(code)
+        );
+        assert_eq!(b.project(&source.id).await?.project, source);
+        assert_eq!(b.project(&target.id).await?.project, target2);
+    }
+    let empty = b
+        .update_project(&target2, Remove(&target2.resources[0].id))
+        .await?
+        .project;
+    let updated = a.update_project(&source, Move(id, &empty)).await?.project;
+    assert!(updated.resources.is_empty());
+    let full = b.project(&target.id).await?.project;
+    assert_eq!(full.resources, source.resources);
+    assert_eq!(full.version, empty.version + 1);
+    assert_eq!(updated.version, source.version + 1);
+    assert_eq!(a.thread(&thread.id).await?.message.text, "shared thread");
+    Ok(())
+}

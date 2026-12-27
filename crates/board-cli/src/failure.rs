@@ -40,6 +40,7 @@ pub fn doing(a: &Args) -> String {
         ("projects", "add" | "update" | "remove") => {
             format!("{sub} a resource in project {target}")
         }
+        ("projects", "move") => format!("move {other} from project {target}"),
         ("projects", "unshare") => format!("revoke access to project {target}"),
         ("projects", _) => format!("{sub} project {target}"),
         ("tasks", "") if !a.pos.is_empty() => format!("list tasks in {target}"),
@@ -207,10 +208,18 @@ fn classify(a: &Args, f: &Fault) -> Fault {
             }
         }
         (409, _) if a.cmd == "projects" && a.sub != "create" => {
-            remote(specific("conflict"), &headline).next(
+            let issue = remote(specific("conflict"), &headline).next(
                 "Check the current version and resources",
                 &["vb", "projects", "show", name],
-            )
+            );
+            if a.sub == "move" {
+                issue.next(
+                    "Check the destination",
+                    &["vb", "projects", "show", &a.pos[2]],
+                )
+            } else {
+                issue
+            }
         }
         (409, "newer_message") if a.has("after") => {
             let after = id(a.get("after").unwrap());

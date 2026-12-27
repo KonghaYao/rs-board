@@ -84,6 +84,8 @@ pub enum ProjectChange<'a> {
     Add(Resource<'a>),
     Replace(&'a str, Resource<'a>),
     Remove(&'a str),
+    /// Move this resource to another project, checking both revisions.
+    Move(&'a str, &'a Project),
     /// None revokes access. The owner cannot be changed.
     Member(&'a str, Option<ProjectRole>),
     Archive(bool),
@@ -166,6 +168,10 @@ impl Client {
                 serde_json::to_value(resource)?,
             ),
             Remove(id) => (format!("/resources/{}/remove", segment(id)?), json!({})),
+            Move(id, destination) => (
+                format!("/resources/{}/move", segment(id)?),
+                json!({"destination":destination.id,"destinationVersion":destination.version}),
+            ),
             Member(principal, role) => {
                 let role = role.map_or_else(|| json!("remove"), |v| json!(v));
                 (

@@ -1264,6 +1264,44 @@
           ]
         },
         {
+          "name": "move",
+          "description": "move a resource to another project and keep its ID. Destination members can see the resource. Threads and files still require source access.",
+          "arguments": [
+            {
+              "name": "project",
+              "required": true
+            },
+            {
+              "name": "resource",
+              "required": true
+            },
+            {
+              "name": "destination",
+              "required": true
+            }
+          ],
+          "options": [
+            {
+              "name": "if-version",
+              "type": "string",
+              "value": "N",
+              "description": "only move if the source project still has this version"
+            },
+            {
+              "name": "destination-version",
+              "type": "string",
+              "value": "N",
+              "description": "only move if the destination project still has this version"
+            }
+          ],
+          "examples": [
+            {
+              "name": "move a resource after checking both versions",
+              "value": "projects move <project> <resource> <destination> --if-version 3 --destination-version 1"
+            }
+          ]
+        },
+        {
           "name": "remove",
           "description": "remove a project resource, keeping the original thread or file",
           "arguments": [

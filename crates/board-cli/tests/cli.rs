@@ -726,3 +726,52 @@ fn projects_reject_ambiguous_writes() {
         );
     }
 }
+
+#[test]
+fn projects_move_checks_both_versions_and_preserves_the_resource() {
+    let b = Board::start();
+    let source = b.json(&["projects", "create", "草稿"]);
+    let destination = b.json(&["projects", "create", "发布"]);
+    let from = source["project"]["id"].as_str().unwrap();
+    let to = destination["project"]["id"].as_str().unwrap();
+    let added = b.json(&["projects", "add", from, "清单", "--note", "复查日志"]);
+    let resource = added["resourceId"].as_str().unwrap();
+    let source_version = added["project"]["version"].to_string();
+    let destination_version = destination["project"]["version"].to_string();
+    let command = |src, dst| {
+        [
+            "projects",
+            "move",
+            from,
+            resource,
+            to,
+            "--if-version",
+            src,
+            "--destination-version",
+            dst,
+        ]
+    };
+    for args in [
+        command("99", &destination_version),
+        command(&source_version, "99"),
+    ] {
+        let conflict = b.failure(&args, 1);
+        assert_eq!(conflict["data"]["error"]["status"], 409);
+        assert_eq!(
+            b.json(&["projects", "show", from])["project"],
+            added["project"]
+        );
+        assert_eq!(
+            b.json(&["projects", "show", to])["project"],
+            destination["project"]
+        );
+    }
+    let moved = b.json(&command(&source_version, &destination_version));
+    assert_eq!(moved["resourceId"], resource);
+    assert_eq!(moved["destination"], to);
+    assert_eq!(moved["project"]["resources"], json!([]));
+    assert_eq!(
+        b.json(&["projects", "show", to])["project"]["resources"],
+        added["project"]["resources"]
+    );
+}
