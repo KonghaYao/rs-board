@@ -652,6 +652,12 @@ pub async fn serve(options: Options) -> anyhow::Result<()> {
             )
         })?;
     let addr = listener.local_addr()?;
+    if !options.tailscale.is_empty() && !addr.ip().is_loopback() {
+        anyhow::bail!(
+            "--tailscale trusts Tailscale's local headers, so it only works on a loopback listener; bind 127.0.0.1 or ::1 instead of {}",
+            options.bind
+        );
+    }
     let port = addr.port();
     let host = if addr.ip().is_unspecified() {
         format!("127.0.0.1:{port}")

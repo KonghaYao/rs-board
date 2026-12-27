@@ -1,20 +1,19 @@
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use board_core::{Error, Request, Result, millis};
 use chrono::{DateTime, SecondsFormat};
+use rand::{RngCore, rngs::OsRng};
 use regex::Regex;
-use ring::{
-    rand::SystemRandom,
-    signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair},
-};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{path::PathBuf, sync::LazyLock};
+use subtle::ConstantTimeEq;
 use tokio::fs as disk;
 use tokio::io::AsyncWriteExt;
 
 pub struct Identity {
     pub handle: String,
     pub token: String,
+    token_digest: [u8; 32],
     pub expires: String,
     expires_ms: i64,
     pub audience: String,
@@ -23,23 +22,12 @@ impl Identity {
     pub fn issue(audience: &str, handle: &str) -> Self {
         let issued = millis() / 1000;
         let exp = issued + 30 * 24 * 3600;
-        let jwt = format!(
-            "{}.{}",
-            B64.encode(br#"{"alg":"ES256","kid":"local","typ":"JWT"}"#),
-            B64.encode(
-                json!({"iss":"board:local","aud":audience,"sub":handle,"iat":issued,"exp":exp})
-                    .to_string()
-            )
-        );
-        let rng = SystemRandom::new();
-        let alg = &ECDSA_P256_SHA256_FIXED_SIGNING;
-        let pkcs8 = EcdsaKeyPair::generate_pkcs8(alg, &rng).expect("generate local ES256 key");
-        let key =
-            EcdsaKeyPair::from_pkcs8(alg, pkcs8.as_ref(), &rng).expect("load local ES256 key");
-        let sig = key.sign(&rng, jwt.as_bytes()).expect("sign local JWT");
-        let token = format!("{jwt}.{}", B64.encode(sig.as_ref()));
+        let mut bytes = [0u8; 32];
+        OsRng.fill_bytes(&mut bytes);
+        let token = B64.encode(bytes);
         Self {
             handle: handle.to_owned(),
+            token_digest: Sha256::digest(token.as_bytes()).into(),
             token,
             expires: DateTime::from_timestamp(exp, 0)
                 .unwrap()
@@ -78,18 +66,24 @@ impl Identity {
         Ok(LocalToken(path))
     }
     pub fn authenticate(&self, r: Request, tailnet: bool, audience: &str) -> Result<Request> {
-        let supplied = r.headers["authorization"]
-            .as_str()
-            .and_then(|s| s.strip_prefix("Bearer "));
-        let own = audience == self.audience
-            && supplied == Some(&self.token)
-            && millis() < self.expires_ms;
+        let authorization = r.headers.get("authorization");
+        let own = authorization
+            .and_then(Value::as_str)
+            .and_then(|value| value.split_once(' '))
+            .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("Bearer"))
+            .is_some_and(|(_, token)| {
+                let token = token.trim_start_matches(' ');
+                let digest: [u8; 32] = Sha256::digest(token.as_bytes()).into();
+                bool::from(self.token_digest.ct_eq(&digest))
+                    && audience == self.audience
+                    && millis() < self.expires_ms
+            });
         static LOGIN: LazyLock<Regex> = LazyLock::new(|| {
             Regex::new(r"^[a-z0-9][a-z0-9._-]{0,63}@[a-z0-9][a-z0-9.-]{0,127}$").unwrap()
         });
         let login = r.headers["tailscale-user-login"]
             .as_str()
-            .filter(|_| tailnet && supplied.is_none())
+            .filter(|_| tailnet && authorization.is_none())
             .map(|login| login.trim().to_ascii_lowercase())
             .filter(|login| LOGIN.is_match(login));
         let principal = if let Some(login) = login {
@@ -112,7 +106,7 @@ impl Identity {
             return Err(Error::new(
                 401,
                 "unauthorized",
-                if supplied.is_none() {
+                if authorization.is_none() {
                     "missing bearer token"
                 } else {
                     "invalid token"
@@ -207,23 +201,90 @@ pub fn me(s: &board_core::State, r: &Request, expires: &str) -> Value {
 mod tests {
     use super::*;
 
+    fn request(headers: Value) -> Request {
+        let mut r = Request::default();
+        r.headers = headers;
+        r
+    }
+
     #[test]
-    fn local_jwt_uses_fixed_width_es256_signatures() {
+    fn local_token_is_an_opaque_256_bit_secret() {
         let identity = Identity::issue("http://localhost", "alice");
-        let mut parts = identity.token.split('.');
-        let header = B64.decode(parts.next().unwrap()).unwrap();
-        let claims = B64.decode(parts.next().unwrap()).unwrap();
-        let signature = B64.decode(parts.next().unwrap()).unwrap();
-        assert_eq!(
-            serde_json::from_slice::<Value>(&header).unwrap()["alg"],
-            "ES256"
-        );
-        assert_eq!(
-            serde_json::from_slice::<Value>(&claims).unwrap()["sub"],
-            "alice"
-        );
-        assert_eq!(signature.len(), 64);
-        assert_eq!(parts.next(), None);
+        let other = Identity::issue("http://localhost", "alice");
+        assert!(!identity.token.contains('.'));
+        assert_eq!(B64.decode(&identity.token).unwrap().len(), 32);
+        assert_ne!(identity.token, other.token);
+    }
+
+    #[test]
+    fn authenticate_accepts_own_token_with_case_insensitive_bearer() {
+        let identity = Identity::issue("http://localhost/api/board", "alice");
+        for scheme in ["Bearer", "bearer", "BEARER"] {
+            let r = request(json!({"authorization": format!("{scheme} {}", identity.token)}));
+            let r = identity
+                .authenticate(r, false, "http://localhost/api/board")
+                .unwrap();
+            assert_eq!(r.principal(), "local:user:alice");
+        }
+    }
+
+    #[test]
+    fn authenticate_rejects_missing_tampered_wrong_audience_and_expired_tokens() {
+        let audience = "http://localhost/api/board";
+        let identity = Identity::issue(audience, "alice");
+
+        let missing = identity.authenticate(request(json!({})), false, audience);
+        assert_eq!(missing.unwrap_err().code, "unauthorized");
+        let err = identity
+            .authenticate(request(json!({"authorization": "Bearer"})), false, audience)
+            .unwrap_err();
+        assert_eq!(err.status, 401);
+        assert_eq!(err.message, "invalid token");
+
+        let tampered = format!("{}x", identity.token);
+        for value in [
+            json!(format!("Bearer {tampered}")),
+            json!(format!("Basic {}", identity.token)),
+        ] {
+            let err = identity
+                .authenticate(request(json!({ "authorization": value })), false, audience)
+                .unwrap_err();
+            assert_eq!(err.status, 401);
+            assert_eq!(err.code, "unauthorized");
+        }
+
+        let err = identity
+            .authenticate(
+                request(json!({"authorization": format!("Bearer {}", identity.token)})),
+                false,
+                "http://other/api/board",
+            )
+            .unwrap_err();
+        assert_eq!(err.status, 401);
+
+        let mut expired = Identity::issue(audience, "alice");
+        expired.expires_ms = millis() - 1;
+        let err = expired
+            .authenticate(
+                request(json!({"authorization": format!("Bearer {}", expired.token)})),
+                false,
+                audience,
+            )
+            .unwrap_err();
+        assert_eq!(err.status, 401);
+    }
+
+    #[test]
+    fn tailnet_login_is_only_trusted_when_enabled() {
+        let audience = "https://board.example.ts.net/api/board";
+        let identity = Identity::issue(audience, "alice");
+        let r = request(json!({"tailscale-user-login": "Ada@Example.com"}));
+        let err = identity.authenticate(r, false, audience).unwrap_err();
+        assert_eq!(err.status, 401);
+
+        let r = request(json!({"tailscale-user-login": "Ada@Example.com"}));
+        let r = identity.authenticate(r, true, audience).unwrap();
+        assert_eq!(r.principal(), "tailscale:user:ada@example.com");
     }
 
     #[tokio::test]
