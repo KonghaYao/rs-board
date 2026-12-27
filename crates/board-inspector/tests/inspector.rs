@@ -5,7 +5,7 @@ use axum::{
     http::StatusCode,
     response::Response,
 };
-use board_inspector::{Port, router_with_tailnet};
+use board_inspector::{Port, StartProfile, router_with_tailnet};
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 use tokio::net::TcpListener;
@@ -370,5 +370,162 @@ async fn scoped_and_fallback_inspectors_use_the_same_proxy_and_write_rules() {
         assert_eq!(allowed.status(), StatusCode::OK);
         let sent = calls.lock().unwrap();
         assert_eq!(sent.last().unwrap()["query"], "text=test");
+    }
+}
+
+async fn hostile_board() -> Router {
+    let service = Router::new().fallback(|request: Request| async move {
+        let path = request
+            .uri()
+            .path()
+            .strip_prefix("/api/board")
+            .unwrap()
+            .to_owned();
+        let root = json!({
+            "id": "2",
+            "channel": "dev\"><img src=x onerror=alert(1)>",
+            "text": "**bold** `code <x>` ~~old~~ ```pre & <y>``` <script>alert(\"text\")</script> & \"quoted\"",
+            "createdAt": "2026-01-01T00:00:00Z",
+            "author": {
+                "name": "\"><svg onload=alert(2)>",
+                "handle": "sam\" onmouseover=\"alert(3)",
+                "via": {"name": "v&<>"}
+            },
+            "labels": {"k\"><b>": "<script>alert(4)</script>&"},
+            "attachments": [{"id": "f1", "name": "\"><script>alert(5)</script>", "size": 10}],
+            "task": {"state": "ready", "needs": ["2\" onclick=\"alert(6)"], "for": "\"><b>x"}
+        });
+        let me = json!({
+            "actor": "user:\"><script>alert('actor')</script>&",
+            "handle": "sam\" onmouseover=\"alert(7)",
+            "profile": "\"><script>alert('profile')</script>",
+            "avatar": "x\" onerror=\"alert(8)"
+        });
+        Json(match path.as_str() {
+            "/me" => me,
+            "/channels" => json!({"channels": [{"path": "dev\"><img src=x onerror=alert(1)>"}]}),
+            "/me/inbox/follows" => json!({"follows": []}),
+            "/me/inbox" => json!({"unread": 1, "items": []}),
+            "/actors" => json!({"actors": [{"id": "a\"><script>alert(9)</script>", "handle": "h&<b>"}]}),
+            "/events" => json!({"events": [{"message": root.clone()}]}),
+            "/messages/2" => json!({
+                "message": root,
+                "replies": [],
+                "schedules": [{
+                    "id": "s1",
+                    "channel": "c\"><b>",
+                    "state": "pending",
+                    "next": "n&\"",
+                    "text": "<script>alert(10)</script>"
+                }]
+            }),
+            _ => json!({}),
+        })
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/api/board", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, service).await.unwrap() });
+    router_with_tailnet(
+        base,
+        Some("local-key".into()),
+        vec!["public.test".into()],
+        vec![],
+    )
+    .layer(Extension(Port(4747)))
+}
+
+#[tokio::test]
+async fn html_escaping_blocks_injection_in_text_and_attributes() {
+    let app = hostile_board().await;
+    let response = get(
+        &app,
+        "/activity?thread=2&text=%22%3E%3Cscript%3Ealert(99)%3C%2Fscript%3E%26",
+        HOST,
+        &[("cookie", COOKIE)],
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers()["content-security-policy"],
+        "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' https: data:; script-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+    );
+    let html = body(response).await;
+    for raw in [
+        "<script>alert(",
+        "<svg onload",
+        "<img src=x",
+        "onmouseover=\"alert(",
+        "onerror=\"alert(",
+        "onload=\"alert(",
+        "onclick=\"alert(",
+    ] {
+        assert!(!html.contains(raw), "raw payload leaked: {raw}");
+    }
+    assert!(html.contains(".shell{display:flex"));
+    assert!(html.contains(".top>span"));
+    assert!(html.contains(
+        "<strong>bold</strong> <code>code &lt;x&gt;</code> <s>old</s> <pre>pre &amp; &lt;y&gt;</pre> &lt;script&gt;alert(&quot;text&quot;)&lt;/script&gt; &amp; &quot;quoted&quot;"
+    ));
+    assert!(html.contains("dev&quot;&gt;&lt;img src=x onerror=alert(1)&gt;"));
+    assert!(html.contains(r#"title="sam&quot; onmouseover=&quot;alert(3)""#));
+    assert!(html.contains("&quot;&gt;&lt;svg onload=alert(2)&gt;"));
+    assert!(html.contains("k&quot;&gt;&lt;b&gt;=&lt;script&gt;alert(4)&lt;/script&gt;&amp;"));
+    assert!(html.contains("&lt;script&gt;alert(5)&lt;/script&gt;"));
+    assert!(html.contains("&lt;script&gt;alert('actor')&lt;/script&gt;&amp;"));
+    assert!(html.contains("&lt;script&gt;alert('profile')&lt;/script&gt;"));
+    assert!(html.contains("needs #2&quot; onclick=&quot;alert(6)"));
+    assert!(html.contains("value=\"&quot;&gt;&lt;b&gt;x\""));
+    assert!(html.contains("&lt;script&gt;alert(10)&lt;/script&gt;"));
+    assert!(html.contains("value=\"&quot;&gt;&lt;script&gt;alert(99)&lt;/script&gt;&amp;\""));
+    assert!(html.contains(r#"enctype="multipart/form-data""#));
+    assert!(html.contains(r#"<form action="/action" method="post""#));
+
+    let response = get(&app, "/settings/actors", HOST, &[("cookie", COOKIE)]).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let html = body(response).await;
+    assert!(!html.contains("<script>alert(9)"));
+    assert!(html.contains("@h&amp;&lt;b&gt;"));
+    assert!(html.contains("&lt;script&gt;alert(9)&lt;/script&gt;"));
+}
+
+#[tokio::test]
+async fn cookie_parsing_handles_malformed_pairs_and_profile_fallback() {
+    let (base, calls) = backend().await;
+    let app = router_with_tailnet(base, Some("local-key".into()), vec![], vec![])
+        .layer(Extension(Port(4747)))
+        .layer(Extension(StartProfile("started".into())));
+    for (cookie, expected) in [
+        (
+            "broken; =nope; board-profile=not*base64; board-session=s1",
+            "started",
+        ),
+        (
+            "broken; =nope; board-profile=dmlzaXRvcg; board-session=s2",
+            "visitor",
+        ),
+        (
+            "board-profile=dmlzaXRvcg; board-profile=c2Ft; board-session=s3",
+            "visitor",
+        ),
+        ("board-profile=%%%; board-session=s4", "started"),
+        ("board-profile=; board-session=s5", ""),
+        ("; ; board-session=s6", "started"),
+    ] {
+        let before = calls.lock().unwrap().len();
+        let response = get(&app, "/activity?thread=2", HOST, &[("cookie", cookie)]).await;
+        assert_eq!(response.status(), StatusCode::OK, "{cookie}");
+        let _ = body(response).await;
+        let rows = calls.lock().unwrap();
+        let new_calls = &rows[before..];
+        assert!(
+            new_calls
+                .iter()
+                .any(|call| call["path"] == "/messages/2" && call["profile"] == expected),
+            "{cookie}: {new_calls:?}"
+        );
+        assert!(
+            new_calls.iter().all(|call| call["profile"] == expected),
+            "{cookie}: {new_calls:?}"
+        );
     }
 }

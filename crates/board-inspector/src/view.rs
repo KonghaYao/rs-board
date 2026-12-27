@@ -1,6 +1,6 @@
 use super::{render::*, *};
 use axum::{http::Uri, response::Redirect};
-use std::fmt::Write;
+use maud::{Html, html};
 
 pub(super) async fn page(s: &Session, uri: Uri) -> Result<Response> {
     if let Some(id) = uri.path().strip_prefix("/t/") {
@@ -12,11 +12,22 @@ pub(super) async fn page(s: &Session, uri: Uri) -> Result<Response> {
     if s.writer().is_err() {
         let me = s.get("/me").await.unwrap_or_default();
         let page = Page::new(s, uri, field(&me, "actor"), Value::Null);
-        let form=page.form(&[],r#"<label>profile<input name="profile" placeholder="your name" required></label><button name="action" value="profile">continue</button>"#);
+        let form = page.form(
+            &[],
+            html! {
+                label { "profile" input name="profile" placeholder="your name" required; }
+                button name="action" value="profile" { "continue" }
+            },
+        );
         return Ok(shell(
             s,
             &me,
-            &format!(r#"<main class="notice"><h1>Who are you posting as?</h1>{form}</main>"#),
+            html! {
+                main class="notice" {
+                    h1 { "Who are you posting as?" }
+                    (form)
+                }
+            },
         ));
     }
     let (me, channels, follows, unread, actors) = tokio::join!(
@@ -33,77 +44,88 @@ pub(super) async fn page(s: &Session, uri: Uri) -> Result<Response> {
             page.handles.insert(id.to_string(), handle.to_string());
         }
     }
-    let mut body = page.sidebar(
+    let mut body = vec![page.sidebar(
         &me,
         &channels.unwrap_or_default(),
         &unread.unwrap_or_default(),
-    );
+    )];
     if me["error"].is_object() {
-        write!(body,r#"<main class="notice">{}<p>Check the board address and profile, then refresh.</p></main>"#,text(&me["error"],"message")).unwrap();
+        body.push(html! {
+            main class="notice" {
+                (text(&me["error"], "message"))
+                p { "Check the board address and profile, then refresh." }
+            }
+        });
     } else {
         let (content, thread) = tokio::join!(page.content(), page.thread());
-        body += &content.unwrap_or_else(|e| notice("main", &e));
-        body += &thread.unwrap_or_else(|e| notice("aside", &e));
+        body.push(content.unwrap_or_else(|e| notice(s.prefix(), "main", &e)));
+        body.push(thread.unwrap_or_else(|e| notice(s.prefix(), "aside", &e)));
     }
-    Ok(shell(s, &me, &body))
+    Ok(shell(s, &me, join(body)))
 }
-fn notice(tag: &str, e: &Error) -> String {
-    format!(
-        r#"<{tag}><div class="notice"><b>{}</b><p>{}</p><p>{}</p><a href="/activity">back to activity</a></div></{tag}>"#,
-        esc(&e.code),
-        esc(&e.message),
-        text(&e.details, "hint")
-    )
+fn notice(base: &str, tag: &str, e: &Error) -> Html {
+    let inner = html! {
+        div class="notice" {
+            b { (&e.code) }
+            p { (&e.message) }
+            p { (text(&e.details, "hint")) }
+            a href=(url(base, "/activity")) { "back to activity" }
+        }
+    };
+    match tag {
+        "main" => html! { main { (inner) } },
+        _ => html! { aside { (inner) } },
+    }
 }
-fn top(title: &str, subtitle: &str, tools: &str) -> String {
-    format!(
-        r##"<header class="top"><a class="mobile" href="#nav" aria-label="Open sidebar">☰</a>
-<strong>{}</strong><span>{}</span><div class="end">{tools}</div></header>"##,
-        esc(title),
-        esc(subtitle)
-    )
+fn top(title: &str, subtitle: &str, tools: Html) -> Html {
+    html! {
+        header class="top" {
+            a class="mobile" href="#nav" aria-label="Open sidebar" { "☰" }
+            strong { (title) }
+            span { (subtitle) }
+            div class="end" { (tools) }
+        }
+    }
 }
 
 impl Page<'_> {
-    fn sidebar(&self, me: &Value, channels: &Value, inbox: &Value) -> String {
+    fn sidebar(&self, me: &Value, channels: &Value, inbox: &Value) -> Html {
         let base = url::Url::parse(&self.session.inspector.base).ok();
         let host = base
             .as_ref()
             .map(|url| &url[url::Position::BeforeHost..url::Position::AfterPort])
             .unwrap_or("board");
         let path = base.as_ref().map(url::Url::path).unwrap_or_default();
-        let mut result = format!(
-            r##"<nav id="nav"><header class="top"><a href="/"><b>{}</b><small>{}</small></a><a class="end mobile" href="#root">×</a></header>
-<div class="scroll"><form method="get" action="/activity" class="search"><input aria-label="Search messages" name="text" placeholder="search…" value="{}"></form>"##,
-            esc(host),
-            esc(path),
-            esc(self.q("text"))
-        );
         let unread = inbox["unread"].as_u64().unwrap_or(0);
         let channels_unread = list(inbox, "items")
             .iter()
             .map(|i| field(&i["first"], "channel"))
             .collect::<HashSet<_>>();
+        let mut entries = Vec::new();
         for (link, title) in [
             ("/", "inbox"),
             ("/activity", "activity"),
             ("/tasks", "tasks"),
         ] {
-            let count = if link == "/" && unread > 0 {
-                format!("<b>{unread}</b>")
-            } else {
-                String::new()
-            };
             let mark = if self.path == link { "current" } else { "" };
-            write!(
-                result,
-                r#"<a class="entry {mark}" href="{link}">{title}{count}</a>"#
-            )
-            .unwrap();
+            entries.push(html! {
+                a class={ "entry " (mark) } href=(self.url(link)) {
+                    (title)
+                    @if link == "/" && unread > 0 {
+                        b { (unread) }
+                    }
+                }
+            });
         }
-        write!(result,r#"<details class="new"><summary>channels<span>＋</span></summary>{}</details>"#,
-            self.form(&[],r#"<input name="channel" placeholder="name or path" aria-label="Channel name" required><button name="action" value="channel">create</button>"#)).unwrap();
-        let mut options = String::from(r#"<datalist id="channels">"#);
+        let create = self.form(
+            &[],
+            html! {
+                input name="channel" placeholder="name or path" aria-label="Channel name" required;
+                button name="action" value="channel" { "create" }
+            },
+        );
+        let mut channel_entries = Vec::new();
+        let mut options = Vec::new();
         for entry in list(channels, "channels") {
             let channel = field(entry, "path");
             let current = if self.path.strip_prefix("/c/") == Some(channel) {
@@ -111,32 +133,63 @@ impl Page<'_> {
             } else {
                 ""
             };
-            let unread = if channels_unread.contains(channel) {
-                "<b>●</b>"
-            } else {
-                ""
-            };
-            write!(
-                result,
-                r#"<a class="entry {current}" href="/c/{}"><span>#{}</span>{unread}</a>"#,
-                enc(channel),
-                esc(channel)
-            )
-            .unwrap();
-            write!(options, r#"<option value="{}"></option>"#, esc(channel)).unwrap();
+            let unread = channels_unread.contains(channel);
+            channel_entries.push(html! {
+                a class={ "entry " (current) } href=(self.url(&format!("/c/{}", enc(channel)))) {
+                    span { "#" (channel) }
+                    @if unread {
+                        b { "●" }
+                    }
+                }
+            });
+            options.push(html! { option value=(channel) {} });
         }
-        result += &options;
-        result +=
-            r#"</datalist></div><footer><a class="entry" href="/settings/access">⚙ settings</a>"#;
-        let profile=self.form(&[],&format!(r#"<label>profile<input name="profile" placeholder="none" value="{}"></label>
-<label>avatar<input name="avatar" placeholder="https://…"></label><button name="action" value="profile">switch</button>"#,text(me,"profile")));
-        write!(
-            result,
-            r#"<details><summary>as {} <span>⌃</span></summary>{profile}</details></footer></nav>"#,
-            text(me, "handle")
-        )
-        .unwrap();
-        result
+        let profile = self.form(
+            &[],
+            html! {
+                label { "profile" input name="profile" placeholder="none" value=(text(me, "profile")); }
+                label { "avatar" input name="avatar" placeholder="https://…"; }
+                button name="action" value="profile" { "switch" }
+            },
+        );
+        html! {
+            nav id="nav" {
+                header class="top" {
+                    a href=(self.url("/")) {
+                        b { (host) }
+                        small { (path) }
+                    }
+                    a class="end mobile" href="#root" { "×" }
+                }
+                div class="scroll" {
+                    form method="get" action=(self.url("/activity")) class="search" {
+                        input aria-label="Search messages" name="text" placeholder="search…" value=(self.q("text"));
+                    }
+                    @for entry in entries {
+                        (entry)
+                    }
+                    details class="new" {
+                        summary { "channels" span { "＋" } }
+                        (create)
+                    }
+                    @for entry in channel_entries {
+                        (entry)
+                    }
+                    datalist id="channels" {
+                        @for option in options {
+                            (option)
+                        }
+                    }
+                }
+                footer {
+                    a class="entry" href=(self.url("/settings/access")) { "⚙ settings" }
+                    details {
+                        summary { "as " (text(me, "handle")) " " span { "⌃" } }
+                        (profile)
+                    }
+                }
+            }
+        }
     }
 
     fn query(&self, keys: &[&str]) -> String {
@@ -148,36 +201,53 @@ impl Page<'_> {
         }
         q.finish()
     }
-    fn filters(&self, keys: &[&str]) -> String {
-        let mut html = String::from(
-            r#"<details class="filters"><summary>filters</summary><form method="get">"#,
-        );
-        for &key in keys {
-            let hint = if key == "label" { "key=value" } else { key };
-            write!(
-                html,
-                r#"<label>{key}<input name="{key}" value="{}" placeholder="{hint}"></label>"#,
-                esc(self.q(key))
-            )
-            .unwrap();
+    fn filter_input(&self, key: &str) -> Html {
+        let value = self.q(key);
+        let hint = if key == "label" { "key=value" } else { key };
+        match key {
+            "text" => html! { input name="text" value=(value) placeholder=(hint); },
+            "label" => html! { input name="label" value=(value) placeholder=(hint); },
+            "by" => html! { input name="by" value=(value) placeholder=(hint); },
+            "from" => html! { input name="from" value=(value) placeholder=(hint); },
+            "mentions" => html! { input name="mentions" value=(value) placeholder=(hint); },
+            "channel" => html! { input name="channel" value=(value) placeholder=(hint); },
+            "state" => html! { input name="state" value=(value) placeholder=(hint); },
+            "owner" => html! { input name="owner" value=(value) placeholder=(hint); },
+            "for" => html! { input name="for" value=(value) placeholder=(hint); },
+            "needs" => html! { input name="needs" value=(value) placeholder=(hint); },
+            _ => html! {},
         }
-        write!(
-            html,
-            r#"<button>apply</button> <a href="{}">clear</a></form></details>"#,
-            esc(self.uri.path())
-        )
-        .unwrap();
-        html
     }
-    async fn content(&self) -> Result<String> {
+    fn filters(&self, keys: &[&str]) -> Html {
+        let clear = self.url(self.uri.path());
+        html! {
+            details class="filters" {
+                summary { "filters" }
+                form method="get" {
+                    @for &key in keys {
+                        label {
+                            (key)
+                            (self.filter_input(key))
+                        }
+                    }
+                    button { "apply" }
+                    " "
+                    a href=(clear) { "clear" }
+                }
+            }
+        }
+    }
+    async fn content(&self) -> Result<Html> {
         let s = self.session;
-        let mut content = String::new();
-        let mut compose = String::new();
-        let mut controls = format!(r#"<a href="{}" title="Refresh">↻</a>"#, self.here(&[]));
+        let mut content: Vec<Html> = Vec::new();
+        let mut compose = Html::default();
+        let mut controls: Vec<Html> = vec![html! {
+            a href=(self.url(&self.here(&[]))) title="Refresh" { "↻" }
+        }];
         let mut sub = "";
         let title = match self.path.as_str() {
             "/" | "/inbox" => {
-                let mut tabs = String::from(r#"<div class="tabs">"#);
+                let mut tabs = Vec::new();
                 for k in ["all", "unread", "read", "snoozed"] {
                     let link = if k == "all" {
                         "/".to_string()
@@ -189,64 +259,86 @@ impl Page<'_> {
                     } else {
                         ""
                     };
-                    write!(tabs, r#"<a class="{current}" href="{link}">{k}</a>"#).unwrap()
+                    tabs.push(html! {
+                        a class=(current) href=(self.url(&link)) { (k) }
+                    });
                 }
-                content += &tabs;
-                content += "</div>";
+                content.push(html! {
+                    div class="tabs" {
+                        @for tab in tabs {
+                            (tab)
+                        }
+                    }
+                });
                 let query = self.query(&["unread", "read", "snoozed", "label", "before"]);
                 let inbox = s.get(&format!("/me/inbox?{query}")).await?;
                 if list(&inbox, "items").is_empty() {
-                    content += r#"<div class="empty"><b>Nothing in your inbox</b><p>Mentions, assignments and messages you follow appear here.</p><a href="/activity">view activity ↗</a></div>"#
+                    content.push(html! {
+                        div class="empty" {
+                            b { "Nothing in your inbox" }
+                            p { "Mentions, assignments and messages you follow appear here." }
+                            a href=(self.url("/activity")) { "view activity ↗" }
+                        }
+                    });
                 }
                 for item in list(&inbox, "items") {
                     let id = item["message"]
                         .as_str()
                         .unwrap_or_else(|| field(item, "thread"));
                     let unread = item["unread"].as_u64().unwrap_or(0);
-                    let mut controls = if unread > 0 {
-                        button("read", &format!("mark read · {unread}"))
+                    let mut item_controls = Vec::new();
+                    if unread > 0 {
+                        item_controls.push(button("read", &format!("mark read · {unread}")));
                     } else {
-                        button("unread", "mark unread")
-                    };
-                    if item["snoozed"].is_string() {
-                        controls += &button("wake", "wake")
-                    } else {
-                        controls += r#"<select name="minutes" aria-label="Snooze duration"><option value="60">1h</option><option value="240">4h</option><option value="1440">1d</option></select>"#;
-                        controls += &button("snooze", "snooze")
+                        item_controls.push(button("unread", "mark unread"));
                     }
-                    controls += &button("remove", "remove");
+                    if item["snoozed"].is_string() {
+                        item_controls.push(button("wake", "wake"));
+                    } else {
+                        item_controls.push(html! {
+                            select name="minutes" aria-label="Snooze duration" {
+                                option value="60" { "1h" }
+                                option value="240" { "4h" }
+                                option value="1440" { "1d" }
+                            }
+                        });
+                        item_controls.push(button("snooze", "snooze"));
+                    }
+                    item_controls.push(button("remove", "remove"));
                     let reasons = list(item, "reasons")
                         .iter()
                         .filter_map(Value::as_str)
                         .collect::<Vec<_>>()
                         .join(" · ");
-                    content += &line(&reasons);
-                    content += &self.message(&item["last"], None, false);
-                    content += &self.form(&[("id", id)], &controls);
+                    content.push(line(&reasons));
+                    content.push(self.message(&item["last"], None, false));
+                    content.push(self.form(&[("id", id)], join(item_controls)));
                 }
-                content += &self.older(&inbox);
+                content.push(self.older(&inbox));
                 "inbox".into()
             }
             "/tasks" => {
                 let keys = ["channel", "state", "label", "by", "owner", "for", "needs"];
-                controls += &self.filters(&keys);
+                controls.push(self.filters(&keys));
                 let mut q = self.query(&keys);
                 if self.q("state").is_empty() {
                     q += "&state=open"
                 }
                 let data = s.get(&format!("/tasks?latest=true&limit=500&{q}")).await?;
+                let mut empty = true;
                 for row in list(&data, "tasks") {
-                    content += &self.message(&row["message"], row["replies"].as_u64(), false);
+                    empty = false;
+                    content.push(self.message(&row["message"], row["replies"].as_u64(), false));
                 }
-                if content.is_empty() {
-                    content += r#"<div class="empty">No matching tasks.</div>"#
+                if empty {
+                    content.push(html! { div class="empty" { "No matching tasks." } });
                 }
                 compose = self.compose(self.q("channel"), "");
                 "tasks".into()
             }
             "/activity" => {
                 let keys = ["text", "label", "by", "from", "mentions", "channel"];
-                controls += &self.filters(&keys);
+                controls.push(self.filters(&keys));
                 let data = s
                     .get(&format!("/events?last=100&{}", self.query(&keys)))
                     .await?;
@@ -259,85 +351,111 @@ impl Page<'_> {
                     }
                 }
                 rows.reverse();
-                content = self.feed(&rows);
+                content.push(self.feed(&rows));
                 compose = self.compose("", "");
                 sub = "the latest across every channel";
                 "activity".into()
             }
             path if path.starts_with("/c/") => {
                 let channel = &path[3..];
-                controls += &self.follow("channel", channel);
-                controls += &self.filters(&["text", "label", "by", "from", "mentions"]);
-                controls+=&format!(r#"<details class="filters"><summary>rename</summary>{}</details>"#,
-                    self.form(&[("from",channel)],r#"<input name="channel" placeholder="new name" required><button name="action" value="rename">rename</button>"#));
+                controls.push(self.follow("channel", channel));
+                controls.push(self.filters(&["text", "label", "by", "from", "mentions"]));
+                let rename = self.form(
+                    &[("from", channel)],
+                    html! {
+                        input name="channel" placeholder="new name" required;
+                        button name="action" value="rename" { "rename" }
+                    },
+                );
+                controls.push(html! {
+                    details class="filters" {
+                        summary { "rename" }
+                        (rename)
+                    }
+                });
                 let query = self.query(&["text", "label", "by", "from", "mentions", "before"]);
                 let data = s
                     .get(&format!("/threads?channel={}&{query}", enc(channel)))
                     .await?;
-                content += &self.older(&data);
+                let older = self.older(&data);
+                let mut any = !field(&data, "older").is_empty();
+                content.push(older);
                 for row in list(&data, "threads").iter().rev() {
-                    content += &self.message(&row["message"], row["replies"].as_u64(), false);
+                    any = true;
+                    content.push(self.message(&row["message"], row["replies"].as_u64(), false));
                     if row["last"].is_object() {
-                        content += &format!(
-                            r#"<div class="preview">{}</div>"#,
-                            self.message(&row["last"], None, false)
-                        )
+                        content.push(html! {
+                            div class="preview" { (self.message(&row["last"], None, false)) }
+                        })
                     }
                 }
-                if content.is_empty() {
-                    content += r#"<div class="empty">No matching threads.</div>"#
+                if !any {
+                    content.push(html! { div class="empty" { "No matching threads." } });
                 }
                 compose = self.compose(channel, "");
                 format!("#{channel}")
             }
             path if path.starts_with("/settings") => {
                 let name = path.split('/').nth(2).unwrap_or("access");
-                content = self.settings(name).await?;
+                content = vec![self.settings(name).await?];
                 format!("settings / {name}")
             }
             _ => {
-                content += r#"<div class="empty">Nothing here. <a href="/activity">view activity ↗</a></div>"#;
+                content.push(html! {
+                    div class="empty" {
+                        "Nothing here. "
+                        a href=(self.url("/activity")) { "view activity ↗" }
+                    }
+                });
                 "board".into()
             }
         };
-        let header = top(&title, sub, &controls);
-        Ok(format!(
-            r#"<main>{header}<div class="scroll feed">{content}</div>{compose}</main>"#
-        ))
+        let header = top(&title, sub, join(controls));
+        Ok(html! {
+            main {
+                (header)
+                div class="scroll feed" {
+                    @for part in content {
+                        (part)
+                    }
+                }
+                (compose)
+            }
+        })
     }
 
-    fn older(&self, data: &Value) -> String {
+    fn older(&self, data: &Value) -> Html {
         let before = field(data, "older");
         if before.is_empty() {
-            String::new()
+            Html::default()
         } else {
-            format!(
-                r#"<a class="older" href="{}">older</a>"#,
-                self.here(&[("before", before)])
-            )
+            let href = self.url(&self.here(&[("before", before)]));
+            html! {
+                a class="older" href=(href) { "older" }
+            }
         }
     }
-    fn feed(&self, rows: &[&Value]) -> String {
+    fn feed(&self, rows: &[&Value]) -> Html {
         if rows.is_empty() {
-            return r#"<div class="empty">No messages yet.</div>"#.to_string();
+            return html! { div class="empty" { "No messages yet." } };
         }
         let mut day = "";
-        let mut html = String::new();
+        let mut parts = Vec::new();
         for m in rows {
             let date = field(m, "createdAt").get(..10).unwrap_or("");
             if date != day {
-                html += &line(date);
+                parts.push(line(date));
                 day = date
             }
-            html += &self.message(m, None, false)
+            parts.push(self.message(m, None, false))
         }
-        html
+        join(parts)
     }
 
-    async fn thread(&self) -> Result<String> {
+    async fn thread(&self) -> Result<Html> {
         let id = self.q("thread");
         if id.is_empty() {
-            return Ok(String::new());
+            return Ok(Html::default());
         }
         let query = self.query(&["after"]);
         let data = self
@@ -346,63 +464,70 @@ impl Page<'_> {
             .await?;
         let root = &data["message"];
         let id = field(root, "id");
-        let controls = format!(
-            r#"{}<a href="{}" aria-label="Close thread">×</a>"#,
-            self.follow("thread", id),
-            self.here(&[("thread", ""), ("message", ""), ("after", "")])
-        );
+        let controls = html! {
+            (self.follow("thread", id))
+            a href=(self.url(&self.here(&[("thread", ""), ("message", ""), ("after", "")]))) aria-label="Close thread" { "×" }
+        };
         let header = top(
             "thread",
             &format!("in #{}", field(root, "channel")),
-            &controls,
+            controls,
         );
-        let mut result = format!(
-            r#"<aside>{header}<div class="scroll feed">{}"#,
-            self.message(root, None, true)
-        );
+        let mut parts = vec![self.message(root, None, true)];
         let replies = list(&data, "replies");
         if !replies.is_empty() {
-            result += &line(&format!("{} replies", replies.len()))
+            parts.push(line(&format!("{} replies", replies.len())))
         }
         for m in replies {
-            result += &self.message(m, None, true)
+            parts.push(self.message(m, None, true))
         }
         if replies.len() == 500 {
-            write!(
-                result,
-                r#"<a href="{}">read replies from the start</a> · <a href="{}">next</a>"#,
-                self.here(&[("after", id)]),
-                self.here(&[("after", field(&replies[499], "id"))])
-            )
-            .unwrap()
+            let start = self.url(&self.here(&[("after", id)]));
+            let next = self.url(&self.here(&[("after", field(&replies[499], "id"))]));
+            parts.push(html! {
+                a href=(start) { "read replies from the start" }
+                " · "
+                a href=(next) { "next" }
+            })
         }
         for schedule in list(&data, "schedules") {
-            result += &self.schedule(schedule)
+            parts.push(self.schedule(schedule))
         }
-        result += "</div>";
-        result += &self.compose("", id);
-        Ok(result + "</aside>")
+        let compose = self.compose("", id);
+        Ok(html! {
+            aside {
+                (header)
+                div class="scroll feed" {
+                    @for part in parts {
+                        (part)
+                    }
+                }
+                (compose)
+            }
+        })
     }
 
-    fn schedule(&self, item: &Value) -> String {
-        let mut html = format!(
-            r#"<div class="item"><b>#{}</b> · {} · {}<p>{}</p>"#,
-            text(item, "channel"),
-            text(item, "state"),
-            text(item, "next"),
-            text(item, "text")
-        );
-        if item["state"] == "pending" {
-            html += &self.form(
+    fn schedule(&self, item: &Value) -> Html {
+        let cancel = (item["state"] == "pending").then(|| {
+            self.form(
                 &[("id", field(item, "id"))],
-                &button("unschedule", "cancel schedule"),
+                html! { (button("unschedule", "cancel schedule")) },
             )
+        });
+        html! {
+            div class="item" {
+                b { "#" (text(item, "channel")) }
+                " · " (text(item, "state")) " · " (text(item, "next"))
+                p { (text(item, "text")) }
+                @if let Some(cancel) = cancel {
+                    (cancel)
+                }
+            }
         }
-        html + "</div>"
     }
 
-    async fn settings(&self, name: &str) -> Result<String> {
-        let mut html = String::from(r#"<div class="tabs">"#);
+    async fn settings(&self, name: &str) -> Result<Html> {
+        let mut tabs = Vec::new();
         for path in [
             "access",
             "schemas",
@@ -412,13 +537,17 @@ impl Page<'_> {
             "actors",
         ] {
             let active = if name == path { "current" } else { "" };
-            write!(
-                html,
-                r#"<a class="{active}" href="/settings/{path}">{path}</a>"#
-            )
-            .unwrap();
+            tabs.push(html! {
+                a class=(active) href=(self.url(&format!("/settings/{path}"))) { (path) }
+            });
         }
-        html += "</div>";
+        let tabs = html! {
+            div class="tabs" {
+                @for tab in tabs {
+                    (tab)
+                }
+            }
+        };
         let endpoint = match name {
             "access" => "/grants",
             "sync" => "/syncs",
@@ -431,59 +560,114 @@ impl Page<'_> {
         let data = match self.session.get(endpoint).await {
             Ok(data) => data,
             Err(e) => {
-                return Ok(html + &format!(r#"<div class="notice">{}</div>"#, esc(&e.message)));
+                return Ok(html! {
+                    (tabs)
+                    div class="notice" { (&e.message) }
+                });
             }
         };
+        let mut parts = Vec::new();
         match name {
             "schedules" => {
                 if list(&data, "schedules").is_empty() {
-                    html += r#"<div class="empty">No scheduled messages.</div>"#
+                    parts.push(html! { div class="empty" { "No scheduled messages." } });
                 }
                 for item in list(&data, "schedules") {
-                    html += &self.schedule(item)
+                    parts.push(self.schedule(item))
                 }
             }
             "schemas" => {
-                html += r#"<details class="item"><summary>＋ register a schema</summary>"#;
-                html+=&self.form(&[],r#"<input name="name" placeholder="name" required><input name="version" type="number" min="1" value="1" required>
-<input name="description" placeholder="description"><textarea name="schema" rows="5" aria-label="JSON schema" required>{"type":"object","properties":{}}</textarea><button name="action" value="schema">register</button>"#);
-                html += "</details>";
+                const EXAMPLE: Html =
+                    Html::from_already_escaped_const(r#"{"type":"object","properties":{}}"#);
+                let register = self.form(
+                    &[],
+                    html! {
+                        input name="name" placeholder="name" required;
+                        input name="version" type="number" min="1" value="1" required;
+                        input name="description" placeholder="description";
+                        textarea name="schema" rows="5" aria-label="JSON schema" required { (EXAMPLE) }
+                        button name="action" value="schema" { "register" }
+                    },
+                );
+                parts.push(html! {
+                    details class="item" {
+                        summary { "＋ register a schema" }
+                        (register)
+                    }
+                });
                 for schema in list(&data, "schemas") {
-                    write!(
-                        html,
-                        r#"<details class="item"><summary>{} · v{} · {}</summary>{}</details>"#,
-                        text(schema, "name"),
-                        schema["version"].as_u64().unwrap_or_default(),
-                        text(schema, "description"),
-                        raw(schema)
-                    )
-                    .unwrap()
+                    parts.push(html! {
+                        details class="item" {
+                            summary {
+                                (text(schema, "name"))
+                                " · v"
+                                (schema["version"].as_u64().unwrap_or_default())
+                                " · "
+                                (text(schema, "description"))
+                            }
+                            (raw(schema))
+                        }
+                    })
                 }
             }
             "access" => {
-                html += r#"<details class="item"><summary>＋ new grant</summary>"#;
-                html+=&self.form(&[],r#"<textarea name="grant" rows="5" aria-label="Grant" required>{"principals":[{"kind":"everyone"}],"can":{"dev":["read"]}}</textarea><button name="action" value="grant">create</button>"#);
-                html += "</details>";
+                const EXAMPLE: Html = Html::from_already_escaped_const(
+                    r#"{"principals":[{"kind":"everyone"}],"can":{"dev":["read"]}}"#,
+                );
+                let create = self.form(
+                    &[],
+                    html! {
+                        textarea name="grant" rows="5" aria-label="Grant" required { (EXAMPLE) }
+                        button name="action" value="grant" { "create" }
+                    },
+                );
+                parts.push(html! {
+                    details class="item" {
+                        summary { "＋ new grant" }
+                        (create)
+                    }
+                });
                 for grant in list(&data, "grants") {
-                    write!(
-                        html,
-                        r#"<details class="item"><summary>grant {}</summary>{}"#,
-                        text(grant, "id"),
-                        raw(grant)
-                    )
-                    .unwrap();
-                    html+=&self.form(&[("id",field(grant,"id"))],r#"<textarea name="grant" rows="3" aria-label="Update grant" placeholder="add, remove or can as JSON"></textarea>
-<label><input type="checkbox" name="lockMeOut">allow lockout</label><button name="action" value="update">update</button><button name="action" value="revoke">revoke</button>"#);
-                    html += "</details>"
+                    let update = self.form(
+                        &[("id", field(grant, "id"))],
+                        html! {
+                            textarea name="grant" rows="3" aria-label="Update grant" placeholder="add, remove or can as JSON" {}
+                            label {
+                                input type="checkbox" name="lockMeOut";
+                                "allow lockout"
+                            }
+                            button name="action" value="update" { "update" }
+                            button name="action" value="revoke" { "revoke" }
+                        },
+                    );
+                    parts.push(html! {
+                        details class="item" {
+                            summary { "grant " (text(grant, "id")) }
+                            (raw(grant))
+                            (update)
+                        }
+                    })
                 }
             }
             "actors" => {
                 for actor in list(&data, "actors") {
-                    write!(html,r#"<div class="item"><a href="/activity?by={}">@{}</a> · <code>{}</code></div>"#,enc(field(actor,"id")),text(actor,"handle"),text(actor,"id")).unwrap()
+                    let href = self.url(&format!("/activity?by={}", enc(field(actor, "id"))));
+                    parts.push(html! {
+                        div class="item" {
+                            a href=(href) { "@" (text(actor, "handle")) }
+                            " · "
+                            code { (text(actor, "id")) }
+                        }
+                    })
                 }
             }
-            _ => html += &raw(&data),
+            _ => parts.push(raw(&data)),
         }
-        Ok(html)
+        Ok(html! {
+            (tabs)
+            @for part in parts {
+                (part)
+            }
+        })
     }
 }
