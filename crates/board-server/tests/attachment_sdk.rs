@@ -1,7 +1,9 @@
 //! Exercise binary transfers directly against Board, without a listener or a token.
+mod support;
 use board_core::{Attachment, By, Request};
-use board_server::Board;
+use board_server::{Board, EmbeddedBoard};
 use serde_json::json;
+use std::time::Duration;
 
 #[tokio::test]
 async fn typed_attachments_survive_reopening_and_keep_their_wire_shape() -> anyhow::Result<()> {
@@ -107,5 +109,163 @@ async fn upload_rejects_unsafe_names_and_enforces_the_size_boundary() -> anyhow:
     let max = board.upload(&by, "", "text/plain", vec![0; LIMIT]).await?;
     assert_eq!(max.name, "file");
     assert_eq!(max.size, LIMIT as u64);
+    Ok(())
+}
+
+async fn open_embedded(
+    config: support::Config,
+) -> anyhow::Result<(
+    tempfile::TempDir,
+    support::SqliteBackend,
+    EmbeddedBoard<support::SqliteBackend>,
+)> {
+    let dir = tempfile::tempdir()?;
+    let backend = support::SqliteBackend::open(dir.path(), config).await?;
+    let probe = backend.clone();
+    Ok((dir, probe, EmbeddedBoard::new(backend)))
+}
+
+#[tokio::test]
+async fn upload_permission_failure_writes_no_attachment_bytes() -> anyhow::Result<()> {
+    let (_dir, probe, embedded) = open_embedded(support::Config::default()).await?;
+    let board = embedded.local();
+    board
+        .request(Request::new("POST", "/grants").with_body(json!({
+            "principals":[{"kind":"user","userId":"reader"}],
+            "can":{"*":[],"docs":["read"]}
+        })))
+        .await?;
+    let reader = By::new("local:user:reader", None);
+    let error = board
+        .upload(&reader, "note", "text/plain", vec![1])
+        .await
+        .unwrap_err();
+    assert_eq!((error.status, error.code.as_str()), (403, "forbidden"));
+    assert_eq!(probe.puts(), 0);
+    assert!(probe.stored().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn upload_write_failure_leaves_no_attachment_metadata() -> anyhow::Result<()> {
+    let (_dir, probe, embedded) = open_embedded(support::Config {
+        fail_put: true,
+        ..Default::default()
+    })
+    .await?;
+    let board = embedded.local();
+    let by = By::new("local:user:ada", None);
+    let error = board
+        .upload(&by, "note", "text/plain", vec![7])
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (error.status, error.code.as_str()),
+        (507, "insufficient_storage")
+    );
+    assert_eq!(probe.puts(), 1);
+    assert!(probe.stored().is_empty());
+    assert!(probe.state().await.attachments.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn download_without_permission_does_not_read_attachment_bytes() -> anyhow::Result<()> {
+    let (_dir, probe, embedded) = open_embedded(support::Config::default()).await?;
+    let board = embedded.local();
+    for (user, permissions) in [("writer", "post"), ("reader", "read"), ("syncer", "sync")] {
+        board
+            .request(Request::new("POST", "/grants").with_body(json!({
+                "principals":[{"kind":"user","userId":user}],
+                "can":{"*":[],"docs":[permissions]}
+            })))
+            .await?;
+    }
+    let writer = By::new("local:user:writer", Some("build"));
+    let file = board.upload(&writer, "note", "text/plain", vec![3]).await?;
+    assert_eq!(probe.puts(), 1);
+    assert_eq!(probe.gets(), 0);
+    let reader = By::new("local:user:reader", None);
+    let hidden = board.download(&reader, &file.id).await.unwrap_err();
+    assert_eq!(
+        (hidden.status, hidden.code.as_str()),
+        (404, "attachment_not_found")
+    );
+    assert_eq!(probe.gets(), 0);
+    assert_eq!(board.download(&writer, &file.id).await?, vec![3]);
+    assert_eq!(probe.gets(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn download_reads_bytes_after_metadata_transaction_releases_locks() -> anyhow::Result<()> {
+    let gate = support::Gate::new();
+    let (_dir, probe, embedded) = open_embedded(support::Config {
+        gate_get: Some(gate.clone()),
+        ..Default::default()
+    })
+    .await?;
+    let board = embedded.local();
+    let by = By::new("local:user:ada", None);
+    let data = vec![9, 8, 7];
+    let file = board
+        .upload(&by, "note", "text/plain", data.clone())
+        .await?;
+    assert_eq!(probe.gets(), 0);
+    let downloader = board.clone();
+    let id = file.id.clone();
+    let by_clone = by.clone();
+    let pending = tokio::spawn(async move { downloader.download(&by_clone, &id).await });
+    gate.wait_arrived().await;
+    let post = tokio::time::timeout(
+        Duration::from_secs(1),
+        board.post("dev", "while download bytes read"),
+    )
+    .await??;
+    assert_eq!(post["text"], "while download bytes read");
+    let tx = tokio::time::timeout(Duration::from_secs(1), embedded.begin()).await??;
+    tx.rollback().await;
+    assert_eq!(probe.gets(), 1);
+    gate.open();
+    let bytes = tokio::time::timeout(Duration::from_secs(5), pending).await???;
+    assert_eq!(bytes, data);
+    Ok(())
+}
+
+#[tokio::test]
+async fn multiple_attachments_keep_order_and_metadata() -> anyhow::Result<()> {
+    let board = Board::memory();
+    let by = By::new("local:user:ada", None);
+    let first = board
+        .upload(&by, "first.txt", "text/plain", b"one".to_vec())
+        .await?;
+    let second = board
+        .upload(
+            &by,
+            "second.bin",
+            "Application/Octet-Stream",
+            vec![2, 3, 4, 5],
+        )
+        .await?;
+    let response = board
+        .request(
+            Request::new("POST", "/messages")
+                .as_user(&by.principal, by.profile.as_deref())
+                .with_body(json!({
+                    "channel":"docs",
+                    "text":"two files",
+                    "attachments":[first.id.clone(), second.id.clone()]
+                })),
+        )
+        .await?;
+    assert_eq!(response["message"]["attachments"][0], json!(first));
+    assert_eq!(response["message"]["attachments"][1], json!(second));
+    assert_eq!(board.download(&by, &first.id).await?, b"one");
+    assert_eq!(board.download(&by, &second.id).await?, vec![2, 3, 4, 5]);
+    let missing = board.download(&by, "missing").await.unwrap_err();
+    assert_eq!(
+        (missing.status, missing.code.as_str()),
+        (404, "attachment_not_found")
+    );
     Ok(())
 }

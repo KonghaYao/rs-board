@@ -6,9 +6,7 @@ from urllib.parse import urlsplit
 
 from playwright.sync_api import expect, sync_playwright
 
-from browser import check
-from dogfood import Session
-from harness import scratch, server
+from harness import Session, require, scratch, server
 
 
 PROJECT = '移动端结账改版'
@@ -34,7 +32,7 @@ def exercise(browser, binary, home, screenshots):
         page.mouse.move(0, 0)
         page.evaluate('document.fonts.ready')
         for panel in page.locator('.feed:visible').all():
-            check(panel.evaluate('el => el.scrollWidth <= el.clientWidth'), name + ' overflow')
+            require(panel.evaluate('el => el.scrollWidth <= el.clientWidth'), name + ' overflow')
         if screenshots:
             page.screenshot(path=screenshots / (name + '.png'))
 
@@ -50,8 +48,8 @@ def exercise(browser, binary, home, screenshots):
     def download():
         with page.expect_download() as event:
             click('↓ 回归报告 · 2 项通过')
-        check(event.value.suggested_filename == FILE, 'lost the original filename')
-        check(Path(event.value.path()).read_bytes() == DATA, 'download content changed')
+        require(event.value.suggested_filename == FILE, 'lost the original filename')
+        require(Path(event.value.path()).read_bytes() == DATA, 'download content changed')
 
     with server(binary, home, inspect=True) as url:
         session.url = url
@@ -87,8 +85,8 @@ def exercise(browser, binary, home, screenshots):
         dest = session.api('projects', 'create', HANDOFF, '--description',
                            '汇总本次上线的验收材料，供发布负责人核对。')['project']['id']
         project = show(pid)
-        check(project['pinned'] and len(project['resources']) == 3, 'project setup')
-        check(project['resources'][2]['value'] == 'https://example.org/checkout', 'wrong link')
+        require(project['pinned'] and len(project['resources']) == 3, 'project setup')
+        require(project['resources'][2]['value'] == 'https://example.org/checkout', 'wrong link')
         print('passed web creation, pin, checklist, rule and CLI link')
 
         page.locator('nav a[href="/activity"]').click()
@@ -103,7 +101,7 @@ def exercise(browser, binary, home, screenshots):
         capture('02-attach')
         main.locator('.project-entry').filter(has_text=PROJECT).get_by_text('add thread').click()
         expect(main).to_contain_text(ISSUE)
-        check(show(pid)['resources'][-1]['value'] == root, 'wrong root')
+        require(show(pid)['resources'][-1]['value'] == root, 'wrong root')
         review = session.api('tasks', 'create', 'checkout', REVIEW, '--needs', root,
                              '--for', 'qa')['task']['id']
         session.run('projects', 'add', pid, '回归验收', '--thread', review)
@@ -124,12 +122,12 @@ def exercise(browser, binary, home, screenshots):
         task.locator('input[name=result]').fill(result)
         task.locator('button[value=task-complete]').click()
         expect(task).to_contain_text(result)
-        check(session.message(review)['task']['state'] == 'ready', 'QA still waiting')
+        require(session.message(review)['task']['state'] == 'ready', 'QA still waiting')
         reply = '修复已提交。请在弱网和断网两种环境下复测，核对订单号。'
         aside.locator('.composer textarea').fill(reply)
         aside.locator('.send').click()
         expect(aside).to_contain_text(reply)
-        check(session.api('read', root)['replies'][0]['by']['profile'] == 'dev', 'wrong profile')
+        require(session.api('read', root)['replies'][0]['by']['profile'] == 'dev', 'wrong profile')
         session.run('tasks', 'claim', review, profile='qa')
         verdict = '两项通过，未发现重复订单。'
         session.run('tasks', 'complete', review, verdict, profile='qa')
@@ -166,7 +164,7 @@ def exercise(browser, binary, home, screenshots):
         expect(task).to_contain_text('needs #' + root)
         page.get_by_label('Close thread').click()
         before = show(pid)['resources']
-        check([r['kind'] for r in before] == ['note', 'rule', 'link', 'thread', 'thread', 'attachment'],
+        require([r['kind'] for r in before] == ['note', 'rule', 'link', 'thread', 'thread', 'attachment'],
               'resource order changed')
         print('passed attachment round trip and both task results in the project')
 
@@ -179,8 +177,8 @@ def exercise(browser, binary, home, screenshots):
         click('move resource')
         expect(main.locator('h1')).to_have_text(HANDOFF)
         expect(main).to_contain_text('Resources · 1')
-        check(show(pid)['resources'] == before[:-1], 'other resources affected')
-        check(show(dest)['resources'] == before[-1:], 'reference changed')
+        require(show(pid)['resources'] == before[:-1], 'other resources affected')
+        require(show(dest)['resources'] == before[-1:], 'reference changed')
         click('← all projects')
         main.locator('.project-entry a').filter(has_text=PROJECT).click()
         click('archive project')
@@ -215,14 +213,14 @@ def exercise(browser, binary, home, screenshots):
         click('restore project')
         expect(main).to_contain_text('Resources · 5')
         restored = show(pid)
-        check(not restored['archived'] and restored['resources'] == before[:-1], 'restore failed')
-        check(show(dest)['resources'] == before[-1:], 'report missing after restart')
+        require(not restored['archived'] and restored['resources'] == before[:-1], 'restore failed')
+        require(show(dest)['resources'] == before[-1:], 'report missing after restart')
         for mid, expected in [(root, result), (review, verdict)]:
             state = session.message(mid)['task']
-            check(state['state'] == 'completed' and state['result'] == expected, 'lost task result')
-        check(len(session.api('read', root)['replies']) == 2, 'lost replies')
+            require(state['state'] == 'completed' and state['result'] == expected, 'lost task result')
+        require(len(session.api('read', root)['replies']) == 2, 'lost replies')
         print('passed SQLite restart, mobile search, download, restore and CLI readback')
-    check(not errors, 'page errors: ' + '; '.join(errors))
+    require(not errors, 'page errors: ' + '; '.join(errors))
     page.close()
 
 

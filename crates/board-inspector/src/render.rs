@@ -1,57 +1,53 @@
 use super::*;
-use axum::{http::Uri, response::Html};
-use std::fmt::Write;
+use axum::http::Uri;
+use maud::{Html, html};
 
 const POLICY: &str = "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' https: data:; script-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
+const STYLE: Html = Html::from_already_escaped_const(include_str!("style.css"));
+const DOCTYPE: Html = Html::from_already_escaped_const("<!doctype html>");
 
-fn meta_attribute(value: &str) -> String {
-    let mut out = String::new();
-    for c in value.chars() {
-        if matches!(c, '&' | '<' | '>' | '"' | '\'') {
-            write!(out, "&#{};", c as u32).unwrap()
-        } else {
-            out.push(c)
+pub(super) fn join(parts: Vec<Html>) -> Html {
+    html! {
+        @for part in parts {
+            (part)
         }
     }
-    out
 }
 
-pub(super) fn esc(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&#39;")
+pub(super) fn url(base: &str, path: &str) -> String {
+    if path.starts_with('/') {
+        format!("{base}{path}")
+    } else {
+        path.to_owned()
+    }
 }
-pub(super) fn text(v: &Value, k: &str) -> String {
-    esc(field(v, k))
+
+pub(super) fn text<'a>(v: &'a Value, k: &str) -> &'a str {
+    field(v, k)
 }
-pub(super) fn raw(v: &Value) -> String {
-    format!(
-        "<pre>{}</pre>",
-        esc(&serde_json::to_string_pretty(v).unwrap())
-    )
+pub(super) fn raw(v: &Value) -> Html {
+    html! {
+        pre { (serde_json::to_string_pretty(v).unwrap()) }
+    }
 }
-pub(super) fn hidden(k: &str, v: &str) -> String {
-    format!(
-        r#"<input type="hidden" name="{}" value="{}">"#,
-        esc(k),
-        esc(v)
-    )
+pub(super) fn hidden(k: &str, v: &str) -> Html {
+    html! {
+        input type="hidden" name=(k) value=(v);
+    }
 }
-pub(super) fn button(k: &str, title: &str) -> String {
-    format!(
-        r#"<button name="action" value="{}">{}</button>"#,
-        esc(k),
-        esc(title)
-    )
+pub(super) fn button(k: &str, title: &str) -> Html {
+    html! {
+        button name="action" value=(k) { (title) }
+    }
 }
-pub(super) fn line(name: &str) -> String {
-    format!(r#"<div class="line">{}</div>"#, esc(name))
+pub(super) fn line(name: &str) -> Html {
+    html! {
+        div class="line" { (name) }
+    }
 }
-pub(super) fn age(timestamp: &str) -> String {
+pub(super) fn age(timestamp: &str) -> Html {
     let Ok(t) = chrono::DateTime::parse_from_rfc3339(timestamp) else {
-        return esc(timestamp);
+        return html! { (timestamp) };
     };
     let elapsed = chrono::Utc::now().signed_duration_since(t).num_seconds();
     let ago = match elapsed {
@@ -61,63 +57,69 @@ pub(super) fn age(timestamp: &str) -> String {
         86400..=604799 => format!("{}d", elapsed / 86400),
         _ => t.format("%Y-%m-%d").to_string(),
     };
-    format!(
-        r#"<time title="{0}" datetime="{0}">{ago}</time>"#,
-        esc(timestamp)
-    )
+    html! {
+        time title=(timestamp) datetime=(timestamp) { (ago) }
+    }
 }
-pub(super) fn shell(s: &Session, me: &Value, body: &str) -> Response {
+pub(super) fn shell(s: &Session, me: &Value, body: Html) -> Response {
     let token = &s.inspector.token;
-    let base = meta_attribute(s.prefix());
-    let actor = meta_attribute(field(me, "actor"));
-    let version = board_core::VERSION;
-    let named = if s.inspector.mount.is_some() {
-        r#"<meta name="inspect-named" content="1">"#
-    } else {
-        ""
-    };
-    let body = body
-        .replace(r#"href="/"#, &format!("href=\"{base}/"))
-        .replace(r#"action="/"#, &format!("action=\"{base}/"));
+    let base = s.prefix();
+    let actor = field(me, "actor");
     let profile = if me["profile"].is_string() && me["avatar"].is_string() {
         json!({"name":me["profile"],"avatar":me["avatar"]})
     } else {
         me["profile"].clone()
     };
-    let html = format!(
-        r#"<!doctype html>
-<html lang="en"><head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="color-scheme" content="light dark">
-<meta name="inspect-token" content="{token}">
-<meta name="inspect-actor" content="{actor}">
-<meta name="inspect-profile" content="{}">
-<meta name="inspect-base" content="{base}">
-{named}
-<title>board</title>
-<style>{}</style></head>
-<body><div id="root"></div><div class="shell">{body}</div><script type="module" src="{base}/app.js?v={version}"></script></body></html>"#,
-        meta_attribute(&profile.to_string()),
-        include_str!("style.css")
-    );
-    ([("content-security-policy", POLICY)], Html(html)).into_response()
+    let page = html! {
+        (DOCTYPE)
+        html lang="en" {
+            head {
+                meta charset="utf-8";
+                meta name="viewport" content="width=device-width, initial-scale=1";
+                meta name="color-scheme" content="light dark";
+                meta name="inspect-token" content=(token);
+                meta name="inspect-actor" content=(actor);
+                meta name="inspect-profile" content=(profile.to_string());
+                meta name="inspect-base" content=(base);
+                @if s.inspector.mount.is_some() {
+                    meta name="inspect-named" content="1";
+                }
+                title { "board" }
+                style { (STYLE) }
+            }
+            body {
+                div id="root" {}
+                div class="shell" { (body) }
+                script type="module" src={ (base) "/app.js?v=" (board_core::VERSION) } {}
+            }
+        }
+    };
+    ([("content-security-policy", POLICY)], page).into_response()
 }
 
 pub(super) fn error(e: &Error) -> Response {
     let code = StatusCode::from_u16(e.status).unwrap_or(StatusCode::BAD_GATEWAY);
-    let html = format!(
-        r#"<!doctype html><html lang="en"><head>
-<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>board</title><style>{}</style></head><body><main class="notice"><h1>{} · {}</h1><p>{}</p>
-<p>{}</p><p>Use Back to return to your work.</p><a href="/">Go to inbox</a></main></body></html>"#,
-        include_str!("style.css"),
-        code.as_u16(),
-        esc(&e.code),
-        esc(&e.message),
-        text(&e.details, "hint")
-    );
-    (code, [("content-security-policy", POLICY)], Html(html)).into_response()
+    let page = html! {
+        (DOCTYPE)
+        html lang="en" {
+            head {
+                meta charset="utf-8";
+                meta name="viewport" content="width=device-width, initial-scale=1";
+                title { "board" }
+                style { (STYLE) }
+            }
+            body {
+                main class="notice" {
+                    h1 { (code.as_u16()) " · " (&e.code) }
+                    p { (&e.message) }
+                    p { (text(&e.details, "hint")) }
+                    p { "Use Back to return to your work." }
+                    a href="/" { "Go to inbox" }
+                }
+            }
+        }
+    };
+    (code, [("content-security-policy", POLICY)], page).into_response()
 }
 
 pub(super) struct Page<'a> {
@@ -156,6 +158,9 @@ impl<'a> Page<'a> {
             .map(|(_, v)| v.as_str())
             .unwrap_or("")
     }
+    pub fn url(&self, path: &str) -> String {
+        url(self.session.prefix(), path)
+    }
     pub fn here(&self, replace: &[(&str, &str)]) -> String {
         let mut q = url::form_urlencoded::Serializer::new(String::new());
         for (k, v) in &self.params {
@@ -169,27 +174,31 @@ impl<'a> Page<'a> {
             }
         }
         let query = q.finish();
-        let mut href = esc(self.uri.path());
+        let mut href = self.uri.path().to_owned();
         if !query.is_empty() {
             href.push('?');
-            href.push_str(&esc(&query))
+            href.push_str(&query);
         }
         href
     }
-    pub fn form(&self, inputs: &[(&str, &str)], body: &str) -> String {
-        let mut inner = hidden("token", &self.session.inspector.token);
-        inner.push_str(&hidden("next", &self.uri.to_string()));
-        for (k, v) in inputs {
-            inner.push_str(&hidden(k, v))
+    pub fn form(&self, inputs: &[(&str, &str)], body: Html) -> Html {
+        let enctype = body
+            .clone()
+            .into_string()
+            .contains(r#"type="file""#)
+            .then_some("multipart/form-data");
+        html! {
+            form action=(self.url("/action")) method="post" enctype=[enctype] {
+                (hidden("token", &self.session.inspector.token))
+                (hidden("next", &self.uri.to_string()))
+                @for &(k, v) in inputs {
+                    (hidden(k, v))
+                }
+                (body)
+            }
         }
-        let attr = if body.contains("type=\"file\"") {
-            " enctype=\"multipart/form-data\""
-        } else {
-            ""
-        };
-        format!(r#"<form action="/action" method="post"{attr}>{inner}{body}</form>"#)
     }
-    pub fn follow(&self, k: &str, name: &str) -> String {
+    pub fn follow(&self, k: &str, name: &str) -> Html {
         let op = if list(&self.follows, "follows")
             .iter()
             .any(|f| field(f, k) == name)
@@ -198,16 +207,15 @@ impl<'a> Page<'a> {
         } else {
             "follow"
         };
-        self.form(&[(k, name)], &button(op, op))
+        self.form(&[(k, name)], html! { (button(op, op)) })
     }
-    pub fn compose(&self, channel: &str, re: &str) -> String {
+    pub fn compose(&self, channel: &str, re: &str) -> Html {
         let mut fields = vec![];
-        let mut inner = String::new();
         let reply = !re.is_empty();
         if reply {
             fields.push(("re", re));
         } else if channel.is_empty() {
-            inner.push_str(r##"<input class="channel" name="channel" placeholder="# channel" aria-label="Channel" list="channels" required>"##);
+            // The channel input is part of the body below.
         } else {
             fields.push(("channel", channel));
         }
@@ -216,42 +224,63 @@ impl<'a> Page<'a> {
         } else {
             "start a thread…"
         };
-        write!(inner,r#"<textarea name="text" rows="2" aria-label="Message" placeholder="{placeholder}"></textarea>
-<details><summary title="Attach files">files</summary><input type="file" multiple name="file" aria-label="Attach files"></details>
-<details><summary>labels</summary><input name="labels" placeholder="status=open, team=ops" aria-label="Labels">
-<label><input type="checkbox" name="noSync"> board only</label></details>
-<details><summary>schedule</summary>
-<label>in <input name="in" placeholder="30m"></label><label>or at <input name="at" placeholder="2027-01-01T08:00:00Z"></label>
-<label>every <input name="every" placeholder="1d"></label><label>times <input name="times" type="number" min="1"></label>
-<button name="action" value="schedule">schedule</button></details>"#).unwrap();
-        if !reply {
-            inner.push_str(r#"<details><summary>task</summary><input name="for" placeholder="assignee ID (optional)" aria-label="Assignee">
-<input name="needs" placeholder="needs · IDs separated by commas" aria-label="Dependencies">
-<button name="action" value="task">create task</button></details>"#);
+        let channel_input = (channel.is_empty() && !reply).then(|| {
+            html! {
+                input class="channel" name="channel" placeholder="# channel" aria-label="Channel" list="channels" required;
+            }
+        });
+        let body = html! {
+            @if let Some(input) = channel_input {
+                (input)
+            }
+            textarea name="text" rows="2" aria-label="Message" placeholder=(placeholder) {}
+            details {
+                summary title="Attach files" { "files" }
+                input type="file" multiple name="file" aria-label="Attach files";
+            }
+            details {
+                summary { "labels" }
+                input name="labels" placeholder="status=open, team=ops" aria-label="Labels";
+                label {
+                    input type="checkbox" name="noSync";
+                    " board only"
+                }
+            }
+            details {
+                summary { "schedule" }
+                label { "in " input name="in" placeholder="30m"; }
+                label { "or at " input name="at" placeholder="2027-01-01T08:00:00Z"; }
+                label { "every " input name="every" placeholder="1d"; }
+                label { "times " input name="times" type="number" min="1"; }
+                button name="action" value="schedule" { "schedule" }
+            }
+            @if !reply {
+                details {
+                    summary { "task" }
+                    input name="for" placeholder="assignee ID (optional)" aria-label="Assignee";
+                    input name="needs" placeholder="needs · IDs separated by commas" aria-label="Dependencies";
+                    button name="action" value="task" { "create task" }
+                }
+            }
+            button class="send" name="action" value="post" { "send" }
+        };
+        html! {
+            div class="composer" {
+                (self.form(&fields, body))
+            }
         }
-        inner.push_str(r#"<button class="send" name="action" value="post">send</button>"#);
-        format!(
-            r#"<div class="composer">{}</div>"#,
-            self.form(&fields, &inner)
-        )
     }
 
-    pub fn task_controls(&self, id: &str, t: &Value) -> String {
+    pub fn task_controls(&self, id: &str, t: &Value) -> Html {
         let state = field(t, "state");
-        let mut out = format!(
-            r#"<section class="task"><header><strong>task</strong><span class="tag">{}</span></header>"#,
-            esc(state)
-        );
         let mut dependencies = vec![];
+        let mut details = Vec::new();
         for dep in list(t, "needs").iter().filter_map(Value::as_str) {
             dependencies.push(dep);
-            write!(
-                out,
-                r#"<a href="{}">needs #{}</a>"#,
-                self.here(&[("thread", dep), ("message", "")]),
-                esc(dep)
-            )
-            .unwrap()
+            let href = self.url(&self.here(&[("thread", dep), ("message", "")]));
+            details.push(html! {
+                a href=(href) { "needs #" (dep) }
+            });
         }
         for (k, v) in [
             ("for", &t["for"]),
@@ -262,37 +291,98 @@ impl<'a> Page<'a> {
             ("until", &t["claim"]["until"]),
         ] {
             if let Some(s) = v.as_str() {
-                write!(out, "<p>{k} · {}</p>", esc(s)).unwrap();
+                details.push(html! { p { (k) " · " (s) } });
             }
         }
         let inputs = [("id", id)];
+        let mut actions = Vec::new();
         match state {
-            "ready" => out += &self.form(&inputs, &button("task-claim", "claim")),
+            "ready" => actions.push(self.form(&inputs, html! { (button("task-claim", "claim")) })),
             "claimed" if self.session.claim(id)["token"].is_string() => {
-                out += &self.form(
+                actions.push(self.form(
                     &inputs,
-                    &(button("task-renew", "renew") + &button("task-release", "release")),
-                );
-                out+=&self.form(&inputs,r#"<input name="result" placeholder="result (optional)"><button name="action" value="task-complete">complete</button>"#);
-                out+=&self.form(&inputs,r#"<input name="reason" placeholder="why it failed" required><button name="action" value="task-fail">fail</button>"#);
+                    html! {
+                        (button("task-renew", "renew"))
+                        (button("task-release", "release"))
+                    },
+                ));
+                actions.push(self.form(
+                    &inputs,
+                    html! {
+                        input name="result" placeholder="result (optional)";
+                        button name="action" value="task-complete" { "complete" }
+                    },
+                ));
+                actions.push(self.form(
+                    &inputs,
+                    html! {
+                        input name="reason" placeholder="why it failed" required;
+                        button name="action" value="task-fail" { "fail" }
+                    },
+                ));
             }
-            "blocked" => out += &self.form(&inputs, &button("task-unblock", "unblock")),
-            "failed" => out += &self.form(&inputs, &button("task-reopen", "reopen")),
+            "blocked" => {
+                actions.push(self.form(&inputs, html! { (button("task-unblock", "unblock")) }))
+            }
+            "failed" => {
+                actions.push(self.form(&inputs, html! { (button("task-reopen", "reopen")) }))
+            }
             _ => {}
         }
-        if matches!(state, "ready" | "waiting" | "claimed" | "blocked") {
-            out += r#"<details><summary>manage task</summary>"#;
+        let manage = matches!(state, "ready" | "waiting" | "claimed" | "blocked");
+        let mut manage_parts = Vec::new();
+        if manage {
             if state != "claimed" {
-                out+=&self.form(&inputs,&format!(r#"<input name="for" placeholder="actor ID" value="{}"><button name="action" value="task-assign">assign</button>"#,text(t,"for")));
-                out+=&self.form(&inputs,&format!(r#"<input name="needs" placeholder="IDs separated by commas" value="{}"><button name="action" value="task-needs">update needs</button>"#,esc(&dependencies.join(", "))));
+                manage_parts.push(self.form(
+                    &inputs,
+                    html! {
+                        input name="for" placeholder="actor ID" value=(text(t, "for"));
+                        button name="action" value="task-assign" { "assign" }
+                    },
+                ));
+                let needs = dependencies.join(", ");
+                manage_parts.push(self.form(
+                    &inputs,
+                    html! {
+                        input name="needs" placeholder="IDs separated by commas" value=(needs);
+                        button name="action" value="task-needs" { "update needs" }
+                    },
+                ));
             }
-            out+=&self.form(&inputs,r#"<input name="reason" placeholder="reason" required><button name="action" value="task-block">block</button><button name="action" value="task-cancel">cancel task</button>"#);
-            out += "</details>";
+            manage_parts.push(self.form(
+                &inputs,
+                html! {
+                    input name="reason" placeholder="reason" required;
+                    button name="action" value="task-block" { "block" }
+                    button name="action" value="task-cancel" { "cancel task" }
+                },
+            ));
         }
-        out + "</section>"
+        html! {
+            section class="task" {
+                header {
+                    strong { "task" }
+                    span class="tag" { (state) }
+                }
+                @for part in details {
+                    (part)
+                }
+                @for action in actions {
+                    (action)
+                }
+                @if manage {
+                    details {
+                        summary { "manage task" }
+                        @for part in manage_parts {
+                            (part)
+                        }
+                    }
+                }
+            }
+        }
     }
 
-    pub fn message(&self, m: &Value, replies: Option<u64>, in_thread: bool) -> String {
+    pub fn message(&self, m: &Value, replies: Option<u64>, in_thread: bool) -> Html {
         let id = field(m, "id");
         let channel = field(m, "channel");
         let root = m["re"].as_str().unwrap_or(id);
@@ -303,65 +393,47 @@ impl<'a> Page<'a> {
             .unwrap_or_else(|| field(&m["by"], "actor"));
         let via = field(&author["via"], "name");
         let label = if via.is_empty() {
-            esc(name)
+            name.to_owned()
         } else {
-            format!("{} via {}", esc(name), esc(via))
+            format!("{name} via {via}")
         };
-        let avatar = esc(&name
+        let avatar = name
             .chars()
             .next()
             .unwrap_or('?')
             .to_uppercase()
-            .to_string());
-        let mut href = self.here(&[("thread", root), ("message", id)]);
-        href.push_str("#m-");
-        href.push_str(&enc(id));
+            .to_string();
+        let href = {
+            let mut href = self.here(&[("thread", root), ("message", id)]);
+            href.push_str("#m-");
+            href.push_str(&enc(id));
+            self.url(&href)
+        };
         let mark = if in_thread && self.q("message") == id {
             " focus"
         } else {
             ""
         };
-        let anchor = if in_thread {
-            format!(r#" id="m-{}""#, enc(id))
-        } else {
-            String::new()
-        };
-        let mut row = format!(
-            r#"<article class="row{mark}"{anchor}><span class="avatar">{avatar}</span><div class="message">
-<header><b title="{}">{label}</b>"#,
-            text(author, "handle")
-        );
+        let anchor = in_thread.then(|| format!("m-{}", enc(id)));
+        let mut header_parts = Vec::new();
         if !in_thread {
             let rel = if m["re"].is_null() {
                 "in"
             } else {
                 "replied in"
             };
-            write!(
-                row,
-                r#"<span>{rel}</span><a href="/c/{}">#{}</a>"#,
-                enc(channel),
-                esc(channel)
-            )
-            .unwrap()
+            let channel_href = self.url(&format!("/c/{}", enc(channel)));
+            header_parts.push(html! {
+                span { (rel) }
+                a href=(channel_href) { "#" (channel) }
+            });
         }
-        write!(
-            row,
-            r#"<a href="{href}" title="message #{}">{}</a>"#,
-            esc(id),
-            age(field(m, "createdAt"))
-        )
-        .unwrap();
-        if m["editedAt"].is_string() {
-            row += "<small>edited</small>"
-        }
-        row += "</header>";
         let content = if m["deleted"] == true {
-            "<i>message deleted</i>".to_string()
+            html! { i { "message deleted" } }
         } else {
             self.message_text(field(m, "text"), false)
         };
-        write!(row, r#"<a href="{href}" class="body">{content}</a>"#).unwrap();
+        let mut attachments = Vec::new();
         for file in list(m, "attachments") {
             let name = field(file, "name");
             let size = file["size"].as_u64().unwrap_or(0);
@@ -370,26 +442,25 @@ impl<'a> Page<'a> {
             } else {
                 format!("{} KB", size.div_ceil(1024))
             };
-            row += &self.form(
+            attachments.push(self.form(
                 &[("id", field(file, "id")), ("name", name)],
-                &button("attachment", &format!("↓ {name} · {display}")),
-            );
+                html! { (button("attachment", &format!("↓ {name} · {display}"))) },
+            ));
         }
-        if let Some(labels) = m["labels"].as_object() {
-            for (k, v) in labels {
+        let mut labels = Vec::new();
+        if let Some(values) = m["labels"].as_object() {
+            for (k, v) in values {
                 let value = v.as_str().unwrap_or("");
-                let label = format!("{k}={value}");
-                write!(
-                    row,
-                    r#"<a class="tag" href="/activity?label={}">{}</a>"#,
-                    enc(&label),
-                    esc(&label)
-                )
-                .unwrap()
+                let tag = format!("{k}={value}");
+                let href = self.url(&format!("/activity?label={}", enc(&tag)));
+                labels.push(html! {
+                    a class="tag" href=(href) { (tag) }
+                });
             }
         }
-        if let Some(reactions) = m["reactions"].as_object() {
-            for (emoji, actors) in reactions {
+        let mut reactions = Vec::new();
+        if let Some(values) = m["reactions"].as_object() {
+            for (emoji, actors) in values {
                 let Some(who) = actors.as_array() else {
                     continue;
                 };
@@ -398,54 +469,110 @@ impl<'a> Page<'a> {
                 }
                 let mine = who.iter().any(|v| v == self.actor);
                 let action = if mine { "unreact" } else { "react" };
-                row += &self.form(
+                reactions.push(self.form(
                     &[("id", id), ("emoji", emoji)],
-                    &button(
-                        action,
-                        &format!("{} {}", board_messages::display_emoji(emoji), who.len()),
-                    ),
-                );
+                    html! {
+                        (button(action, &format!("{} {}", board_messages::display_emoji(emoji), who.len())))
+                    },
+                ));
             }
         }
-        if let Some(count) = replies.filter(|n| *n > 0) {
+        let reply_link = replies.filter(|n| *n > 0).map(|count| {
             let word = if count == 1 { "reply" } else { "replies" };
-            write!(
-                row,
-                r#"<a class="replies" href="{href}">{count} {word} ↗</a>"#
-            )
-            .unwrap()
-        }
+            html! {
+                a class="replies" href=(href) { (count) " " (word) " ↗" }
+            }
+        });
+        let mut tools = None;
+        let mut task = None;
         if in_thread && m["deleted"] != true {
-            row += r#"<details class="tools"><summary>actions</summary>"#;
             let input = [("id", id)];
-            row+=&self.form(&input,r#"<input name="emoji" value="👍" aria-label="Reaction" required><button name="action" value="react">react</button>"#);
-            row+=&self.form(&input,r#"<input name="key" placeholder="label" required><input name="value" placeholder="value">
-<button name="action" value="set">set</button><button name="action" value="unset">unset</button>"#);
             let revision = m["revision"].as_u64().unwrap_or(1).to_string();
             let edit = [("id", id), ("revision", revision.as_str())];
-            row+=&self.form(&edit,&format!(r#"<textarea name="text" rows="2" required>{}</textarea><button name="action" value="edit">save edit</button>"#,self.message_text(field(m,"text"),true)));
-            row += &self.form(&input, &button("add", "add to inbox"));
-            row += &self.form(&edit, &button("delete", "delete"));
+            let mut actions = Vec::new();
+            actions.push(self.form(
+                &input,
+                html! {
+                    input name="emoji" value="👍" aria-label="Reaction" required;
+                    button name="action" value="react" { "react" }
+                },
+            ));
+            actions.push(self.form(
+                &input,
+                html! {
+                    input name="key" placeholder="label" required;
+                    input name="value" placeholder="value";
+                    button name="action" value="set" { "set" }
+                    button name="action" value="unset" { "unset" }
+                },
+            ));
+            actions.push(self.form(
+                &edit,
+                html! {
+                    textarea name="text" rows="2" required { (self.message_text(field(m, "text"), true)) }
+                    button name="action" value="edit" { "save edit" }
+                },
+            ));
+            actions.push(self.form(&input, html! { (button("add", "add to inbox")) }));
+            actions.push(self.form(&edit, html! { (button("delete", "delete")) }));
             if id == root {
-                write!(
-                    row,
-                    r#"<a href="/projects?attach={}">add to project</a>"#,
-                    enc(id)
-                )
-                .unwrap();
+                let attach = self.url(&format!("/projects?attach={}", enc(id)));
+                actions.push(html! { a href=(attach) { "add to project" } });
             }
             if id == root && m["task"].is_null() {
-                row += &self.form(&input, &button("make-task", "make task"))
+                actions.push(self.form(&input, html! { (button("make-task", "make task")) }));
             }
-            row += "</details>";
+            tools = Some(html! {
+                details class="tools" {
+                    summary { "actions" }
+                    @for action in actions {
+                        (action)
+                    }
+                }
+            });
             if !m["task"].is_null() {
-                row += &self.task_controls(id, &m["task"])
+                task = Some(self.task_controls(id, &m["task"]));
             }
         }
-        row + "</div></article>"
+        html! {
+            article class={ "row" (mark) } id=[anchor] {
+                span class="avatar" { (avatar) }
+                div class="message" {
+                    header {
+                        b title=(text(author, "handle")) { (label) }
+                        @for part in header_parts {
+                            (part)
+                        }
+                        a href=(href) title={ "message #" (id) } { (age(field(m, "createdAt"))) }
+                        @if m["editedAt"].is_string() {
+                            small { "edited" }
+                        }
+                    }
+                    a href=(href) class="body" { (content) }
+                    @for form in attachments {
+                        (form)
+                    }
+                    @for tag in labels {
+                        (tag)
+                    }
+                    @for reaction in reactions {
+                        (reaction)
+                    }
+                    @if let Some(link) = reply_link {
+                        (link)
+                    }
+                    @if let Some(tools) = tools {
+                        (tools)
+                    }
+                    @if let Some(task) = task {
+                        (task)
+                    }
+                }
+            }
+        }
     }
 
-    fn message_text(&self, source: &str, editing: bool) -> String {
+    fn message_text(&self, source: &str, editing: bool) -> Html {
         let mut text = String::with_capacity(source.len());
         let mut at = 0;
         for token in board_access::mentions::tokens(source) {
@@ -459,13 +586,17 @@ impl<'a> Page<'a> {
             }
         }
         text.push_str(&source[at..]);
-        if editing { esc(&text) } else { markup(&text) }
+        if editing {
+            html! { (text) }
+        } else {
+            markup(&text)
+        }
     }
 }
 
 // Only produce HTML from known delimiters. Board content is always text.
-pub(super) fn markup(input: &str) -> String {
-    let mut out = String::new();
+pub(super) fn markup(input: &str) -> Html {
+    let mut parts = Vec::new();
     let mut rest = input;
     let pairs = [
         ("\x60\x60\x60", "pre"),
@@ -476,20 +607,26 @@ pub(super) fn markup(input: &str) -> String {
     while !rest.is_empty() {
         let Some((start, delim, tag)) = pairs
             .iter()
-            .filter_map(|(d, t)| rest.find(d).map(|i| (i, *d, t)))
+            .filter_map(|(d, t)| rest.find(d).map(|i| (i, *d, *t)))
             .min_by_key(|v| v.0)
         else {
-            out += &esc(rest);
+            parts.push(html! { (rest) });
             break;
         };
-        out += &esc(&rest[..start]);
+        parts.push(html! { (&rest[..start]) });
         rest = &rest[start + delim.len()..];
         if let Some(end) = rest.find(delim) {
-            write!(out, "<{tag}>{}</{tag}>", esc(&rest[..end])).unwrap();
+            let inner = &rest[..end];
+            parts.push(match tag {
+                "pre" => html! { pre { (inner) } },
+                "code" => html! { code { (inner) } },
+                "strong" => html! { strong { (inner) } },
+                _ => html! { s { (inner) } },
+            });
             rest = &rest[end + delim.len()..];
         } else {
-            out += delim
+            parts.push(html! { (delim) });
         }
     }
-    out
+    join(parts)
 }

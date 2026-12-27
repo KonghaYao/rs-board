@@ -118,4 +118,4 @@ python3 -m playwright install chromium
 python3 acceptance/projects_workflow.py target/release/vb --screenshots target/projects-workflow
 ```
 
-脚本成功时打印六组 `passed` 并写出七张 PNG。只需验证行为时可省略 `--screenshots target/projects-workflow`。更多场景见[浏览器验收说明](../acceptance/README.md#projects-浏览器验收)。
+脚本成功时打印六组 `passed` 并写出七张 PNG。只需验证行为时可省略 `--screenshots target/projects-workflow`。更多场景见[浏览器验收说明](../acceptance/README.md)。

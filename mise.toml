@@ -13,9 +13,28 @@ run = "cargo clippy --locked --workspace --all-targets --all-features -- -D warn
 description = "Run unit, integration and documentation tests"
 run = "cargo test --locked --workspace --all-features"
 
-[tasks.consumer]
-description = "Run a standalone Cargo app outside the workspace"
-run = "python scripts/check_consumer.py"
+[tasks.check-features]
+description = "Check the workspace feature matrix"
+run = [
+  "cargo check --locked -p rs-board --no-default-features",
+  "cargo check --locked -p rs-board",
+  "cargo check --locked -p rs-board --features local",
+  "cargo check --locked -p rs-board --features postgres",
+  "cargo check --locked -p rs-board --features inspector",
+  "cargo check --locked -p board-store --no-default-features",
+  "cargo test --locked -p board-store --no-default-features",
+  "cargo check --locked -p board-store --features postgres",
+  "cargo test --locked -p board-store --features postgres",
+  "cargo check --locked -p board-cli --lib --no-default-features",
+  "cargo test --locked -p board-server --no-default-features --test embedding",
+]
+
+[tasks.test-postgres]
+description = "Run PostgreSQL integration tests; set BOARD_TEST_POSTGRES_URL first (skipped when unset)"
+run = [
+  "cargo test --locked -p board-store --features postgres",
+  "cargo test --locked -p board-server --all-features",
+]
 
 [tasks.ci]
 description = "Run the native CI suite"
@@ -23,11 +42,7 @@ run = [
   { task = "fmt" },
   { task = "lint" },
   { task = "test" },
-  "cargo check --locked -p rs-board --no-default-features",
-  "cargo check --locked -p rs-board",
-  "cargo check --locked -p rs-board --features local",
-  "cargo check --locked -p board-cli --lib --no-default-features",
-  "cargo test --locked -p board-server --no-default-features --test embedding",
+  { task = "check-features" },
 ]
 
 [tasks.build]
@@ -38,15 +53,3 @@ run = "cargo build --locked --release --bin vb"
 description = "Build and smoke-test VB_TARGET, then zip the executable and notices"
 run = "python scripts/package_release.py"
 
-[tasks.dogfood]
-description = "Use the native CLI as both client and server"
-depends = ["build"]
-run = "python acceptance/native.py"
-
-[tasks.notes-dogfood]
-description = "Run the SQLite SDK tests and three native Notes clients against syncd"
-run = [
-  "cargo test --locked -p sqlite-sync",
-  "cargo build --locked -p sqlite-sync --bins",
-  "python acceptance/sqlite_notes.py",
-]

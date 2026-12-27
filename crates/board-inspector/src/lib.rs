@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
     sync::{Arc, Mutex},
+    time::Duration,
 };
 use subtle::ConstantTimeEq;
 
@@ -165,6 +166,8 @@ fn build(
         mount,
         app_profile: profile.unwrap_or_default(),
         client: Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(60))
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .unwrap(),
@@ -189,11 +192,11 @@ fn list<'a>(v: &'a Value, k: &str) -> &'a [Value] {
 fn header_value<'a>(h: &'a HeaderMap, k: &str) -> &'a str {
     h.get(k).and_then(|v| v.to_str().ok()).unwrap_or("")
 }
-fn cookie<'a>(headers: &'a HeaderMap, k: &str) -> Option<&'a str> {
-    header_value(headers, "cookie")
-        .split(';')
-        .filter_map(|s| s.trim().split_once('='))
-        .find_map(|(n, v)| (k == n).then_some(v))
+fn cookie(headers: &HeaderMap, k: &str) -> Option<String> {
+    cookie::Cookie::split_parse(header_value(headers, "cookie"))
+        .filter_map(|c| c.ok())
+        .find(|c| c.name() == k)
+        .map(|c| c.value().to_owned())
 }
 fn local(host: &str, port: Option<&Port>) -> bool {
     host.parse::<axum::http::uri::Authority>().is_ok_and(|a| {
@@ -519,7 +522,10 @@ async fn dispatch_request(inspector: Arc<Inspector>, req: Request) -> Response {
         visitor: visitor.to_owned(),
         visitor_host: host.clone(),
         profile,
-        id: session_cookie.map(str::to_owned).unwrap_or_else(secret),
+        id: session_cookie
+            .as_deref()
+            .map(str::to_owned)
+            .unwrap_or_else(secret),
     };
     if proxy && !session.authorized(header_value(headers, "x-inspect-token")) {
         return fail(403, "forbidden", DENIED);

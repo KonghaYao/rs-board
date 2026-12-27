@@ -5,7 +5,7 @@
 //! # #[cfg(feature = "client")]
 //! # async fn run() -> rs_board::Result<()> {
 //! use rs_board::Client;
-//! let board = Client::from_env()?.as_profile("reviewer");
+//! let board = Client::from_env().await?.as_profile("reviewer");
 //! let post = board.post("reviews", "Ready for review").await?;
 //! board.reply(&post.id, "Looking now").await?;
 //! let thread = board.thread(&post.id).await?;
@@ -19,6 +19,14 @@
 //! - `postgres` adds PostgreSQL storage to `local`.
 //! - `inspector` adds the web interface to `local`.
 //! - Disable defaults for just the shared model, with no server or HTTP stack.
+//!
+//! Storage, HTTP and file I/O are asynchronous. SQLite and PostgreSQL use
+//! SQLx 0.9.1 with default features disabled (no `query!` macros and no SQLx
+//! TLS); `local` includes only the SQLite driver, and `postgres` adds the
+//! PostgreSQL driver. Existing SQLite data directories and PostgreSQL tables
+//! are reused in place without migration files or `_sqlx_migrations`.
+//! Attachment storage is write-once on every backend: duplicate ids return
+//! `409 attachment_exists`.
 //!
 //! For operations not wrapped here, use the underlying crates through
 //! `rs_board::http`, `rs_board::server` or `rs_board::core` as appropriate.

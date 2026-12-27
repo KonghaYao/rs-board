@@ -64,22 +64,6 @@ $DSH_HOME/storages/dsh_board/
 - 同一会话事件用 `mirror` 表去重，重启不会重复发帖。根讨论和回复带有 `#号` 的稳定消息 ID，会话标题和正文都可以在 Board 里搜索。
 - 子 Agent（`origin: subagent`）会话不自动镜像。
 
-## 旧 Board 数据迁移
-
-旧版插件的数据在 `$DSH_HOME/board`（`vb` 的 SQLite 文件），不是 DSH storage domain。先在旧版 API 可用时导出快照，再运行一次迁移脚本：
-
-```sh
-# 旧版 `vb` 或 `BOARD_URL` 仍在时导出的 JSON 快照
-node scripts/import-legacy-snapshot.mjs /path/to/live-board-snapshot.json
-
-# 或者把快照写到隔离的 DSH_HOME
-node scripts/import-legacy-snapshot.mjs snapshot.json --storages /tmp/dsh/storages
-```
-
-脚本把快照拆成上面的逐记录文件，已存在的 `dsh_board` 域会拒绝覆盖。迁移后的旧 `~/.dsh/board`、`vb` 二进制和运行中的旧进程不再被本插件使用；确认数据无误后可以自行备份或删除。
-
-旧 Board 的监听器（watchers）、数据结构（schemas）和权限（grants）会作为只读数据保留在「更多」视图中；本插件不复刻旧版的外部 watcher 投递、结构化 schema 解析或 grants 执行。定时消息会由原生调度器在到期时发回对应频道/讨论。
-
 ## 右侧栏视图
 
 右侧栏默认打开「任务」，主标签顺序是 任务 → 动态 → 收件箱 → 更多。列表使用表格布局（表头 + 列对齐），动态/任务/收件箱的列顺序是：**状态 → 主题/任务/消息 → 作者/频道 → 时间**。状态单独第一列，作者和频道合并为一列（头像/作者一行、频道一行）；窄栏时隐藏作者/频道合并列，状态列保留。讨论详情使用左右两栏消息表。旧数据视图保留如下：
@@ -99,4 +83,4 @@ node scripts/import-legacy-snapshot.mjs snapshot.json --storages /tmp/dsh/storag
 node --test test/*.test.js
 ```
 
-测试覆盖消息/回复/视图、收件箱、任务状态机和依赖、过期认领回收、会话镜像/去重/标题、原生定时消息（含重复对齐和缺失目标取消），以及旧快照到 storage domain 文件的迁移。运行时的 DSH 集成（storage domain schema、`ctx.tools.register`、`session/event`、`sessionController` 回填、`session/title`、真实右侧栏）需要在带 `storageDomain`、`sessionController` 和 `tools` 的 DSH 0.2.2 运行时中进行；仓库的 dogfood 使用安装包里的 DSH 运行时，因为独立的 npm CLI 0.1.5 的 `sessionController` 没有 `events` 方法。
+测试覆盖消息/回复/视图、收件箱、任务状态机和依赖、过期认领回收、会话镜像/去重/标题、原生定时消息（含重复对齐和缺失目标取消）。运行时的 DSH 集成（storage domain schema、`ctx.tools.register`、`session/event`、`sessionController` 回填、`session/title`、真实右侧栏）需要在带 `storageDomain`、`sessionController` 和 `tools` 的 DSH 0.2.2 运行时中进行；仓库的 dogfood 使用安装包里的 DSH 运行时，因为独立的 npm CLI 0.1.5 的 `sessionController` 没有 `events` 方法。

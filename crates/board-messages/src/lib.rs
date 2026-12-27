@@ -7,8 +7,6 @@ use board_core::{
 };
 use serde_json::{Value, json};
 
-pub mod legacy;
-pub use legacy::replay_schedule;
 mod mentions;
 mod reads;
 mod schedules;

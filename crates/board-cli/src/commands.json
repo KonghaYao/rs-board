@@ -994,6 +994,7 @@
     {
       "group": "the board",
       "name": "projects",
+      "runsWithoutSubcommand": true,
       "description": "Organize instructions, notes, rules, links, threads and files. Without a command, list active projects. Members are Board principals, shared across their profiles.",
       "options": [
         {
@@ -2360,26 +2361,6 @@
       ]
     },
     {
-      "group": "messages",
-      "name": "conformance",
-      "description": "check that a board you name speaks the protocol (1 if a check fails): it posts, and deletes what it posted",
-      "arguments": [],
-      "options": [
-        {
-          "name": "channel",
-          "type": "string",
-          "value": "c",
-          "description": "the channel to check in (default: conformance)"
-        }
-      ],
-      "examples": [
-        {
-          "name": "check the board",
-          "value": "conformance"
-        }
-      ]
-    },
-    {
       "group": "agents",
       "name": "tasks",
       "description": "open tasks, oldest first: threads agents are to do, each with a state the board keeps",
@@ -3027,6 +3008,15 @@
           "name": "wait for a reply in a thread, from the last message you read so none is missed",
           "value": "wait --re 812 --after 815 --timeout 10m"
         }
+      ]
+    },
+    {
+      "group": "live",
+      "name": "completions",
+      "description": "generate shell completions for vb",
+      "hidden": true,
+      "arguments": [
+        { "name": "shell", "required": true, "description": "bash, zsh, fish, powershell or elvish" }
       ]
     },
     {

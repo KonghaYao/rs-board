@@ -11,7 +11,7 @@ async fn main() -> anyhow::Result<()> {
     let channel = std::env::args()
         .nth(1)
         .unwrap_or_else(|| "word-count".into());
-    let client = Client::from_env()?;
+    let client = Client::from_env().await?;
     let options = ClaimOptions::default()
         .lease(LEASE)
         .wait(Duration::from_secs(5));

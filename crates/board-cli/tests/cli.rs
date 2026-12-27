@@ -4,7 +4,7 @@
 use serde_json::{Value, json};
 use std::{
     fs,
-    io::{BufRead, BufReader},
+    io::{BufRead, BufReader, Write},
     path::Path,
     process::{Child, Command, Output, Stdio},
 };
@@ -95,6 +95,81 @@ impl Board {
         assert!(out.stdout.is_empty());
         assert_eq!(out.status.code(), Some(code), "{args:?}");
         serde_json::from_slice(&out.stderr).unwrap()
+    }
+}
+
+#[test]
+fn clap_diagnostics_keep_the_machine_contract() {
+    let home = tempfile::tempdir().unwrap();
+    let migrated = cli(home.path())
+        .args(["--json", "inbox", "slack", "dev", "-n10", "--as=robot"])
+        .output()
+        .unwrap();
+    assert_eq!(migrated.status.code(), Some(2));
+    let doc: Value = serde_json::from_slice(&migrated.stderr).unwrap();
+    assert_eq!(
+        doc["next"][0]["argv"],
+        json!([
+            "vb", "sources", "slack", "events", "dev", "--limit", "10", "--as", "robot"
+        ])
+    );
+    for (argv, reason, message) in [
+        ("raed", "unknown_command", "Did you mean read?"),
+        ("read --lmit 3", "unknown_option", "Did you mean --limit?"),
+        ("tasks claim", "missing_arguments", "Missing"),
+        (
+            "read --json=false",
+            "invalid_arguments",
+            "--json takes no value",
+        ),
+        ("read --as", "invalid_arguments", "--as needs a value"),
+        (
+            "--claim delete tasks 1",
+            "invalid_arguments",
+            "Put --claim after tasks.",
+        ),
+    ] {
+        let out = cli(home.path())
+            .arg("--json")
+            .args(argv.split_whitespace())
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "{argv}");
+        assert!(out.stdout.is_empty());
+        let doc: Value = serde_json::from_slice(&out.stderr).unwrap();
+        assert_eq!(doc["status"], "error");
+        assert_eq!(doc["reason"], reason, "{argv}: {doc}");
+        assert!(
+            doc["message"].as_str().unwrap().contains(message),
+            "{argv}: {doc}"
+        );
+        if reason != "invalid_arguments" {
+            assert_eq!(doc["next"][0]["argv"][0], "vb");
+        }
+    }
+}
+
+#[test]
+fn completions_are_local_and_hidden() {
+    let home = tempfile::tempdir().unwrap();
+    let overview = cli(home.path()).arg("--help").output().unwrap();
+    assert!(
+        !String::from_utf8(overview.stdout)
+            .unwrap()
+            .contains("completions")
+    );
+    for shell in ["bash", "zsh", "fish", "powershell", "elvish"] {
+        let out = cli(home.path())
+            .args(["completions", shell])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{shell}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let script = String::from_utf8(out.stdout).unwrap();
+        assert!(script.contains("vb") && script.contains("read"), "{shell}");
     }
 }
 
@@ -356,16 +431,23 @@ async fn embedded_host_controls_commands_and_files() {
     let saved = Arc::new(Mutex::new(Vec::new()));
     let copy = saved.clone();
     let options = VbOptions {
-        read_file: Some(Arc::new(|path| match path {
-            "notes.txt" => Ok(b"from virtual files\n".to_vec()),
-            "proof.bin" => Ok(vec![0, 255, 123]),
-            _ => Err(std::io::ErrorKind::NotFound.into()),
+        read_file: Some(Arc::new(|path| {
+            Box::pin(async move {
+                match path {
+                    "notes.txt" => Ok(b"from virtual files\n".to_vec()),
+                    "proof.bin" => Ok(vec![0, 255, 123]),
+                    _ => Err(std::io::ErrorKind::NotFound.into()),
+                }
+            })
         })),
         write_file: Some(Arc::new(move |path, bytes, exclusive| {
-            copy.lock()
-                .unwrap()
-                .push((path.to_string(), bytes.to_vec(), exclusive));
-            Ok(())
+            let copy = copy.clone();
+            let path = path.to_string();
+            let bytes = bytes.to_vec();
+            Box::pin(async move {
+                copy.lock().unwrap().push((path, bytes, exclusive));
+                Ok(())
+            })
         })),
         ..Default::default()
     };
@@ -614,6 +696,406 @@ async fn supervisor_signals_stop_the_child_and_release_its_claim() {
         assert_eq!(current["message"]["task"]["state"], "ready");
         assert!(current["message"]["task"]["claim"].is_null());
     }
+}
+
+#[test]
+fn read_input_reports_missing_directories_and_large_files() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir(dir.path().join("folder")).unwrap();
+    let big = fs::File::create(dir.path().join("big.txt")).unwrap();
+    big.set_len(100 * 1024 * 1024 + 1).unwrap();
+    for (args, code, reason) in [
+        (
+            vec!["post", "dev", "--file", "missing.txt"],
+            2,
+            "file_not_found",
+        ),
+        (vec!["post", "dev", "--file", "folder"], 2, "file_not_found"),
+        (
+            vec!["post", "dev", "--file", "big.txt"],
+            1,
+            "payload_too_large",
+        ),
+    ] {
+        let out = cli(dir.path())
+            .env("BOARD_URL", "http://127.0.0.1:1")
+            .arg("--json")
+            .args(&args)
+            .output()
+            .unwrap();
+        assert!(out.stdout.is_empty());
+        assert_eq!(out.status.code(), Some(code), "{args:?}");
+        let doc: Value = serde_json::from_slice(&out.stderr).unwrap();
+        assert_eq!(doc["reason"], reason, "{doc}");
+    }
+}
+
+#[test]
+fn stdin_text_drops_one_trailing_newline() {
+    let b = Board::start();
+    let mut child = cli(b.home.path())
+        .env("BOARD_URL", &b.url)
+        .args(["--json", "post", "dev", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(b"hello from stdin\n").unwrap();
+    drop(stdin);
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc["message"]["text"], "hello from stdin");
+}
+
+#[test]
+fn attachments_enforce_count_and_size_limits() {
+    let dir = tempfile::tempdir().unwrap();
+    let big = fs::File::create(dir.path().join("big.bin")).unwrap();
+    big.set_len(100 * 1024 * 1024 + 1).unwrap();
+    let mut argv = vec![
+        "--json".to_string(),
+        "post".into(),
+        "logs".into(),
+        "many".into(),
+    ];
+    for i in 0..11 {
+        argv.push("--attach".into());
+        argv.push(format!("file{i}"));
+    }
+    let out = cli(dir.path())
+        .env("BOARD_URL", "http://127.0.0.1:1")
+        .args(&argv)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let doc: Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert_eq!(doc["reason"], "too_many_attachments");
+    let out = cli(dir.path())
+        .env("BOARD_URL", "http://127.0.0.1:1")
+        .args(["--json", "post", "logs", "big", "--attach", "big.bin"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let doc: Value = serde_json::from_slice(&out.stderr).unwrap();
+    assert_eq!(doc["reason"], "payload_too_large");
+}
+
+#[test]
+fn concurrent_downloads_keep_the_existing_file() {
+    let b = Board::start();
+    let bytes: Vec<u8> = (0..=255).collect();
+    fs::write(b.home.path().join("payload.bin"), &bytes).unwrap();
+    let posted = b.json(&["post", "logs", "binary", "--attach", "payload.bin"]);
+    let id = posted["message"]["attachments"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    fs::remove_file(b.home.path().join("payload.bin")).unwrap();
+    let spawn = || {
+        cli(b.home.path())
+            .env("BOARD_URL", &b.url)
+            .args(["--json", "download", &id])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let first = spawn().wait_with_output().unwrap();
+    let second = spawn().wait_with_output().unwrap();
+    let mut outcomes = vec![];
+    for out in [first, second] {
+        match out.status.code() {
+            Some(0) => outcomes.push("downloaded"),
+            Some(2) => {
+                let doc: Value = serde_json::from_slice(&out.stderr).unwrap();
+                assert_eq!(doc["reason"], "file_exists");
+                outcomes.push("file_exists");
+            }
+            other => panic!(
+                "unexpected download status {other:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            ),
+        }
+    }
+    outcomes.sort_unstable();
+    assert_eq!(outcomes, vec!["downloaded", "file_exists"]);
+    assert_eq!(fs::read(b.home.path().join("payload.bin")).unwrap(), bytes);
+}
+
+#[test]
+fn task_claim_files_are_private_and_cleaned() {
+    let b = Board::start();
+    let created = b.json(&["tasks", "create", "queue", "claim file"]);
+    let task = created["task"]["id"].as_str().unwrap();
+    let claims = b.home.path().join("config/board/claims");
+    fs::create_dir_all(&claims).unwrap();
+    let old = claims.join("old.tmp");
+    fs::write(&old, "partial").unwrap();
+    let stale = claims.join("stale.json");
+    fs::write(&stale, r#"{"until":"2000-01-01T00:00:00Z"}"#).unwrap();
+    let old_time = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 86400);
+    fs::File::options()
+        .write(true)
+        .open(&old)
+        .unwrap()
+        .set_modified(old_time)
+        .unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&stale)
+        .unwrap()
+        .set_modified(old_time)
+        .unwrap();
+    let claim = b.json(&["--as", "builder", "tasks", "claim", task]);
+    assert!(claim["claim"].get("token").is_none());
+    let entries: Vec<_> = fs::read_dir(&claims).unwrap().map(|e| e.unwrap()).collect();
+    let names: Vec<String> = entries
+        .iter()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names.len(), 1, "{names:?}");
+    assert!(names[0].ends_with(".json"), "{names:?}");
+    assert!(!old.exists());
+    assert!(!stale.exists());
+    let record: Value = serde_json::from_slice(&fs::read(entries[0].path()).unwrap()).unwrap();
+    assert_eq!(record["board"], b.url);
+    assert_eq!(record["task"], task);
+    assert_eq!(record["profile"], "builder");
+    assert!(record["token"].is_string());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(entries[0].path())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+    b.json(&["--as", "builder", "tasks", "complete", task, "done"]);
+    assert_eq!(fs::read_dir(&claims).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn embedded_file_hooks_map_not_found_and_already_exists() {
+    let b = Board::start();
+    let session = b.session();
+    let options = VbOptions {
+        read_file: Some(Arc::new(|_| {
+            Box::pin(async { Err(std::io::ErrorKind::NotFound.into()) })
+        })),
+        write_file: Some(Arc::new(|_, _, _| {
+            Box::pin(async { Err(std::io::ErrorKind::AlreadyExists.into()) })
+        })),
+        ..Default::default()
+    };
+    let missing = session
+        .vb(
+            ["post", "dev", "--file", "missing.txt", "--json"],
+            options.clone(),
+        )
+        .await;
+    assert_eq!(missing.code, 2);
+    let doc: Value = serde_json::from_str(&missing.stderr).unwrap();
+    assert_eq!(doc["reason"], "file_not_found");
+    fs::write(b.home.path().join("bin.bin"), [1, 2, 3]).unwrap();
+    let posted = b.json(&["post", "logs", "binary", "--attach", "bin.bin"]);
+    let id = posted["message"]["attachments"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    fs::remove_file(b.home.path().join("bin.bin")).unwrap();
+    let exists = session.vb(["download", &id, "--json"], options).await;
+    assert_eq!(exists.code, 2);
+    let doc: Value = serde_json::from_str(&exists.stderr).unwrap();
+    assert_eq!(doc["reason"], "file_exists");
+}
+
+#[test]
+fn hooks_uninstall_removes_leftovers_and_preserves_permissions_and_json() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    fs::create_dir_all(home.join(".claude")).unwrap();
+    fs::create_dir_all(home.join(".codex")).unwrap();
+    fs::create_dir_all(home.join(".cursor")).unwrap();
+    fs::create_dir_all(home.join(".pi/agent/extensions")).unwrap();
+    let claude = home.join(".claude/settings.json");
+    fs::write(
+        &claude,
+        serde_json::to_vec_pretty(&json!({
+            "version": 1,
+            "hooks": {"Stop": [{"hooks": [
+                {"command": "vb hook stop --agent claude", "timeout": 5},
+                {"command": "other-hook"}
+            ]}]},
+            "permissions": {"allow": ["Bash(vb reply:*)", "Bash(other:*)"]}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&claude, fs::Permissions::from_mode(0o640)).unwrap();
+    }
+    fs::write(
+        home.join(".codex/hooks.json"),
+        serde_json::to_vec(&json!({
+            "hooks": {"Stop": [{"hooks": [{"command": "vb hook stop --agent codex"}]}]}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        home.join(".cursor/hooks.json"),
+        serde_json::to_vec(&json!({
+            "version": 1,
+            "hooks": {"stop": [{"command": "vb hook stop --agent cursor"}]}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        home.join(".cursor/cli-config.json"),
+        serde_json::to_vec(&json!({
+            "permissions": {"allow": ["Shell(vb)", "Shell(other)"]}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        home.join(".pi/agent/extensions/board.ts"),
+        "const COMMAND = \"vb hook stop --agent pi\"\n",
+    )
+    .unwrap();
+    let run = || {
+        cli(home)
+            .env_remove("CLAUDE_CONFIG_DIR")
+            .env_remove("CODEX_HOME")
+            .env_remove("PI_CODING_AGENT_DIR")
+            .args(["--json", "hooks", "uninstall"])
+            .output()
+            .unwrap()
+    };
+    let out = run();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let hooks = doc["hooks"].as_array().unwrap();
+    assert_eq!(hooks.len(), 4, "{doc}");
+    assert!(hooks.iter().all(|h| h["outcome"] == "removed"), "{doc}");
+    let settings: Value = serde_json::from_slice(&fs::read(&claude).unwrap()).unwrap();
+    assert_eq!(
+        settings["hooks"]["Stop"][0]["hooks"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        settings["hooks"]["Stop"][0]["hooks"][0]["command"],
+        "other-hook"
+    );
+    assert_eq!(settings["permissions"]["allow"], json!(["Bash(other:*)"]));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&claude).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o640);
+    }
+    assert!(!home.join(".codex/hooks.json").exists());
+    assert!(!home.join(".cursor/hooks.json").exists());
+    let cursor_config: Value =
+        serde_json::from_slice(&fs::read(home.join(".cursor/cli-config.json")).unwrap()).unwrap();
+    assert_eq!(
+        cursor_config["permissions"]["allow"],
+        json!(["Shell(other)"])
+    );
+    assert!(!home.join(".pi/agent/extensions/board.ts").exists());
+    let leftovers: Vec<_> = fs::read_dir(home.join(".claude"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n != "settings.json")
+        .collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
+    let again = run();
+    assert!(
+        again.status.success(),
+        "{}",
+        String::from_utf8_lossy(&again.stderr)
+    );
+    let doc: Value = serde_json::from_slice(&again.stdout).unwrap();
+    assert!(
+        doc["hooks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|h| h["outcome"] == "unchanged"),
+        "{doc}"
+    );
+}
+
+#[test]
+fn serve_updates_gitignore_by_repository_root() {
+    struct Kill(Child);
+    impl Drop for Kill {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    fn run_serve(dir: &Path) -> Child {
+        let mut child = cli(dir)
+            .args(["serve", "--no-inspect", "--no-open", "--port", "0"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stream = child.stdout.take().unwrap();
+        let mut lines = BufReader::new(stream).lines();
+        let first = lines.next().unwrap().unwrap();
+        assert!(first.contains("http://"), "{first}");
+        let second = lines.next().unwrap().unwrap();
+        assert!(second.contains("BOARD_URL=http://"), "{second}");
+        child
+    }
+    let no_git = tempfile::tempdir().unwrap();
+    let server = Kill(run_serve(no_git.path()));
+    assert_eq!(
+        fs::read_to_string(no_git.path().join(".gitignore")).unwrap(),
+        ".board/\n"
+    );
+    drop(server);
+
+    let existing = tempfile::tempdir().unwrap();
+    fs::create_dir(existing.path().join(".git")).unwrap();
+    fs::write(existing.path().join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    fs::write(existing.path().join(".gitignore"), "target\n.board/\n").unwrap();
+    let server = Kill(run_serve(existing.path()));
+    assert_eq!(
+        fs::read_to_string(existing.path().join(".gitignore")).unwrap(),
+        "target\n.board/\n"
+    );
+    drop(server);
+
+    let linked = tempfile::tempdir().unwrap();
+    fs::write(linked.path().join(".git"), "gitdir: ../elsewhere\n").unwrap();
+    fs::write(linked.path().join(".gitignore"), "target").unwrap();
+    let server = Kill(run_serve(linked.path()));
+    assert_eq!(
+        fs::read_to_string(linked.path().join(".gitignore")).unwrap(),
+        "target\n.board/\n"
+    );
+    drop(server);
 }
 
 #[test]

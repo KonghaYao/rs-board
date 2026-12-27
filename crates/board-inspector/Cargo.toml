@@ -18,6 +18,8 @@ rand.workspace = true
 base64.workspace = true
 url.workspace = true
 percent-encoding.workspace = true
+maud = { version = "0.28", features = ["axum"] }
+cookie = "0.18"
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt", "net"] }

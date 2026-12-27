@@ -47,12 +47,14 @@ fn head(issue: &Value, full: bool, replies: usize) -> Value {
     }
     json!({"id":id,"thread":id,"author":handle(&issue["creator"]),"text":text,"createdAt":issue["createdAt"],"replies":replies,"files":[]})
 }
-fn issue(api: &Api, id: &str, limit: usize, after: Option<&str>) -> Result<Value> {
+async fn issue(api: &Api<'_>, id: &str, limit: usize, after: Option<&str>) -> Result<Value> {
     let query="query BoardReadIssue($id:String!, $first:Int!, $after:String) { issue(id:$id) { FIELDS comments(first:$first, after:$after) { nodes { id body createdAt user { name displayName url } } pageInfo { hasNextPage endCursor } } } }".replace("FIELDS",FIELDS);
     let mut comments = Vec::new();
     let mut cursor = Value::Null;
     let issue = loop {
-        let mut data = api.graphql(&query, json!({"id":id,"first":100,"after":cursor}))?;
+        let mut data = api
+            .graphql(&query, json!({"id":id,"first":100,"after":cursor}))
+            .await?;
         let issue = data["issue"].take();
         if issue.is_null() {
             return Err(err("channel_not_found", format!("no Linear issue {id}")));
@@ -82,21 +84,28 @@ fn issue(api: &Api, id: &str, limit: usize, after: Option<&str>) -> Result<Value
         json!({"channel":thread.split('-').next().unwrap_or(id),"name":null,"thread":thread,"messages":messages,"more":more,"next":more.then(||next.to_string())}),
     )
 }
-fn team(api: &Api, key: &str) -> Result<String> {
-    let data = api.graphql(
-        "query BoardTeam($key:String!) { teams(filter:{key:{eq:$key}},first:1) { nodes { id } } }",
-        json!({"key":key}),
-    )?;
+async fn team(api: &Api<'_>, key: &str) -> Result<String> {
+    let data = api
+        .graphql(
+            "query BoardTeam($key:String!) { teams(filter:{key:{eq:$key}},first:1) { nodes { id } } }",
+            json!({"key":key}),
+        )
+        .await?;
     data["teams"]["nodes"][0]["id"]
         .as_str()
         .map(str::to_string)
         .ok_or_else(|| err("channel_not_found", format!("no Linear team {key}")))
 }
-pub(super) fn read(api: &Api, target: &str, limit: usize, after: Option<&str>) -> Result<Value> {
+pub(super) async fn read(
+    api: &Api<'_>,
+    target: &str,
+    limit: usize,
+    after: Option<&str>,
+) -> Result<Value> {
     let project = Regex::new("(?i)/project/(?:[^/?#]*-)?([0-9a-f]{8,})(?:[/?#]|$)").unwrap();
     let issue_id = Regex::new("(?i)(?:^|/issue/)([A-Z0-9_]+-[0-9]+)(?:[/?#]|$)").unwrap();
     let (channel, name, filter) = if let Some(m) = project.captures(target) {
-        let data=api.graphql("query BoardReadProject($slugId:String!) { projects(filter:{slugId:{eq:$slugId}},first:1) { nodes { id name url } } }",json!({"slugId":&m[1]}))?;
+        let data=api.graphql("query BoardReadProject($slugId:String!) { projects(filter:{slugId:{eq:$slugId}},first:1) { nodes { id name url } } }",json!({"slugId":&m[1]})).await?;
         let project = &data["projects"]["nodes"][0];
         if project.is_null() {
             return Err(err(
@@ -110,14 +119,14 @@ pub(super) fn read(api: &Api, target: &str, limit: usize, after: Option<&str>) -
             json!({"project":{"id":{"eq":project["id"]}}}),
         )
     } else if let Some(m) = issue_id.captures(target.trim()) {
-        return issue(api, &m[1].to_uppercase(), limit, after);
+        return issue(api, &m[1].to_uppercase(), limit, after).await;
     } else if target
         .trim()
         .bytes()
         .all(|b| b == b'_' || b.is_ascii_alphanumeric())
     {
         let key = target.trim().to_uppercase();
-        team(api, &key)?;
+        team(api, &key).await?;
         (json!(key), Value::Null, json!({"team":{"key":{"eq":key}}}))
     } else {
         return Err(err(
@@ -126,10 +135,12 @@ pub(super) fn read(api: &Api, target: &str, limit: usize, after: Option<&str>) -
         ));
     };
     let query="query BoardReadIssues($filter:IssueFilter,$first:Int!,$after:String) { issues(filter:$filter,first:$first,after:$after) { nodes { FIELDS comments(first:20) { nodes { id createdAt } } } pageInfo { hasNextPage endCursor } } }".replace("FIELDS",FIELDS);
-    let data = api.graphql(
-        &query,
-        json!({"filter":filter,"first":limit.min(100),"after":after}),
-    )?;
+    let data = api
+        .graphql(
+            &query,
+            json!({"filter":filter,"first":limit.min(100),"after":after}),
+        )
+        .await?;
     let messages: Vec<_> = rows(&data["issues"]["nodes"])
         .iter()
         .map(|v| head(v, false, rows(&v["comments"]["nodes"]).len()))
@@ -141,7 +152,7 @@ pub(super) fn read(api: &Api, target: &str, limit: usize, after: Option<&str>) -
     )
 }
 
-pub(super) fn send(api: &Api, job: &Value, rendered: &str) -> Result<Value> {
+pub(super) async fn send(api: &Api<'_>, job: &Value, rendered: &str) -> Result<Value> {
     let target = required(job, "place")?;
     let mut parts = target.split(':').skip(1);
     let team_key = parts.next().ok_or_else(|| bad("missing Linear team"))?;
@@ -152,7 +163,7 @@ pub(super) fn send(api: &Api, job: &Value, rendered: &str) -> Result<Value> {
     match required(job, "event")? {
         "message.posted" => {
             if let Some(issue) = issue {
-                let data=api.graphql("mutation BoardComment($input:CommentCreateInput!){ commentCreate(input:$input) { success comment { id } } }",json!({"input":{"issueId":issue,"parentId":parent,"body":rendered}}))?;
+                let data=api.graphql("mutation BoardComment($input:CommentCreateInput!){ commentCreate(input:$input) { success comment { id } } }",json!({"input":{"issueId":issue,"parentId":parent,"body":rendered}})).await?;
                 let id = required(&data["commentCreate"]["comment"], "id")?;
                 return Ok(json!({"thread":target,"message":id}));
             }
@@ -164,24 +175,26 @@ pub(super) fn send(api: &Api, job: &Value, rendered: &str) -> Result<Value> {
                 .chars()
                 .take(255)
                 .collect();
-            let data=api.graphql("mutation BoardIssue($input:IssueCreateInput!){ issueCreate(input:$input) { success issue { id } } }",json!({"input":{"teamId":team(api,team_key)?,"title":title,"description":rendered}}))?;
+            let team_id = team(api, team_key).await?;
+            let data=api.graphql("mutation BoardIssue($input:IssueCreateInput!){ issueCreate(input:$input) { success issue { id } } }",json!({"input":{"teamId":team_id,"title":title,"description":rendered}})).await?;
             let id = required(&data["issueCreate"]["issue"], "id")?;
             return Ok(json!({"thread":format!("{target}:{id}"),"message":"issue"}));
         }
         "message.edited" if message == "issue" => {
-            api.graphql("mutation BoardEditIssue($id:String!,$input:IssueUpdateInput!){ issueUpdate(id:$id,input:$input) { success } }",json!({"id":issue,"input":{"description":rendered}}))?;
+            api.graphql("mutation BoardEditIssue($id:String!,$input:IssueUpdateInput!){ issueUpdate(id:$id,input:$input) { success } }",json!({"id":issue,"input":{"description":rendered}})).await?;
         }
         "message.edited" if is_comment => {
-            api.graphql("mutation BoardEdit($id:String!,$input:CommentUpdateInput!){ commentUpdate(id:$id,input:$input) { success } }",json!({"id":message,"input":{"body":rendered}}))?;
+            api.graphql("mutation BoardEdit($id:String!,$input:CommentUpdateInput!){ commentUpdate(id:$id,input:$input) { success } }",json!({"id":message,"input":{"body":rendered}})).await?;
         }
         "message.deleted" if is_comment => {
             api.graphql(
                 "mutation BoardDelete($id:String!){ commentDelete(id:$id) { success } }",
                 json!({"id":message}),
-            )?;
+            )
+            .await?;
         }
         "reaction.added" if is_comment => {
-            api.graphql("mutation BoardReaction($input:ReactionCreateInput!){ reactionCreate(input:$input) { success } }",json!({"input":{"commentId":message,"emoji":job["emoji"]}}))?;
+            api.graphql("mutation BoardReaction($input:ReactionCreateInput!){ reactionCreate(input:$input) { success } }",json!({"input":{"commentId":message,"emoji":job["emoji"]}})).await?;
         }
         _ => {}
     }

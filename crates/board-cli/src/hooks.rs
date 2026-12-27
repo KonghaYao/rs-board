@@ -1,15 +1,16 @@
 //! Detect and remove the entries left by earlier releases only.
 use super::*;
 use std::{env, path::Path};
-fn save(file: &Path, value: &Value) -> Result<()> {
+async fn save(file: &Path, value: &Value) -> Result<()> {
     let temp = file.with_extension(format!("board-{}.tmp", uuid::Uuid::new_v4()));
-    fs::write(&temp, format!("{value:#}\n"))?;
-    fs::set_permissions(&temp, fs::metadata(file)?.permissions())?;
-    fs::rename(temp, file)?;
+    tokio::fs::write(&temp, format!("{value:#}\n")).await?;
+    let permissions = tokio::fs::metadata(file).await?.permissions();
+    tokio::fs::set_permissions(&temp, permissions).await?;
+    tokio::fs::rename(temp, file).await?;
     Ok(())
 }
-fn remove(agent: &str, path: &Path) -> Result<bool> {
-    let input = match fs::read_to_string(path) {
+async fn remove(agent: &str, path: &Path) -> Result<bool> {
+    let input = match tokio::fs::read_to_string(path).await {
         Ok(s) => s,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(e) => return Err(e.into()),
@@ -22,7 +23,7 @@ fn remove(agent: &str, path: &Path) -> Result<bool> {
             .filter_map(|s| serde_json::from_str::<String>(s).ok())
             .any(|s| marker.is_match(&s));
         if matched {
-            fs::remove_file(path)?
+            tokio::fs::remove_file(path).await?
         }
         return Ok(matched);
     }
@@ -75,11 +76,12 @@ fn remove(agent: &str, path: &Path) -> Result<bool> {
         }
     } else if agent == "cursor" && ours.iter().any(|s| s == "vb") {
         let file = path.with_file_name("cli-config.json");
-        if file.is_file() {
-            let mut config: Value = serde_json::from_slice(&fs::read(&file)?)?;
+        let exists = tokio::fs::metadata(&file).await.is_ok_and(|m| m.is_file());
+        if exists {
+            let mut config: Value = serde_json::from_slice(&tokio::fs::read(&file).await?)?;
             if let Some(allowed) = config["permissions"]["allow"].as_array_mut() {
                 allowed.retain(|v| v != "Shell(vb)");
-                save(&file, &config)?;
+                save(&file, &config).await?;
             }
         }
     }
@@ -88,13 +90,13 @@ fn remove(agent: &str, path: &Path) -> Result<bool> {
             .as_object()
             .is_some_and(|m| m.keys().all(|k| k == "version" || k == "hooks"))
     {
-        fs::remove_file(path)?
+        tokio::fs::remove_file(path).await?
     } else {
-        save(path, &settings)?
+        save(path, &settings).await?
     }
     Ok(true)
 }
-pub fn uninstall(a: &Args) -> Result<()> {
+pub async fn uninstall(a: &Args) -> Result<()> {
     let home = env::var_os("HOME")
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
@@ -135,7 +137,7 @@ pub fn uninstall(a: &Args) -> Result<()> {
         if !a.pos.is_empty() && !a.pos.iter().any(|s| s == agent) {
             continue;
         }
-        let removed = remove(agent, &path)?;
+        let removed = remove(agent, &path).await?;
         hooks.push(json!({"agent":agent,"outcome":if removed{"removed"}else{"unchanged"},"file":removed.then_some(&path)}));
         let short = path
             .strip_prefix(&home)

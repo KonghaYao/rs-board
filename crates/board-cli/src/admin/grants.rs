@@ -481,7 +481,7 @@ async fn execute(a: &Args, api: &Api) -> Result<()> {
             "--file holds the grants: each one in it names its own principals and can, so it goes without theirs."
         );
         let source = if path == "-" { "stdin" } else { path };
-        let data = read_input(a, path)?;
+        let data = read_input(a, path).await?;
         let value: Value = serde_json::from_str(&data)
             .map_err(|_| Fault::new("invalid_json", format!("{source} isn't JSON."), 2))?;
         let Value::Array(mut grants) = value else {

@@ -40,7 +40,7 @@ pub async fn dispatch(a: &Args, api: &Api) -> Result<()> {
             }
             a.copy_fields(&mut body, &["name", "description"]);
             if let Some(value) = a.get("instructions") {
-                body["instructions"] = json!(text_input(a, value)?);
+                body["instructions"] = json!(text_input(a, value).await?);
             }
         }
         "archive" | "restore" | "pin" | "unpin" => path.push_str(&format!("/{op}")),
@@ -107,9 +107,9 @@ fn segment(id: &str) -> Result<&str> {
     Ok(id)
 }
 
-fn text_input(a: &Args, s: &str) -> Result<String> {
+async fn text_input(a: &Args, s: &str) -> Result<String> {
     if s == "-" {
-        read_input(a, s)
+        read_input(a, s).await
     } else {
         Ok(s.to_owned())
     }
@@ -152,7 +152,7 @@ async fn resource(
     }
     body["kind"] = json!(if kind == "attach" { "attachment" } else { kind });
     body["value"] = match kind.as_str() {
-        "note" | "rule" => json!(text_input(a, value)?),
+        "note" | "rule" => json!(text_input(a, value).await?),
         "thread" => json!(id(value)),
         "attach" => {
             // An upload is a separate write. Check obvious failures before

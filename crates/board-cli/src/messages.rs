@@ -19,7 +19,7 @@ pub fn pairs<'a>(values: impl IntoIterator<Item = &'a str>, kind: &str) -> Resul
     }
     Ok(labels)
 }
-fn content(a: &Args) -> Result<String> {
+async fn content(a: &Args) -> Result<String> {
     if let Some(schema) = a.get("schema") {
         ensure!(
             regex::Regex::new("^[a-z][a-z0-9._-]{0,79}@[1-9][0-9]{0,4}$")?.is_match(schema),
@@ -30,8 +30,8 @@ fn content(a: &Args) -> Result<String> {
         (Some(_), Some(_)) => bail!(
             "Can't use --file with text: a message has no title, so its whole text comes from one or the other."
         ),
-        (Some(p), None) => read_input(a, p)?,
-        (None, Some("-")) => read_input(a, "-")?,
+        (Some(p), None) => read_input(a, p).await?,
+        (None, Some("-")) => read_input(a, "-").await?,
         (None, Some(s)) => s.to_owned(),
         (None, None) if a.has("attach") && !a.has("schema") && a.cmd != "tasks" => String::new(),
         (None, None) if a.cmd == "tasks" => bail!(
@@ -73,7 +73,7 @@ pub async fn new_message(a: &Args, api: &Api) -> Result<Value> {
         );
         body["after"] = json!(id(after))
     }
-    body["text"] = json!(content(a)?);
+    body["text"] = json!(content(a).await?);
     if a.has("label") {
         body["labels"] = pairs(a.all("label"), "post")?
     }
@@ -285,29 +285,7 @@ fn outdated(action: &str) -> anyhow::Error {
 
 // Damerau-Levenshtein distance with transposed neighbors costing one edit.
 fn distance(a: &str, b: &str) -> usize {
-    let a = a.as_bytes();
-    let b = b.as_bytes();
-    let mut prev: Vec<usize> = (0..=b.len()).collect();
-    let mut row = vec![0; b.len() + 1];
-    let mut older = row.clone();
-    for i in 1..=a.len() {
-        row[0] = i;
-        for j in 1..=b.len() {
-            row[j] = (prev[j] + 1)
-                .min(row[j - 1] + 1)
-                .min(prev[j - 1] + usize::from(!a[i - 1].eq_ignore_ascii_case(&b[j - 1])));
-            if i > 1
-                && j > 1
-                && a[i - 1].eq_ignore_ascii_case(&b[j - 2])
-                && a[i - 2].eq_ignore_ascii_case(&b[j - 1])
-            {
-                row[j] = row[j].min(older[j - 2] + 1);
-            }
-        }
-        std::mem::swap(&mut older, &mut prev);
-        std::mem::swap(&mut prev, &mut row);
-    }
-    prev[b.len()]
+    strsim::damerau_levenshtein(&a.to_ascii_lowercase(), &b.to_ascii_lowercase())
 }
 pub fn closest_channel(ch: &str, channels: &[String]) -> Option<String> {
     let threshold = if ch.len() >= 6 { 2 } else { 1 };
@@ -401,7 +379,7 @@ async fn update(a: &Args, api: &Api) -> Result<()> {
     }
     let (path, outcome) = match a.cmd.as_str() {
         "edit" => {
-            body["text"] = json!(content(a)?);
+            body["text"] = json!(content(a).await?);
             ("edit", "edited")
         }
         "delete" => ("delete", "deleted"),
@@ -606,7 +584,7 @@ async fn live(a: &Args, api: &Api) -> Result<()> {
                 .context("Timeout outside valid range")?,
         )
     };
-    let mut backoff = Duration::from_millis(500);
+    let mut failures = 0u32;
     loop {
         let remaining = deadline
             .map(|d| d.saturating_duration_since(Instant::now()))
@@ -647,15 +625,16 @@ async fn live(a: &Args, api: &Api) -> Result<()> {
                     .downcast_ref::<Fault>()
                     .and_then(|f| f.doc["data"]["error"]["status"].as_u64())
                     .unwrap_or_default();
-                if (400..500).contains(&status) || status == 501 || remaining <= backoff && !tail {
+                let pause = board_client::backoff_delay(failures);
+                if (400..500).contains(&status) || status == 501 || remaining <= pause && !tail {
                     return Err(e);
                 }
-                sleep(backoff).await;
-                backoff = (backoff * 2).min(Duration::from_secs(30));
+                sleep(pause).await;
+                failures = failures.saturating_add(1);
                 continue;
             }
         };
-        backoff = Duration::from_millis(500);
+        failures = 0;
         let events = items(&page, "events");
         if hold || tail && a.has("last") {
             for event in events {
@@ -673,8 +652,9 @@ async fn live(a: &Args, api: &Api) -> Result<()> {
             }
         }
         let next = page["cursor"].as_str().context("Missing event cursor")?;
-        if after.as_deref() == Some(next) && requested.elapsed() < Duration::from_millis(100) {
-            sleep(Duration::from_millis(100).min(remaining)).await
+        let pause = board_client::poll_pause();
+        if after.as_deref() == Some(next) && requested.elapsed() < pause {
+            sleep(pause.min(remaining)).await
         }
         after = Some(next.into())
     }

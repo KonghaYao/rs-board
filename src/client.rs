@@ -106,8 +106,11 @@ impl Client {
     }
 
     /// Use BOARD_URL, BOARD_PROFILE and BOARD_TOKEN or the local CLI credential.
-    pub fn from_env() -> Result<Self> {
-        Ok(http::Board::from_env()?.into())
+    ///
+    /// Local credential lookup performs asynchronous file I/O on the caller's
+    /// runtime; invalid or missing credential files are treated as absent.
+    pub async fn from_env() -> Result<Self> {
+        Ok(http::Board::from_env().await?.into())
     }
 
     /// Reuse an existing HTTP pool, profile and credentials with the low-level API.
@@ -253,11 +256,19 @@ impl Client {
     }
 
     /// Open a persistent directory without binding a socket.
-    pub async fn sqlite(dir: impl AsRef<std::path::Path>) -> Result<Self> {
+    ///
+    /// Uses SQLx 0.9.1 SQLite with one connection per store, WAL,
+    /// `synchronous=NORMAL`, a 5 second `busy_timeout` and `BEGIN IMMEDIATE`
+    /// write transactions. Existing data directories open without migrations,
+    /// and attachments are write-once.
+    pub async fn sqlite(dir: impl AsRef<std::path::Path> + Send) -> Result<Self> {
         Ok(Self::local(LocalBoard::open_sqlite(dir).await?))
     }
 
     /// Connect to PostgreSQL from a Tokio runtime using the built-in store.
+    ///
+    /// Reuses the JSONB/BYTEA tables without migrations and does not enable
+    /// SQLx TLS; use a local connection or an existing encrypted channel.
     #[cfg(feature = "postgres")]
     pub async fn postgres(url: impl Into<String>) -> Result<Self> {
         Ok(Self::local(LocalBoard::open_postgres(url).await?))

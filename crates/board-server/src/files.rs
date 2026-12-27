@@ -2,6 +2,10 @@ use super::*;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use board_core::{Attachment, By};
 use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
+use std::sync::LazyLock;
+
+static INVALID_NAME: LazyLock<regex::Regex> =
+    LazyLock::new(|| regex::Regex::new(r"[\p{Cf}\x{2028}\x{2029}]").unwrap());
 
 pub fn avatar(name: &str) -> Result<Response> {
     let svg = match name {
@@ -99,11 +103,7 @@ fn prepare(raw: &str, media_type: &str, size: usize) -> Result<Attachment> {
         .filter(|ch| !ch.is_control())
         .collect::<String>();
     let name = file.trim().chars().take(255).collect::<String>();
-    if name.starts_with('.')
-        || regex::Regex::new(r"[\p{Cf}\x{2028}\x{2029}]")
-            .unwrap()
-            .is_match(&name)
-    {
+    if name.starts_with('.') || INVALID_NAME.is_match(&name) {
         return Err(Error::new(
             400,
             "invalid_attachment",
@@ -111,11 +111,11 @@ fn prepare(raw: &str, media_type: &str, size: usize) -> Result<Attachment> {
         ));
     }
     let kind = media_type
-        .split(';')
-        .next()
-        .unwrap_or_default()
-        .trim()
-        .to_ascii_lowercase();
+        .parse::<mime::Mime>()
+        .ok()
+        .map(|parsed| parsed.essence_str().to_ascii_lowercase())
+        .filter(|kind| !kind.is_empty())
+        .unwrap_or_else(|| "application/octet-stream".into());
     let id = loop {
         let id = B64.encode(rand::random::<[u8; 16]>());
         if !id.starts_with('-') {
@@ -137,8 +137,9 @@ async fn write_attachment(
     meta: Attachment,
     data: Bytes,
 ) -> Result<Attachment> {
-    spawn_blocking(move || {
-        let ok = board.store.apply_commands(|s| {
+    let ok = board
+        .store
+        .apply_commands(|s| {
             Ok(board_access::summary(s, &r)
                 .as_object()
                 .into_iter()
@@ -149,29 +150,26 @@ async fn write_attachment(
                         .flatten()
                         .any(|a| a == "post" || a == "sync")
                 }))
-        })?;
-        if !ok {
-            return Err(Error::new(403, "forbidden", "cannot upload here"));
-        }
-        board.store.put(&meta.id, &data)?;
-        board.store.apply_commands(|s| {
+        })
+        .await?;
+    if !ok {
+        return Err(Error::new(403, "forbidden", "cannot upload here"));
+    }
+    board.store.put(&meta.id, &data).await?;
+    board
+        .store
+        .apply_commands(|s| {
             s.extra.uploaded_by[&meta.id] = json!(r.principal());
             s.attachments.insert(meta.id.clone(), meta.clone());
             Ok(meta)
         })
-    })
-    .await
-    .map_err(internal)?
+        .await
 }
 
 async fn read_attachment(board: Board, r: Request) -> Result<(Vec<u8>, Attachment)> {
-    spawn_blocking(move || {
-        let meta = board.transaction(&r, |s| metadata(s, &r).cloned())?;
-        let bytes = board.store.get(&meta.id)?;
-        Ok((bytes, meta))
-    })
-    .await
-    .map_err(internal)?
+    let meta = board.transaction(&r, |s| metadata(s, &r).cloned()).await?;
+    let bytes = board.store.get(&meta.id).await?;
+    Ok((bytes, meta))
 }
 
 pub async fn download(board: Board, r: Request) -> Result<Response> {
@@ -189,4 +187,31 @@ pub async fn download(board: Board, r: Request) -> Result<Response> {
         data,
     )
         .into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn media_type_uses_valid_mime_essence_and_falls_back_to_octets() {
+        for (raw, expected) in [
+            ("TEXT/Plain; charset=utf-8", "text/plain"),
+            ("application/json", "application/json"),
+            ("", "application/octet-stream"),
+            ("not a mime type", "application/octet-stream"),
+        ] {
+            let meta = prepare("data.txt", raw, 1).unwrap();
+            assert_eq!(meta.media_type, expected, "raw media type: {raw:?}");
+        }
+    }
+
+    #[test]
+    fn prepare_rejects_hidden_and_format_control_names() {
+        for name in [".hidden", "bad\u{202e}name", "bad\u{2028}name"] {
+            let err = prepare(name, "text/plain", 1).unwrap_err();
+            assert_eq!(err.status, 400);
+            assert_eq!(err.code, "invalid_attachment");
+        }
+    }
 }

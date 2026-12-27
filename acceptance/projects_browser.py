@@ -5,9 +5,7 @@ from urllib.parse import urlsplit
 
 from playwright.sync_api import expect, sync_playwright
 
-from browser import check
-from dogfood import Session
-from harness import scratch, server
+from harness import Session, require, scratch, server
 
 
 def exercise(browser, binary, home):
@@ -25,7 +23,7 @@ def exercise(browser, binary, home):
         page.get_by_role('textbox', name=label, exact=True).fill(value)
 
     def check_width():
-        check(page.locator('main .feed').evaluate('e => e.scrollWidth <= e.clientWidth'),
+        require(page.locator('main .feed').evaluate('e => e.scrollWidth <= e.clientWidth'),
               'project page overflows the viewport')
 
     with server(binary, home, inspect=True) as url:
@@ -79,8 +77,8 @@ def exercise(browser, binary, home):
         click('save resource')
         with page.expect_download() as result:
             click('↓ Approved')
-        check(result.value.suggested_filename == filename, 'download lost the source filename')
-        check(Path(result.value.path()).read_bytes() == b'hello project', 'file changed')
+        require(result.value.suggested_filename == filename, 'download lost the source filename')
+        require(Path(result.value.path()).read_bytes() == b'hello project', 'file changed')
         click('sharing & members')
         member = 'tailscale:user:someone@example.org'
         fill('Account ID', member)
@@ -127,11 +125,11 @@ def exercise(browser, binary, home):
         click('confirm removal')
         expect(main).to_contain_text('Resources · 4')
         project = session.api('projects', 'show', pid)['project']
-        check(project['members'].get(member) == 'viewer', 'membership lost')
-        check(project['pinned'] and not project['archived'], 'pin or archive state changed')
-        check([r['kind'] for r in project['resources']] == ['rule', 'link', 'attachment', 'thread'],
+        require(project['members'].get(member) == 'viewer', 'membership lost')
+        require(project['pinned'] and not project['archived'], 'pin or archive state changed')
+        require([r['kind'] for r in project['resources']] == ['rule', 'link', 'attachment', 'thread'],
               'resource order or removal changed after restart')
-        check(project['resources'][-1]['value'] == thread, 'thread reference changed')
+        require(project['resources'][-1]['value'] == thread, 'thread reference changed')
         print('passed SQLite restart, removal and CLI readback')
 
         # Two destinations have the same name. Identify the intended shared
@@ -145,21 +143,21 @@ def exercise(browser, binary, home):
         expect(picker.get_by_role('radio')).to_have_count(2)
         check_width()
         choice = picker.get_by_role('radio', name='Handoff ' + target)
-        check(choice.evaluate('el => el.offsetWidth < el.parentElement.clientWidth / 2'),
+        require(choice.evaluate('el => el.offsetWidth < el.parentElement.clientWidth / 2'),
               'radio takes a full row instead of sitting beside the destination')
         choice.check()
         click('move resource')
         expect(main.locator('h1')).to_have_text('Handoff')
         expect(main).to_contain_text('Shipping docs')
-        check(urlsplit(page.url).path == '/projects/' + target, 'opened the wrong project')
-        check(not session.api('projects', 'show', other)['project']['resources'], 'wrong destination')
+        require(urlsplit(page.url).path == '/projects/' + target, 'opened the wrong project')
+        require(not session.api('projects', 'show', other)['project']['resources'], 'wrong destination')
         source = session.api('projects', 'show', pid)['project']
-        check(source['resources'] == project['resources'][:-1], 'move affected other resources')
+        require(source['resources'] == project['resources'][:-1], 'move affected other resources')
         moved = session.api('projects', 'show', target)['project']
-        check(moved['resources'] == project['resources'][-1:], 'move changed the reference')
-        check(session.message(thread)['text'] == 'Shipping docs', 'move changed the original post')
+        require(moved['resources'] == project['resources'][-1:], 'move changed the reference')
+        require(session.message(thread)['text'] == 'Shipping docs', 'move changed the original post')
         print('passed moving a thread into a shared project with a duplicate name')
-    check(not errors, 'page error: ' + '; '.join(errors))
+    require(not errors, 'page error: ' + '; '.join(errors))
     page.close()
 
 

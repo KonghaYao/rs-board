@@ -2,19 +2,23 @@
 use anyhow::Context;
 use axum::{
     Json, Router,
-    body::{Body, Bytes},
+    body::Bytes,
     extract::{DefaultBodyLimit, State as App},
     http::{HeaderMap, Method, StatusCode, Uri, header},
-    response::{IntoResponse, Response},
+    response::{
+        IntoResponse, Response,
+        sse::{Event as SseEvent, KeepAlive, Sse},
+    },
     routing::any,
 };
 use board_core::{Error, Request, Result, State, VERSION};
 use board_store::Store;
-pub use embedded::{Commands, EmbeddedBoard};
-use identity::Identity;
-pub use identity::{local_handle, profile_name};
+pub use embedded::{BoardTransaction, Commands, EmbeddedBoard};
+use futures_util::stream;
+pub use identity::{Identity, LocalToken, local_handle, profile_name};
 use serde_json::{Value, json};
 use std::{
+    collections::{BTreeMap, VecDeque},
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
@@ -22,7 +26,7 @@ use std::{
 use tokio::{
     net::TcpListener,
     sync::{Notify, oneshot},
-    task::{JoinHandle, spawn_blocking},
+    task::JoinHandle,
 };
 mod embedded;
 mod files;
@@ -38,7 +42,9 @@ pub struct Options {
     pub hosts: Vec<String>,
     pub tailscale: Vec<String>,
     pub bind: String,
-    /// PostgreSQL connection string. Requires the `postgres` feature.
+    /// PostgreSQL connection string. Requires the `postgres` feature. The SQLx
+    /// PostgreSQL driver is built without TLS; use a local connection or an
+    /// existing encrypted channel.
     pub database_url: Option<String>,
     pub memory: bool,
 }
@@ -99,6 +105,17 @@ impl Drop for Worker {
 fn internal(e: impl std::fmt::Display) -> Error {
     Error::new(500, "internal_error", e.to_string())
 }
+async fn finish_serve(
+    result: std::io::Result<()>,
+    worker: Worker,
+    saved: LocalToken,
+) -> anyhow::Result<()> {
+    let shutdown = worker.shutdown().await;
+    let cleanup = saved.remove().await;
+    shutdown?;
+    cleanup?;
+    Ok(result?)
+}
 fn bad(msg: &str) -> Error {
     Error::new(400, "bad_request", msg)
 }
@@ -114,28 +131,29 @@ impl Board {
     pub fn memory() -> Self {
         Self::new(Store::memory())
     }
-    /// Open a local database synchronously. In a Tokio application, use
-    /// [`Self::open_sqlite`] to run startup and any migration off the executor.
-    pub fn sqlite(dir: impl AsRef<Path>) -> Result<Self> {
-        Ok(Self::new(Store::sqlite(dir)?))
+    /// Open a local database asynchronously.
+    pub async fn sqlite(dir: impl AsRef<Path> + Send) -> Result<Self> {
+        Ok(Self::new(Store::sqlite(dir).await?))
     }
 
-    /// Open or create a local board on Tokio's blocking pool.
-    pub async fn open_sqlite(dir: impl AsRef<Path>) -> Result<Self> {
-        let dir = dir.as_ref().to_owned();
-        spawn_blocking(move || Self::sqlite(dir))
-            .await
-            .map_err(internal)?
+    /// Open or create a local SQLite board asynchronously.
+    ///
+    /// Uses SQLx 0.9 with WAL, `synchronous=NORMAL`, a 5 second busy timeout,
+    /// `BEGIN IMMEDIATE` writes and one connection per store. Existing data
+    /// directories open directly without migration files.
+    pub async fn open_sqlite(dir: impl AsRef<Path> + Send) -> Result<Self> {
+        Self::sqlite(dir).await
     }
 
-    /// Connect to PostgreSQL without running its synchronous client on the
-    /// application's async executor. Use [`Self::request`] for subsequent calls.
+    /// Connect to PostgreSQL asynchronously. Use [`Self::request`] for subsequent calls.
+    ///
+    /// Uses JSONB/BYTEA tables compatible with earlier storage, creates
+    /// missing tables under a transaction-level advisory lock, and does not
+    /// create migration metadata or enable SQLx TLS.
     #[cfg(feature = "postgres")]
     pub async fn open_postgres(url: impl Into<String>) -> Result<Self> {
         let url = url.into();
-        spawn_blocking(move || Store::postgres(&url).map(Self::new))
-            .await
-            .map_err(internal)?
+        Store::postgres(&url).await.map(Self::new)
     }
 
     fn route(&self, s: &mut State, r: &Request) -> Result<Value> {
@@ -188,14 +206,15 @@ impl Board {
         let changed = s.seq != start || r.method == "POST" && r.path != "/tasks/claim";
         Ok((result, changed))
     }
-    fn transaction<T>(
+    async fn transaction<T: Send>(
         &self,
         r: &Request,
-        apply: impl FnOnce(&mut State) -> Result<T>,
+        apply: impl FnOnce(&mut State) -> Result<T> + Send,
     ) -> Result<T> {
         let committed = self
             .store
-            .apply_commands(|s| Self::apply_command(s, r, apply))?;
+            .apply_commands(|s| Self::apply_command(s, r, apply))
+            .await?;
         Ok(self.publish(committed))
     }
     fn publish<T>(&self, (result, changed): (T, bool)) -> T {
@@ -204,9 +223,10 @@ impl Board {
         }
         result
     }
-    /// Execute one command synchronously on a blocking thread.
-    /// Use [`Self::request`] in an async application, including for long polls.
-    pub fn execute(&self, r: &Request) -> Result<Value> {
+    /// Execute one command asynchronously.
+    /// Use [`Self::request`] for long polls and HTTP handlers. Provider and
+    /// attachment network I/O happens outside store transactions.
+    pub async fn execute(&self, r: &Request) -> Result<Value> {
         // Read the installation and thread references first. Binary transfers
         // and provider API calls must not hold a database transaction open.
         let webhook = if r.method == "POST"
@@ -214,33 +234,45 @@ impl Board {
         {
             let mut incoming = self
                 .store
-                .apply_commands(|s| board_sync::Webhook::read(s, r, key))?;
-            incoming.prepare(|id, bytes| self.store.put(id, bytes))?;
+                .apply_commands(|s| board_sync::Webhook::read(s, r, key))
+                .await?;
+            incoming.prepare().await?;
+            for (id, bytes) in incoming.files() {
+                self.store.put(id, bytes).await?;
+            }
             Some(incoming)
         } else {
             None
         };
-        let (result, typing, provider_read) = self.transaction(r, |s| {
-            let provider_read = board_sync::prepare_read(s, r)?;
-            let mut out = match webhook {
-                Some(incoming) => incoming.apply(s)?,
-                None if provider_read.is_some() => Value::Null,
-                None => self.route(s, r)?,
-            };
-            let typing = (r.method == "POST"
-                && r.path.starts_with("/messages/")
-                && r.path.ends_with("/typing"))
-            .then(|| board_sync::Typing::new(s, r));
-            board_messages::project(s, r, &mut out);
-            Ok((out, typing, provider_read))
-        })?;
+        let (result, typing, provider_read) = self
+            .transaction(r, move |s| {
+                let provider_read = board_sync::prepare_read(s, r)?;
+                let mut out = match webhook {
+                    Some(incoming) => incoming.apply(s)?,
+                    None if provider_read.is_some() => Value::Null,
+                    None => self.route(s, r)?,
+                };
+                let typing = (r.method == "POST"
+                    && r.path.starts_with("/messages/")
+                    && r.path.ends_with("/typing"))
+                .then(|| board_sync::Typing::new(s, r));
+                board_messages::project(s, r, &mut out);
+                Ok((out, typing, provider_read))
+            })
+            .await?;
         if let Some(read) = provider_read {
-            return read.execute(r, |resolved| {
-                self.store
-                    .apply_commands(|s| board_sync::handle(s, resolved))
-            });
+            return match read.resolve(r).await? {
+                board_sync::Resolution::Value(value) => Ok(value),
+                board_sync::Resolution::FollowUp(follow) => {
+                    self.transaction(&follow, |s| board_sync::apply_follow_up(s, &follow))
+                        .await
+                }
+            };
         }
-        Ok(typing.map_or(result, board_sync::Typing::send))
+        match typing {
+            Some(typing) => Ok(typing.send().await),
+            None => Ok(result),
+        }
     }
     // An idle SQLite poll should not lock out writers or clone the board.
     // Always run normal ticks when a lease expires, a schedule/typing timer
@@ -256,24 +288,19 @@ impl Board {
     }
 
     async fn call(&self, r: &Request, repoll: bool) -> Result<Value> {
-        let me = self.clone();
-        let req = r.clone();
-        spawn_blocking(move || {
-            // First call always validates filters and permissions. Reuse an
-            // empty page only if both the cached cursor and SQL revision match.
-            if repoll
-                && req.path == "/events"
-                && let Some(after) = req.q("after")
-                && me
-                    .store
-                    .cache_matches(|s| s.seq.to_string() == after && Self::idle(s))?
-            {
-                return Ok(json!({"cursor":after,"events":[]}));
-            }
-            me.execute(&req)
-        })
-        .await
-        .map_err(internal)?
+        // First call always validates filters and permissions. Reuse an
+        // empty page only if both the cached cursor and SQL revision match.
+        if repoll
+            && r.path == "/events"
+            && let Some(after) = r.q("after")
+            && self
+                .store
+                .cache_matches(|s| s.seq.to_string() == after && Self::idle(s))
+                .await?
+        {
+            return Ok(json!({"cursor":after,"events":[]}));
+        }
+        self.execute(r).await
     }
     pub async fn request(&self, mut r: Request) -> Result<Value> {
         let wait = if r.path == "/tasks/claim" {
@@ -349,40 +376,60 @@ impl Board {
         self.background(std::future::pending::<()>()).await;
     }
 
-    fn background_step(&self) -> Result<()> {
-        if self.store.cache_matches(Self::idle)? {
+    async fn background_step(&self) -> Result<()> {
+        if self.store.cache_matches(Self::idle).await? {
             return Ok(());
         }
-        let committed = self.store.apply_commands(|s| {
-            let ((), ticked) = Self::apply_command(s, &Request::default(), |_| Ok(()))?;
-            Ok((board_sync::lease(s), ticked))
-        })?;
+        let committed = self
+            .store
+            .apply_commands(|s| {
+                let ((), ticked) = Self::apply_command(s, &Request::default(), |_| Ok(()))?;
+                Ok((board_sync::lease(s), ticked))
+            })
+            .await?;
         if let Some(job) = self.publish(committed) {
-            let outcome = board_sync::deliver_with_files(&job, |id| self.store.get(id));
+            let outcome = match self.job_files(&job).await {
+                Ok(files) => board_sync::deliver_with_files(&job, &files).await,
+                Err(err) => Err(err),
+            };
             self.store
-                .apply_commands(|s| board_sync::settle(s, &job, outcome))?;
+                .apply_commands(|s| board_sync::settle(s, &job, outcome))
+                .await?;
             self.changed.notify_waiters();
         }
         Ok(())
+    }
+
+    async fn job_files(&self, job: &Value) -> Result<BTreeMap<String, Vec<u8>>> {
+        let mut files = BTreeMap::new();
+        if job["event"] != "files" {
+            return Ok(files);
+        }
+        for row in job["message"]["attachments"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            if let Some(id) = row["id"].as_str() {
+                files.insert(id.to_owned(), self.store.get(id).await?);
+            }
+        }
+        Ok(files)
     }
 
     async fn background(&self, stopped: impl Future) {
         tokio::pin!(stopped);
         let mut timer = tokio::time::interval(Duration::from_millis(500));
         loop {
-            // A blocking delivery already underway must still settle its lease.
+            // A delivery already underway must still settle its lease.
             // Check the signal before starting the next iteration.
             tokio::select! {
                 biased;
                 _ = &mut stopped => return,
                 _ = timer.tick() => {}
             }
-            let board = self.clone();
-            let task = spawn_blocking(move || board.background_step()).await;
-            match task {
-                Ok(Ok(())) => (),
-                Ok(Err(e)) => eprintln!("board: {e}"),
-                Err(e) => eprintln!("board: {e}"),
+            if let Err(e) = self.background_step().await {
+                eprintln!("board: {e}");
             }
             timer.reset();
         }
@@ -531,6 +578,41 @@ async fn respond(
     )
         .into_response())
 }
+fn sse_page(
+    queue: &mut VecDeque<SseEvent>,
+    request: &mut Request,
+    kind: &str,
+    page: &Value,
+) -> bool {
+    let mut last = request.q("after").unwrap_or_default().to_owned();
+    let rows = page["events"].as_array();
+    for event in rows.into_iter().flatten() {
+        last = event["cursor"].as_str().unwrap_or_default().into();
+        queue.push_back(
+            SseEvent::default()
+                .id(last.clone())
+                .event(kind)
+                .data(event.to_string()),
+        );
+    }
+    if let Some(cursor) = page["cursor"].as_str() {
+        if cursor != last {
+            queue.push_back(SseEvent::default().id(cursor));
+        }
+        if let Some(object) = request.query.as_object_mut() {
+            object.insert("after".into(), json!(cursor));
+        }
+    }
+    rows.is_some_and(|rows| !rows.is_empty())
+}
+
+struct SseFeed {
+    board: Board,
+    request: Request,
+    kind: &'static str,
+    queue: VecDeque<SseEvent>,
+}
+
 async fn sse(board: Board, mut r: Request) -> Result<Response> {
     let kind = if r.path == "/events" {
         "board"
@@ -541,31 +623,42 @@ async fn sse(board: Board, mut r: Request) -> Result<Response> {
         obj.remove("wait");
     }
     let first = board.request(r.clone()).await?;
-    let events = async_stream::stream! {
-    let mut page=first;
-    yield Ok::<_,std::convert::Infallible>(Bytes::from_static(b": connected\n\n"));
-    loop{
-    let mut last=r.q("after").unwrap_or_default().to_owned();
-    for e in page["events"].as_array().into_iter().flatten(){
-    last=e["cursor"].as_str().unwrap_or_default().into();
-    yield Ok(Bytes::from(format!("id: {last}\nevent: {kind}\ndata: {e}\n\n")));
-    }
-    if let Some(cursor)=page["cursor"].as_str(){
-    if cursor!=last{yield Ok(Bytes::from(format!("id: {cursor}\n\n")))}
-    r.query["after"]=json!(cursor);
-    }
-    r.query.as_object_mut().unwrap().remove("last");r.query["wait"]=json!("15");
-    match board.request(r.clone()).await{Ok(next)=>page=next,Err(_)=>break}
-    if page["events"].as_array().is_none_or(|v|v.is_empty()){yield Ok(Bytes::from_static(b": ping\n\n"));}
-    }
-    };
-    Ok((
-        [
-            (header::CONTENT_TYPE, "text/event-stream"),
-            (header::CACHE_CONTROL, "no-cache"),
-        ],
-        Body::from_stream(events),
-    )
+    let mut queue = VecDeque::new();
+    queue.push_back(SseEvent::default().comment("connected"));
+    sse_page(&mut queue, &mut r, kind, &first);
+    let events = stream::unfold(
+        SseFeed {
+            board,
+            request: r,
+            kind,
+            queue,
+        },
+        |mut feed| async move {
+            loop {
+                if let Some(event) = feed.queue.pop_front() {
+                    return Some((Ok::<_, std::convert::Infallible>(event), feed));
+                }
+                if let Some(object) = feed.request.query.as_object_mut() {
+                    object.remove("last");
+                    object.insert("wait".into(), json!("15"));
+                }
+                match feed.board.request(feed.request.clone()).await {
+                    Ok(next) => {
+                        if !sse_page(&mut feed.queue, &mut feed.request, feed.kind, &next) {
+                            feed.queue.push_back(SseEvent::default().comment("ping"));
+                        }
+                    }
+                    Err(_) => return None,
+                }
+            }
+        },
+    );
+    Ok(Sse::new(events)
+        .keep_alive(
+            KeepAlive::new()
+                .interval(Duration::from_secs(15))
+                .text("ping"),
+        )
         .into_response())
 }
 
@@ -593,12 +686,7 @@ async fn stop() {
 }
 #[cfg(feature = "inspector")]
 fn launch(url: &str) {
-    #[cfg(target_os = "macos")]
-    let _ = std::process::Command::new("open").arg(url).spawn();
-    #[cfg(target_os = "linux")]
-    let _ = std::process::Command::new("xdg-open").arg(url).spawn();
-    #[cfg(windows)]
-    let _ = std::process::Command::new("explorer").arg(url).spawn();
+    let _ = open::that_detached(url);
 }
 pub async fn serve(options: Options) -> anyhow::Result<()> {
     let listener = TcpListener::bind((options.bind.as_str(), options.port))
@@ -610,6 +698,12 @@ pub async fn serve(options: Options) -> anyhow::Result<()> {
             )
         })?;
     let addr = listener.local_addr()?;
+    if !options.tailscale.is_empty() && !addr.ip().is_loopback() {
+        anyhow::bail!(
+            "--tailscale trusts Tailscale's local headers, so it only works on a loopback listener; bind 127.0.0.1 or ::1 instead of {}",
+            options.bind
+        );
+    }
     let port = addr.port();
     let host = if addr.ip().is_unspecified() {
         format!("127.0.0.1:{port}")
@@ -629,7 +723,7 @@ pub async fn serve(options: Options) -> anyhow::Result<()> {
         }
     };
     let identity = Arc::new(Identity::issue(&url, &identity::local_handle()));
-    let _saved = identity.save()?;
+    let saved = identity.save().await?;
     board.url = url.clone();
     board.expires = identity.expires.clone();
     let router = mount(
@@ -673,8 +767,7 @@ pub async fn serve(options: Options) -> anyhow::Result<()> {
         result = axum::serve(listener, router).into_future() => result,
         _ = stop() => Ok(()),
     };
-    worker.shutdown().await?;
-    Ok(result?)
+    finish_serve(result, worker, saved).await
 }
 #[cfg(feature = "inspector")]
 pub async fn inspect(
@@ -773,7 +866,7 @@ mod worker_tests {
         let b = Board::open_sqlite(dir.path()).await?;
         let poll = Request::new("GET", "/events?after=0");
         assert_eq!(a.call(&poll, false).await?["cursor"], "0");
-        assert!(a.store.cache_matches(Board::idle)?);
+        assert!(a.store.cache_matches(Board::idle).await?);
         assert_eq!(a.call(&poll, true).await?["events"], json!([]));
         a.post("dev", "local").await?;
         let first = a.call(&poll, true).await?;
@@ -783,15 +876,15 @@ mod worker_tests {
             &format!("/events?after={}", first["cursor"].as_str().unwrap()),
         );
         b.post("dev", "external").await?;
-        assert!(!a.store.cache_matches(Board::idle)?);
+        assert!(!a.store.cache_matches(Board::idle).await?);
         let second = a.call(&next, true).await?;
         assert_eq!(second["events"][0]["message"]["text"], "external");
         a.request(Request::new("POST", "/schedules").with_body(json!({
             "channel":"dev", "text":"due", "in":"0s"
         })))
         .await?;
-        assert!(!a.store.cache_matches(Board::idle)?);
-        a.background_step()?;
+        assert!(!a.store.cache_matches(Board::idle).await?);
+        a.background_step().await?;
         let third = a.call(&next, true).await?;
         assert!(
             third["events"]
@@ -823,5 +916,380 @@ mod worker_tests {
         })
         .await
         .expect("the dropped handle should stop the worker and release the board");
+    }
+}
+
+#[cfg(test)]
+mod runtime_tests {
+    use super::*;
+    use serde_json::json;
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio::sync::{Notify, mpsc};
+    use tokio::time::timeout;
+
+    #[derive(Clone, Default)]
+    struct Halt {
+        arrived: Arc<Notify>,
+        release: Arc<Notify>,
+    }
+    impl Halt {
+        fn new() -> Self {
+            Self::default()
+        }
+        async fn hold(&self) {
+            self.arrived.notify_one();
+            self.release.notified().await;
+        }
+        async fn wait(&self) {
+            timeout(Duration::from_secs(5), self.arrived.notified())
+                .await
+                .expect("provider gate was never reached");
+        }
+        fn open(&self) {
+            self.release.notify_one();
+        }
+    }
+
+    async fn read_request(socket: &mut tokio::net::TcpStream) -> String {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let header_end = loop {
+            let n = socket.read(&mut chunk).await.unwrap();
+            assert!(n > 0, "client closed before sending a request");
+            buf.extend_from_slice(&chunk[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+        };
+        let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+        let length = head
+            .lines()
+            .find_map(|line| {
+                line.to_ascii_lowercase()
+                    .strip_prefix("content-length:")
+                    .and_then(|value| value.trim().parse::<usize>().ok())
+            })
+            .unwrap_or(0);
+        while buf.len() < header_end + length {
+            let n = socket.read(&mut chunk).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        }
+        head
+    }
+
+    async fn mock_provider(
+        responses: Vec<&'static str>,
+        first_halt: Option<Halt>,
+    ) -> anyhow::Result<(String, mpsc::UnboundedReceiver<String>)> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}", listener.local_addr()?);
+        let (tx, rx) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            for (index, body) in responses.into_iter().enumerate() {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let head = read_request(&mut socket).await;
+                let line = head.lines().next().unwrap_or_default().to_string();
+                tx.send(line).unwrap();
+                if index == 0
+                    && let Some(halt) = &first_halt
+                {
+                    halt.hold().await;
+                }
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+            }
+        });
+        Ok((url, rx))
+    }
+
+    async fn sqlite_with_provider(api: &str) -> anyhow::Result<(tempfile::TempDir, Board)> {
+        let dir = tempfile::tempdir()?;
+        let board = Board::open_sqlite(dir.path()).await?;
+        board
+            .store
+            .apply_commands(|s| {
+                s.extra.providers = json!({
+                    "work":{"platform":"slack","token":"testing","api":api,"channels":{"C1":"dev"}}
+                });
+                Ok(())
+            })
+            .await?;
+        Ok((dir, board))
+    }
+
+    #[tokio::test]
+    async fn provider_request_hangs_without_holding_board_or_database_locks() -> anyhow::Result<()>
+    {
+        let halt = Halt::new();
+        let (api, mut requests) = mock_provider(
+            vec![r#"{"ok":true,"channels":[{"name":"team","id":"C1"}]}"#],
+            Some(halt.clone()),
+        )
+        .await?;
+        let (_dir, board) = sqlite_with_provider(&api).await?;
+        board
+            .request(Request::new("POST", "/inbox/work").with_body(json!({"events":[
+                {"id":"n1","event":{"kind":"message","channel":"work:C1","thread":"work:C1:1","subthread":null,"message":"1","text":"hi","author":{}}}
+            ]})))
+            .await?;
+        let reader = board.clone();
+        let pending = tokio::spawn(async move {
+            reader
+                .request(Request::new("GET", "/inbox/work?channel=%23team"))
+                .await
+        });
+        timeout(Duration::from_secs(5), requests.recv())
+            .await?
+            .unwrap();
+        halt.wait().await;
+        let posted = timeout(
+            Duration::from_millis(500),
+            board.post("dev", "while provider hangs"),
+        )
+        .await??;
+        assert_eq!(posted["text"], "while provider hangs");
+        let messages = timeout(
+            Duration::from_millis(500),
+            board.store.transaction(|state| Ok(state.messages.len())),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("store transaction blocked during provider request"))??;
+        assert!(messages >= 1);
+        halt.open();
+        let history = timeout(Duration::from_secs(5), pending).await???;
+        assert_eq!(history["events"][0]["channel"], "work:C1");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn canceled_provider_request_commits_nothing_and_leaves_board_usable()
+    -> anyhow::Result<()> {
+        let halt = Halt::new();
+        let (api, mut requests) = mock_provider(
+            vec![r#"{"ok":true,"channels":[{"name":"team","id":"C1"}]}"#],
+            Some(halt.clone()),
+        )
+        .await?;
+        let (_dir, board) = sqlite_with_provider(&api).await?;
+        let reader = board.clone();
+        let task = tokio::spawn(async move {
+            reader
+                .request(Request::new("GET", "/inbox/work?channel=%23team"))
+                .await
+        });
+        timeout(Duration::from_secs(5), requests.recv())
+            .await?
+            .unwrap();
+        halt.wait().await;
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        halt.open();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        board
+            .store
+            .transaction(|s| {
+                assert!(s.extra.sync.is_null());
+                Ok(())
+            })
+            .await?;
+        let posted = board.post("dev", "after cancel").await?;
+        assert_eq!(posted["text"], "after cancel");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn http_disconnect_during_suspended_provider_leaves_no_partial_state()
+    -> anyhow::Result<()> {
+        let halt = Halt::new();
+        let (api, mut requests) = mock_provider(
+            vec![r#"{"ok":true,"channels":[{"name":"team","id":"C1"}]}"#],
+            Some(halt.clone()),
+        )
+        .await?;
+        let (_dir, board) = sqlite_with_provider(&api).await?;
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let url = format!("http://{addr}/api/board");
+        let (app, token) = crate::local_router(board.clone(), &url, "editor");
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut socket = tokio::net::TcpStream::connect(addr).await?;
+        let request = format!(
+            "GET /api/board/inbox/work?channel=%23team HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+        );
+        socket.write_all(request.as_bytes()).await?;
+        timeout(Duration::from_secs(5), requests.recv())
+            .await?
+            .unwrap();
+        halt.wait().await;
+        drop(socket);
+        halt.open();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        board
+            .store
+            .transaction(|s| {
+                assert!(s.extra.sync.is_null());
+                Ok(())
+            })
+            .await?;
+        let posted = board.post("dev", "after disconnect").await?;
+        assert_eq!(posted["text"], "after disconnect");
+        server.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn background_delivery_releases_locks_before_provider_io() -> anyhow::Result<()> {
+        let halt = Halt::new();
+        let (api, mut requests) =
+            mock_provider(vec![r#"{"ok":true,"ts":"123.456"}"#], Some(halt.clone())).await?;
+        let (_dir, board) = sqlite_with_provider(&api).await?;
+        let first = board.post("dev", "outbound").await?;
+        let first_id = first["id"].as_str().unwrap().to_owned();
+        let another = board.clone();
+        let delivering = tokio::spawn(async move { another.background_step().await });
+        let line = timeout(Duration::from_secs(5), requests.recv())
+            .await?
+            .unwrap();
+        assert!(
+            line.contains("/chat.postMessage"),
+            "unexpected request: {line}"
+        );
+        halt.wait().await;
+        let posted = timeout(
+            Duration::from_millis(500),
+            board.post("dev", "during delivery"),
+        )
+        .await??;
+        assert_eq!(posted["text"], "during delivery");
+        let other = timeout(
+            Duration::from_millis(500),
+            board.request(
+                Request::new("POST", "/messages")
+                    .with_body(json!({"channel":"docs","text":"other writer"})),
+            ),
+        )
+        .await??;
+        assert_eq!(other["message"]["text"], "other writer");
+        halt.open();
+        timeout(Duration::from_secs(5), delivering).await???;
+        board
+            .store
+            .transaction(|s| {
+                let queue = s.extra.sync["outbox"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default();
+                assert!(queue.iter().all(|row| row["lease"].is_null()));
+                assert!(!queue.iter().any(|row| row["id"] == first_id.as_str()));
+                Ok(())
+            })
+            .await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn worker_shutdown_waits_for_in_flight_delivery() -> anyhow::Result<()> {
+        let halt = Halt::new();
+        let (api, mut requests) =
+            mock_provider(vec![r#"{"ok":true,"ts":"9.9"}"#], Some(halt.clone())).await?;
+        let (_dir, board) = sqlite_with_provider(&api).await?;
+        let first = board.post("dev", "outbound worker").await?;
+        let first_id = first["id"].as_str().unwrap().to_owned();
+        let worker = board.start_background();
+        timeout(Duration::from_secs(5), requests.recv())
+            .await?
+            .unwrap();
+        halt.wait().await;
+        let mut shutdown = tokio::spawn(async move { worker.shutdown().await });
+        assert!(
+            timeout(Duration::from_millis(200), &mut shutdown)
+                .await
+                .is_err()
+        );
+        halt.open();
+        timeout(Duration::from_secs(5), shutdown).await???;
+        board
+            .store
+            .transaction(|s| {
+                let queue = s.extra.sync["outbox"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default();
+                assert!(!queue.iter().any(|row| row["id"] == first_id.as_str()));
+                assert!(queue.iter().all(|row| row["lease"].is_null()));
+                Ok(())
+            })
+            .await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn background_failure_releases_lease_and_retries_after_backoff() -> anyhow::Result<()> {
+        let (api, mut requests) = mock_provider(
+            vec![
+                r#"{"ok":false,"error":"injected"}"#,
+                r#"{"ok":true,"ts":"7.7"}"#,
+            ],
+            None,
+        )
+        .await?;
+        let (_dir, board) = sqlite_with_provider(&api).await?;
+        let first = board.post("dev", "retry me").await?;
+        let first_id = first["id"].as_str().unwrap().to_owned();
+        board.background_step().await?;
+        let line = timeout(Duration::from_secs(5), requests.recv())
+            .await?
+            .unwrap();
+        assert!(
+            line.contains("/chat.postMessage"),
+            "unexpected request: {line}"
+        );
+        board
+            .store
+            .transaction(|s| {
+                let row = &s.extra.sync["outbox"][0];
+                assert_eq!(row["id"], first_id.as_str());
+                assert_eq!(row["attempt"], 1);
+                assert!(row["lease"].is_null());
+                assert!(row["until"].as_i64().unwrap() > 0);
+                Ok(())
+            })
+            .await?;
+        board
+            .store
+            .transaction(|s| {
+                s.extra.sync["outbox"][0]["until"] = json!(0);
+                Ok(())
+            })
+            .await?;
+        board.background_step().await?;
+        let line = timeout(Duration::from_secs(5), requests.recv())
+            .await?
+            .unwrap();
+        assert!(
+            line.contains("/chat.postMessage"),
+            "unexpected request: {line}"
+        );
+        board
+            .store
+            .transaction(|s| {
+                let queue = s.extra.sync["outbox"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default();
+                assert!(queue.is_empty());
+                Ok(())
+            })
+            .await?;
+        Ok(())
     }
 }

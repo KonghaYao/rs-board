@@ -4,7 +4,6 @@ import hashlib
 import os
 import platform
 import subprocess
-import sys
 import tempfile
 import zipfile
 
@@ -33,7 +32,7 @@ def main():
     out.parent.mkdir(exist_ok=True)
     with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
         archive.write(binary, name)
-        for doc in ("LICENSE", "NOTICE", "THIRD-PARTY-NOTICES.txt", "QUICKSTART.md"):
+        for doc in ("LICENSE", "NOTICE", "THIRD-PARTY-NOTICES.txt"):
             archive.write(doc)
     with tempfile.TemporaryDirectory(prefix="board release ") as tmp:
         with zipfile.ZipFile(out) as archive:
@@ -41,7 +40,6 @@ def main():
         exe = Path(tmp) / name
         exe.chmod(0o755)
         subprocess.run([str(exe), "mcp", "--help"], check=True)
-        subprocess.run([sys.executable, "acceptance/native.py", str(exe)], check=True)
     print(hashlib.sha256(out.read_bytes()).hexdigest(), out.name)
 
 

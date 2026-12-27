@@ -1,9 +1,38 @@
 //! Delivery is split into a short transaction that claims a job, a provider
 //! call with no storage lock held, and a transaction committing its receipt.
 use super::*;
+use backon::{BackoffBuilder, ExponentialBuilder};
 use board_core::millis;
-use std::collections::HashSet;
+use std::{
+    collections::{BTreeMap, HashSet},
+    time::Duration,
+};
 const PRINCIPAL: &str = "board:sync";
+const BACKOFF_MIN: Duration = Duration::from_millis(1000);
+const BACKOFF_MAX: Duration = Duration::from_secs(30);
+const RETRY_AFTER_MAX_MS: u64 = 5 * 60 * 1000;
+
+fn backoff_delay(attempt: u64) -> Duration {
+    let mut backoff = ExponentialBuilder::default()
+        .with_min_delay(BACKOFF_MIN)
+        .with_max_delay(BACKOFF_MAX)
+        .with_factor(2.0)
+        .with_jitter()
+        .without_max_times()
+        .build();
+    let mut delay = backoff.next().unwrap_or(BACKOFF_MIN);
+    for _ in 1..attempt.max(1) {
+        delay = backoff.next().unwrap_or(delay);
+    }
+    delay
+}
+
+fn retry_delay(attempt: u64, error: &Error) -> Duration {
+    if let Some(ms) = error.details.get("retryAfterMs").and_then(Value::as_u64) {
+        return Duration::from_millis(ms.min(RETRY_AFTER_MAX_MS));
+    }
+    backoff_delay(attempt)
+}
 
 fn enqueue(sync: &mut Value, config: &Value, event: &Event, message: &Message, target: &str) {
     let key = key_of(target);
@@ -256,21 +285,22 @@ pub fn lease(s: &mut State) -> Option<Value> {
     }
     None
 }
-pub fn deliver(job: &Value) -> Result<Value> {
-    providers::send(job)
+pub async fn deliver(job: &Value) -> Result<Value> {
+    providers::send(job).await
 }
 
 /// Uploading attachments is a separate job so a failed upload never re-posts the text.
-pub fn deliver_with_files(job: &Value, get: impl FnMut(&str) -> Result<Vec<u8>>) -> Result<Value> {
+/// The caller reads attachment bytes outside the board transaction and passes them in.
+pub async fn deliver_with_files(job: &Value, files: &BTreeMap<String, Vec<u8>>) -> Result<Value> {
     if job["event"] != "files" {
-        return deliver(job);
+        return deliver(job).await;
     }
-    match providers::upload(job, get) {
+    match providers::upload(job, files).await {
         Err(_) if job["attempt"].as_u64().unwrap_or_default() >= 4 => {
             let mut note = job.clone();
             note["event"] = json!("message.edited");
             note["noteFiles"] = json!(true);
-            providers::send(&note)?;
+            providers::send(&note).await?;
             Ok(Value::Null)
         }
         outcome => outcome,
@@ -307,10 +337,11 @@ pub fn settle(s: &mut State, job: &Value, result: Result<Value>) -> Result<()> {
             }
             body["external"] = value;
         }
-        Err(_) if attempt < 5 => {
+        Err(error) if attempt < 5 => {
+            let delay = retry_delay(attempt, &error);
             queue[index]["attempt"] = json!(attempt);
             queue[index]["lease"] = Value::Null;
-            queue[index]["until"] = json!(millis() + (1000i64 << (attempt - 1)));
+            queue[index]["until"] = json!(millis() + delay.as_millis() as i64);
             return Ok(());
         }
         Err(error) => {
@@ -374,13 +405,62 @@ impl Typing {
             status: r.body["status"].as_str().map(str::to_owned),
         }
     }
-    pub fn send(self) -> Value {
+    pub async fn send(self) -> Value {
         let mut targets = Vec::new();
         for (external, options) in self.destinations {
-            if providers::typing(&options, &external, self.status.as_deref()).is_ok() {
+            if providers::typing(&options, &external, self.status.as_deref())
+                .await
+                .is_ok()
+            {
                 targets.push(external)
             }
         }
         json!({"targets":targets})
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backoff_delay_grows_with_attempt_and_stays_bounded() {
+        let mut previous_max = 0;
+        for attempt in 1..=4u64 {
+            let base = 1000u64 << (attempt - 1);
+            let mut samples = Vec::new();
+            for _ in 0..32 {
+                let delay = backoff_delay(attempt).as_millis() as u64;
+                assert!(delay >= base, "attempt={attempt} delay={delay}");
+                assert!(delay <= base * 2, "attempt={attempt} delay={delay}");
+                samples.push(delay);
+            }
+            let max = samples.iter().max().copied().unwrap();
+            assert!(max >= base);
+            if attempt > 1 {
+                assert!(max >= previous_max);
+            }
+            previous_max = max;
+        }
+        for (attempt, base) in [(5u64, 16_000u64), (6, 30_000), (10, 30_000), (50, 30_000)] {
+            for _ in 0..16 {
+                let delay = backoff_delay(attempt).as_millis() as u64;
+                assert!(delay >= base, "attempt={attempt} delay={delay}");
+                assert!(delay <= base * 2, "attempt={attempt} delay={delay}");
+            }
+        }
+    }
+
+    #[test]
+    fn retry_after_details_take_priority_over_backoff() {
+        let error =
+            Error::new(429, "ratelimited", "rate limited").with(json!({"retryAfterMs": 1000}));
+        assert_eq!(retry_delay(1, &error), Duration::from_millis(1000));
+        let capped = Error::new(429, "ratelimited", "rate limited")
+            .with(json!({"retryAfterMs": 10_000_000}));
+        assert_eq!(retry_delay(1, &capped), Duration::from_millis(300_000));
+        let fallback = Error::new(429, "ratelimited", "rate limited");
+        let delay = retry_delay(1, &fallback).as_millis();
+        assert!((1000..=2000).contains(&delay));
     }
 }

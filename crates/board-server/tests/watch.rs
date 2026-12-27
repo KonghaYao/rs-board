@@ -141,7 +141,7 @@ async fn narrowed_callers_do_not_discard_matches_or_overwrite_registration() -> 
 #[tokio::test]
 async fn rename_and_reopen_preserve_event_snapshot_and_lease() -> anyhow::Result<()> {
     let temp = tempfile::tempdir()?;
-    let c = start(Board::sqlite(temp.path())?).await?;
+    let c = start(Board::sqlite(temp.path()).await?).await?;
     c.register(json!({"watch":{"triage":{"tail":"triage"}}}))
         .await?;
     let initial = c.post("triage", "original").await?;
@@ -151,7 +151,7 @@ async fn rename_and_reopen_preserve_event_snapshot_and_lease() -> anyhow::Result
     assert_eq!(rows[0]["event"]["message"]["channel"], "kept/triage");
     assert_eq!(rows[0]["event"]["payload"]["channel"], "kept/triage");
     assert_eq!(rows[0]["event"]["message"]["text"], "original");
-    let fresh = start(Board::sqlite(temp.path())?).await?;
+    let fresh = start(Board::sqlite(temp.path()).await?).await?;
     assert_eq!(fresh.matches(json!({})).await?, json!([]));
     done(&fresh, &rows[0]).await?;
     assert_eq!(

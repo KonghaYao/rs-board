@@ -14,11 +14,14 @@ default = ["standalone"]
 standalone = ["dep:board-server", "dep:board-mcp"]
 
 [dependencies]
+clap = { version = "4", features = ["string"] }
+clap_complete = "4"
+strsim = "0.11"
+textwrap = "0.16"
 board-mcp = { path = "../board-mcp", optional = true }
 board-server = { path = "../board-server", optional = true }
 board-client = { path = "../board-client" }
 board-core = { path = "../board-core" }
-board-conformance = { path = "../board-conformance" }
 board-messages = { path = "../board-messages" }
 serde_json.workspace = true
 chrono.workspace = true
@@ -28,12 +31,16 @@ sha2.workspace = true
 regex.workspace = true
 hex.workspace = true
 url.workspace = true
-tokio = { workspace = true, features = ["rt", "macros", "sync", "time", "process", "signal"] }
+tokio = { workspace = true, features = ["rt", "macros", "sync", "time", "process", "signal", "fs", "io-std", "io-util"] }
 reqwest.workspace = true
 anyhow.workspace = true
 mime_guess.workspace = true
 libc.workspace = true
 percent-encoding.workspace = true
+unicode-width = "0.1"
+content_disposition = "0.4"
+async-trait = "0.1"
+futures-util.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["net", "io-util"] }

@@ -8,6 +8,7 @@ use rs_board::{
 use serde_json::json;
 use std::{
     collections::HashMap,
+    future::Future,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -19,27 +20,75 @@ struct Records {
     stale_revision: bool,
 }
 
-impl BoardTx for Records {
-    fn revision(&mut self) -> Result<u64> {
-        Ok(self.revision)
+struct TestTx {
+    db: Arc<Mutex<Database>>,
+    records: Records,
+    receipts: Vec<String>,
+}
+
+impl BoardTx for TestTx {
+    type Host<'a>
+        = Vec<String>
+    where
+        Self: 'a;
+
+    fn host(&mut self) -> &mut Self::Host<'_> {
+        &mut self.receipts
     }
 
-    fn load(&mut self) -> Result<StoredBoard> {
-        Ok(self.board.clone())
+    fn revision(&mut self) -> impl Future<Output = Result<u64>> + Send {
+        let revision = self.records.revision;
+        async move { Ok(revision) }
     }
 
-    fn stage(&mut self, expected: u64, changes: ChangeSet) -> Result<u64> {
-        assert_eq!(self.revision, expected);
-        self.board.snapshot = changes.snapshot;
-        for (seq, bytes) in changes.events {
-            assert!(self.board.events.last().is_none_or(|(last, _)| *last < seq));
-            self.board.events.push((seq, bytes));
-        }
-        if !self.stale_revision {
-            self.revision += 1;
-        }
-        Ok(self.revision)
+    fn load(&mut self) -> impl Future<Output = Result<StoredBoard>> + Send {
+        let board = self.records.board.clone();
+        async move { Ok(board) }
     }
+
+    fn stage(
+        &mut self,
+        expected: u64,
+        changes: ChangeSet,
+    ) -> impl Future<Output = Result<u64>> + Send {
+        let records = &mut self.records;
+        async move {
+            assert_eq!(records.revision, expected);
+            records.board.snapshot = changes.snapshot;
+            for (seq, bytes) in changes.events {
+                assert!(
+                    records
+                        .board
+                        .events
+                        .last()
+                        .is_none_or(|(last, _)| *last < seq)
+                );
+                records.board.events.push((seq, bytes));
+            }
+            if !records.stale_revision {
+                records.revision += 1;
+            }
+            Ok(records.revision)
+        }
+    }
+
+    async fn commit(self) -> Result<()> {
+        let records = self.records;
+        let receipts = self.receipts;
+        let mut db = self.db.lock().unwrap();
+        let fault = db.fault.take();
+        if matches!(fault, Some(Fault::RejectCommit)) {
+            return Err(Error::new(500, "commit_failed", "injected commit failure"));
+        }
+        db.records = records;
+        db.receipts = receipts;
+        if matches!(fault, Some(Fault::LoseAck)) {
+            return Err(Error::new(500, "unknown", "commit response lost"));
+        }
+        Ok(())
+    }
+
+    async fn rollback(self) {}
 }
 
 enum Fault {
@@ -59,45 +108,53 @@ struct Database {
 struct TestBackend(Arc<Mutex<Database>>);
 
 impl Backend for TestBackend {
-    type Host<'tx> = &'tx mut Vec<String>;
+    type Tx = TestTx;
 
-    fn transaction<T>(
-        &mut self,
-        run: impl for<'tx> FnOnce(&'tx mut dyn BoardTx, Self::Host<'tx>) -> Result<T>,
-    ) -> Result<T> {
-        let mut db = self.0.lock().unwrap();
-        let mut records = db.records.clone();
-        let mut receipts = db.receipts.clone();
-        let output = run(&mut records, &mut receipts)?;
-        let fault = db.fault.take();
-        if matches!(fault, Some(Fault::RejectCommit)) {
-            return Err(Error::new(500, "commit_failed", "injected commit failure"));
+    fn begin(&self) -> impl Future<Output = Result<Self::Tx>> + Send {
+        let shared = self.0.clone();
+        async move {
+            let (records, receipts) = {
+                let db = shared.lock().unwrap();
+                (db.records.clone(), db.receipts.clone())
+            };
+            Ok(TestTx {
+                db: shared,
+                records,
+                receipts,
+            })
         }
-        db.records = records;
-        db.receipts = receipts;
-        if matches!(fault, Some(Fault::LoseAck)) {
-            return Err(Error::new(500, "unknown", "commit response lost"));
-        }
-        Ok(output)
     }
 
-    fn put(&mut self, key: &str, bytes: &[u8]) -> Result<()> {
-        self.0
-            .lock()
-            .unwrap()
-            .files
-            .insert(key.into(), bytes.to_vec());
-        Ok(())
+    fn put(&self, key: &str, bytes: &[u8]) -> impl Future<Output = Result<()>> + Send {
+        let shared = self.0.clone();
+        let key = key.to_owned();
+        let bytes = bytes.to_vec();
+        async move {
+            let mut db = shared.lock().unwrap();
+            match db.files.entry(key) {
+                std::collections::hash_map::Entry::Occupied(_) => Err(Error::new(
+                    409,
+                    "attachment_exists",
+                    "attachment already exists",
+                )),
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    slot.insert(bytes);
+                    Ok(())
+                }
+            }
+        }
     }
 
-    fn get(&mut self, key: &str) -> Result<Vec<u8>> {
-        self.0
-            .lock()
-            .unwrap()
-            .files
-            .get(key)
-            .cloned()
-            .ok_or_else(|| Error::new(404, "missing", "no bytes for key"))
+    fn get(&self, key: &str) -> impl Future<Output = Result<Vec<u8>>> + Send {
+        let shared = self.0.clone();
+        let key = key.to_owned();
+        async move {
+            let db = shared.lock().unwrap();
+            db.files
+                .get(&key)
+                .cloned()
+                .ok_or_else(|| Error::new(404, "missing", "no bytes for key"))
+        }
     }
 }
 
@@ -127,24 +184,32 @@ async fn client_claim_and_atomic_settlement_survive_reopen() -> anyhow::Result<(
         .local_request("POST", &format!("/tasks/{}/complete", task.id))?
         .with_body(json!({"epoch": claim.epoch(), "token": proof["token"], "result": "built"}));
     // A private write may fail after both domain commands have succeeded.
-    let aborted: Result<()> = board.transact(|commands, receipts| {
-        commands.execute(&reply)?;
-        commands.execute(&finish)?;
-        receipts.push(task.id.clone());
+    let aborted: Result<()> = async {
+        let mut tx = board.begin().await?;
+        tx.commands(|commands| {
+            commands.execute(&reply)?;
+            commands.execute(&finish)?;
+            Ok(())
+        })?;
+        tx.host().push(task.id.clone());
+        tx.rollback().await;
         Err(Error::new(500, "receipt_failed", "host aborted"))
-    });
+    }
+    .await;
     assert_eq!(aborted.unwrap_err().code, "receipt_failed");
     let unchanged = client.thread(&task.id).await?;
     assert!(unchanged.replies.is_empty());
     assert_eq!(unchanged.message.task.unwrap().state, TaskState::Claimed);
     assert!(backend.0.lock().unwrap().receipts.is_empty());
 
-    board.transact(|commands, receipts| {
+    let mut tx = board.begin().await?;
+    tx.commands(|commands| {
         commands.execute(&reply)?;
         commands.execute(&finish)?;
-        receipts.push(task.id.clone());
         Ok(())
     })?;
+    tx.host().push(task.id.clone());
+    tx.commit().await?;
     {
         let db = backend.0.lock().unwrap();
         assert_eq!(db.records.revision, revision + 1);
@@ -173,11 +238,13 @@ async fn failed_commit_preserves_cached_state_and_event_prefix() -> anyhow::Resu
     let root = client.post("work", "committed").await?;
     let before = client.events("0", Duration::ZERO).await?;
     backend.0.lock().unwrap().fault = Some(Fault::RejectCommit);
-    let failure = board.transact(|commands, receipts| {
-        receipts.push("must not survive".into());
+    let mut tx = board.begin().await?;
+    tx.host().push("must not survive".into());
+    tx.commands(|commands| {
         commands.execute(&post("uncommitted"))?;
         Ok(())
-    });
+    })?;
+    let failure = tx.commit().await;
     assert_eq!(failure.unwrap_err().code, "commit_failed");
     assert!(backend.0.lock().unwrap().receipts.is_empty());
     let after = client.events("0", Duration::ZERO).await?;
@@ -194,14 +261,13 @@ async fn failed_commit_preserves_cached_state_and_event_prefix() -> anyhow::Resu
     Ok(())
 }
 
-#[test]
-fn host_only_write_commits_without_a_board_revision() -> Result<()> {
+#[tokio::test]
+async fn host_only_write_commits_without_a_board_revision() -> Result<()> {
     let backend = TestBackend::default();
     let board = EmbeddedBoard::new(backend.clone());
-    board.transact(|_, receipts| {
-        receipts.push("ack".into());
-        Ok(())
-    })?;
+    let mut tx = board.begin().await?;
+    tx.host().push("ack".into());
+    tx.commit().await?;
     let db = backend.0.lock().unwrap();
     assert_eq!(db.receipts, ["ack"]);
     assert_eq!(db.records.revision, 0);
@@ -209,21 +275,23 @@ fn host_only_write_commits_without_a_board_revision() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn command_errors_cannot_be_caught_to_commit_partial_work() {
+#[tokio::test]
+async fn command_errors_cannot_be_caught_to_commit_partial_work() {
     for invalid in [
         Request::new("POST", "/tasks/999/complete"),
         Request::new("GET", "/events?wait=1"),
     ] {
         let backend = TestBackend::default();
         let board = EmbeddedBoard::new(backend.clone());
-        let result = board.transact(|commands, receipts| {
+        let mut tx = board.begin().await.unwrap();
+        tx.host().push("ack".into());
+        let result = tx.commands(|commands| {
             commands.execute(&post("must roll back"))?;
-            receipts.push("ack".into());
             assert!(commands.execute(&invalid).is_err());
             Ok(())
         });
         assert!(result.is_err());
+        assert!(tx.commit().await.is_err());
         let db = backend.0.lock().unwrap();
         assert_eq!(db.records.revision, 0);
         assert!(db.records.board.events.is_empty());
@@ -247,17 +315,15 @@ async fn attachment_bytes_use_the_bound_backend() -> anyhow::Result<()> {
     Ok(())
 }
 
-#[test]
-fn invalid_storage_records_cannot_commit_host_changes() -> Result<()> {
+#[tokio::test]
+async fn invalid_storage_records_cannot_commit_host_changes() -> Result<()> {
     let backend = TestBackend::default();
     let board = EmbeddedBoard::new(backend.clone());
     backend.0.lock().unwrap().records.stale_revision = true;
-    let error = board
-        .transact(|commands, receipts| {
-            receipts.push("stale".into());
-            commands.execute(&post("rejected"))
-        })
-        .unwrap_err();
+    let mut tx = board.begin().await?;
+    tx.host().push("stale".into());
+    tx.commands(|commands| commands.execute(&post("rejected")))?;
+    let error = tx.commit().await.unwrap_err();
     assert_eq!(error.code, "no_store");
     {
         let mut db = backend.0.lock().unwrap();
@@ -265,50 +331,60 @@ fn invalid_storage_records_cannot_commit_host_changes() -> Result<()> {
         assert!(db.records.board.events.is_empty());
         db.records.stale_revision = false;
     }
-    board.transact(|commands, _| {
+    let mut tx = board.begin().await?;
+    tx.commands(|commands| {
         commands.execute(&post("first"))?;
-        commands.execute(&post("second"))
+        commands.execute(&post("second"))?;
+        Ok(())
     })?;
+    tx.commit().await?;
     backend.0.lock().unwrap().records.board.events.swap(0, 1);
     let reopened = EmbeddedBoard::new(backend.clone());
-    let error = reopened
-        .transact(|_, receipts| {
-            receipts.push("bad log".into());
-            Ok(())
-        })
-        .unwrap_err();
+    let error = match reopened.begin().await {
+        Ok(mut tx) => {
+            tx.host().push("bad log".into());
+            tx.commit().await.unwrap_err()
+        }
+        Err(error) => error,
+    };
     assert_eq!(error.code, "no_store");
     assert!(backend.0.lock().unwrap().receipts.is_empty());
     Ok(())
 }
 
-#[test]
-fn host_panic_rolls_back_before_unwinding_and_releases_the_store() -> Result<()> {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn host_panic_rolls_back_before_unwinding_and_releases_the_store() -> Result<()> {
     let backend = TestBackend::default();
     let board = EmbeddedBoard::new(backend.clone());
-    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        board.transact::<()>(|commands, receipts| {
-            commands.execute(&post("discard"))?;
-            receipts.push("discard".into());
+    let panicking = board.clone();
+    let join = tokio::spawn(async move {
+        let mut tx = panicking.begin().await.unwrap();
+        tx.host().push("discard".into());
+        tx.commands::<()>(|commands| {
+            commands.execute(&post("discard")).unwrap();
             panic!("aborted host write")
         })
-    }));
-    assert!(panic.is_err());
-    board.transact(|commands, receipts| {
-        assert!(receipts.is_empty());
-        commands.execute(&post("kept"))
-    })?;
+        .unwrap();
+    })
+    .await;
+    assert!(join.is_err());
+    let mut tx = board.begin().await?;
+    assert!(tx.host().is_empty());
+    tx.commands(|commands| commands.execute(&post("kept")))?;
+    tx.commit().await?;
     assert_eq!(backend.0.lock().unwrap().records.revision, 1);
     Ok(())
 }
 
-#[test]
-fn revision_regression_and_inconsistent_event_ids_are_rejected() -> Result<()> {
+#[tokio::test]
+async fn revision_regression_and_inconsistent_event_ids_are_rejected() -> Result<()> {
     let backend = TestBackend::default();
     let board = EmbeddedBoard::new(backend.clone());
-    board.transact(|commands, _| commands.execute(&post("test")))?;
+    let mut tx = board.begin().await?;
+    tx.commands(|commands| commands.execute(&post("test")))?;
+    tx.commit().await?;
     backend.0.lock().unwrap().records.revision = 0;
-    assert!(board.transact(|_, _| Ok(())).is_err());
+    assert!(board.begin().await.is_err());
     {
         let mut db = backend.0.lock().unwrap();
         db.records.revision = 2;
@@ -317,7 +393,7 @@ fn revision_regression_and_inconsistent_event_ids_are_rejected() -> Result<()> {
         event["id"] = json!("99");
         *bytes = serde_json::to_vec(&event).unwrap();
     }
-    assert!(board.transact(|_, _| Ok(())).is_err());
+    assert!(board.begin().await.is_err());
     Ok(())
 }
 
@@ -330,18 +406,19 @@ async fn lost_ack_reloads_the_committed_result_without_duplicate_events() -> any
     let mut request = post("once");
     request.body["id"] = json!("retry-1");
     backend.0.lock().unwrap().fault = Some(Fault::LoseAck);
-    let submit = || {
-        board.transact(|commands, receipts| {
-            let reply = commands.execute(&request)?;
-            if receipts.is_empty() {
-                receipts.push(reply["message"]["id"].as_str().unwrap().to_owned());
-            }
-            Ok(reply)
-        })
+    let submit = || async {
+        let mut tx = board.begin().await?;
+        let reply = tx.commands(|commands| commands.execute(&request))?;
+        if tx.host().is_empty() {
+            tx.host()
+                .push(reply["message"]["id"].as_str().unwrap().to_owned());
+        }
+        tx.commit().await?;
+        Ok::<_, Error>(reply)
     };
-    assert_eq!(submit().unwrap_err().code, "unknown");
+    assert_eq!(submit().await.unwrap_err().code, "unknown");
     let saved = client.posted("retry-1").await?;
-    assert_eq!(submit()?["message"]["id"], saved.id);
+    assert_eq!(submit().await?["message"]["id"], saved.id);
     let page = client.events(&cursor, Duration::ZERO).await?;
     assert_eq!(
         page.events
@@ -361,7 +438,9 @@ async fn background_worker_advances_the_injected_backend() -> anyhow::Result<()>
     let schedule = Request::new("POST", "/schedules")
         .as_user(USER, None)
         .with_body(json!({"channel": "later", "in": "0s", "text": "scheduled"}));
-    board.transact(|commands, _| commands.execute(&schedule))?;
+    let mut tx = board.begin().await?;
+    tx.commands(|commands| commands.execute(&schedule))?;
+    tx.commit().await?;
     let revision = backend.0.lock().unwrap().records.revision;
     let worker = board.local().start_background();
     // Issuing a normal request here would run the scheduler itself.

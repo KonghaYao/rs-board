@@ -216,8 +216,9 @@ async fn wait(a: &Args, api: &Api, whose: &str) -> Result<()> {
             return Ok(());
         }
         let next = page["cursor"].as_str().context("Missing inbox cursor")?;
-        if after.as_deref() == Some(next) && start.elapsed() < Duration::from_millis(100) {
-            sleep(Duration::from_millis(100).min(remaining)).await
+        let pause = board_client::poll_pause();
+        if after.as_deref() == Some(next) && start.elapsed() < pause {
+            sleep(pause.min(remaining)).await
         }
         after = Some(next.into());
     }

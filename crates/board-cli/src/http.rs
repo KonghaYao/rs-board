@@ -2,12 +2,40 @@
 use crate::{Args, Fault, str_at};
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
+use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use reqwest::{Client, RequestBuilder, Response};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{env, fs, io::Write, path::Path};
+use std::{env, path::Path, sync::LazyLock, time::Duration};
 use url::Url;
+
+static UNSAFE_FILENAME: LazyLock<regex::Regex> =
+    LazyLock::new(|| regex::Regex::new(r"[\p{Cc}\p{Cf}\x{2028}\x{2029}]").unwrap());
+
+fn disposition_filename(disposition: &str) -> Option<String> {
+    let parsed = content_disposition::parse_content_disposition(disposition);
+    if let Some(encoded) = parsed.params.get("filename*") {
+        let header = format!("attachment; filename*={encoded}");
+        if let Some(decoded) = content_disposition::parse_content_disposition(&header)
+            .params
+            .get("filename")
+        {
+            return Some(decoded.clone());
+        }
+    }
+    parsed.params.get("filename").cloned()
+}
+
+fn safe_filename(name: &str, fallback: &str) -> String {
+    let file = name.rsplit(['\\', '/']).next().unwrap_or(fallback);
+    let clean = UNSAFE_FILENAME.replace_all(file, "");
+    let clean = clean.trim_start_matches(|c: char| c == '.' || c.is_whitespace());
+    if clean.is_empty() {
+        fallback.into()
+    } else {
+        clean.to_owned()
+    }
+}
 pub fn component(s: &str) -> String {
     const SET: &percent_encoding::AsciiSet = &NON_ALPHANUMERIC
         .remove(b'-')
@@ -86,7 +114,7 @@ pub async fn checked(res: Response) -> Result<Response> {
     Err(fault.into())
 }
 impl Api {
-    pub fn open(a: &Args) -> Result<Self> {
+    pub async fn open(a: &Args) -> Result<Self> {
         let embedded = a.io.as_ref().map(|i| &i.board);
         let base = embedded
             .map(|board| board.url())
@@ -119,9 +147,9 @@ impl Api {
             (None, None)
         } else if let Some(t) = setting("BOARD_TOKEN") {
             (Some(t), Some("BOARD_TOKEN"))
-        } else if let Some(t) = board_client::serve_token(&base) {
+        } else if let Some(t) = board_client::serve_token(&base).await {
             (Some(t), Some("vb serve"))
-        } else if let Some(t) = board_client::cached_token(&base) {
+        } else if let Some(t) = board_client::cached_token(&base).await {
             (Some(t), Some("cached token"))
         } else {
             (None, None)
@@ -152,6 +180,8 @@ impl Api {
         }
         let client = Client::builder()
             .user_agent(concat!("vb/", env!("CARGO_PKG_VERSION")))
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(60))
             .redirect(reqwest::redirect::Policy::none())
             .build()?;
         let mut board = if let Some(handle) = embedded {
@@ -310,10 +340,10 @@ impl Api {
                 return Err(Fault::new("file_not_found","Can't attach -: stdin is for the message's text. Pass - as the text to read it from stdin.",2).into());
             }
             if let Some(io) = &a.io {
-                files.push((p, io.file(p, "attach")?));
+                files.push((p, io.file(p, "attach").await?));
                 continue;
             }
-            let meta = fs::metadata(p).map_err(|_| {
+            let meta = tokio::fs::metadata(p).await.map_err(|_| {
                 Fault::new(
                     "file_not_found",
                     format!("Can't attach {p}. There's no such file."),
@@ -328,7 +358,7 @@ impl Api {
                 )
                 .into());
             }
-            files.push((p, fs::read(p)?));
+            files.push((p, tokio::fs::read(p).await?));
         }
         let mut ids = vec![];
         for (p, bytes) in files {
@@ -357,34 +387,31 @@ impl Api {
             .get("content-disposition")
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
-        let encoded = disposition
-            .split_once("filename*=UTF-8''")
-            .map(|(_, v)| v.split(';').next().unwrap_or(id))
-            .unwrap_or(id);
-        let name = percent_decode_str(encoded).decode_utf8_lossy().into_owned();
-        let file = name.rsplit(['\\', '/']).next().unwrap_or(id);
-        let clean = regex::Regex::new(r"[\p{Cf}\x{2028}\x{2029}]")?.replace_all(file, "");
-        let clean = clean.trim_start_matches(|c: char| c == '.' || c.is_whitespace());
-        let path = a
-            .arg(1)
-            .unwrap_or(if clean.is_empty() { id } else { clean });
+        let name = disposition_filename(disposition).unwrap_or_default();
+        let safe = safe_filename(&name, id);
+        let path = a.arg(1).unwrap_or(safe.as_str());
         let bytes = res.bytes().await?;
         if path == "-" {
             a.bytes(&bytes)?;
             return Ok(());
         }
         let exclusive = a.arg(1).is_none();
-        let saved = if let Some(io) = &a.io {
-            io.save(path, &bytes, exclusive)
+        let saved: Result<()> = if let Some(io) = &a.io {
+            io.save(path, &bytes, exclusive).await
         } else {
-            fs::OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .create_new(exclusive)
-                .open(path)
-                .and_then(|mut file| file.write_all(&bytes))
-                .map_err(Into::into)
+            async {
+                use tokio::io::AsyncWriteExt;
+                let mut file = tokio::fs::OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .truncate(true)
+                    .create_new(exclusive)
+                    .open(path)
+                    .await?;
+                file.write_all(&bytes).await
+            }
+            .await
+            .map_err(Into::into)
         };
         if let Err(e) = saved {
             if e.downcast_ref::<std::io::Error>()
@@ -404,5 +431,40 @@ impl Api {
             path,
         );
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn content_disposition_prefers_rfc5987_and_supports_plain_filenames() {
+        assert_eq!(
+            disposition_filename("attachment; filename*=UTF-8''%E8%AE%B0%E5%BD%95.txt").as_deref(),
+            Some("记录.txt")
+        );
+        assert_eq!(
+            disposition_filename(r#"attachment; filename="plain.txt""#).as_deref(),
+            Some("plain.txt")
+        );
+        assert_eq!(
+            disposition_filename(
+                r#"attachment; filename="plain.txt"; filename*=UTF-8''%E8%AE%B0%E5%BD%95.txt"#
+            )
+            .as_deref(),
+            Some("记录.txt")
+        );
+        assert_eq!(disposition_filename("inline"), None);
+    }
+
+    #[test]
+    fn download_name_sanitizes_paths_controls_and_dots() {
+        assert_eq!(safe_filename("../evil.txt", "id"), "evil.txt");
+        assert_eq!(safe_filename(r"C:\temp\file.bin", "id"), "file.bin");
+        assert_eq!(safe_filename("a\u{202e}b\u{0007}.txt", "id"), "ab.txt");
+        assert_eq!(safe_filename("...hidden", "id"), "hidden");
+        assert_eq!(safe_filename("dir/", "id"), "id");
+        assert_eq!(safe_filename("", "id"), "id");
     }
 }

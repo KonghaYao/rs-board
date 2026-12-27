@@ -4,6 +4,6 @@ Derived from https://github.com/vercel/board at 5563ddc49268c58dbf550dcdd6ab8f14
 Original code, built-in avatars, protocol data and tests are distributed under Apache-2.0.
 
 Changes in this distribution include a Rust implementation of the server, stores,
-client, CLI, protocol checks and inspector, independent packaging, removal of the
-managed Vercel service integration, and new migration and acceptance tooling.
+client, CLI and inspector, independent packaging, and removal of the managed
+Vercel service integration.
 No affiliation with or endorsement by the upstream project is implied.

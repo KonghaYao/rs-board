@@ -61,6 +61,20 @@ fn author(key: &str, user: &Value) -> Value {
 fn unauthorized() -> Error {
     Error::new(401, "invalid_signature", "invalid signature")
 }
+fn basic_authorized(header: Option<&str>, credentials: &str) -> bool {
+    let Some(value) = header else {
+        return false;
+    };
+    let mut parts = value.split_whitespace();
+    let (Some(scheme), Some(encoded), None) = (parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("Basic") {
+        return false;
+    }
+    let expected = STANDARD.encode(credentials);
+    encoded.as_bytes().ct_eq(expected.as_bytes()).into()
+}
 fn verify(platform: &str, options: &Value, r: &Request) -> Result<()> {
     let secret = providers::setting(options, "secret").ok_or_else(unauthorized)?;
     let key = hmac::Key::new(hmac::HMAC_SHA256, secret.as_bytes());
@@ -81,7 +95,7 @@ fn verify(platform: &str, options: &Value, r: &Request) -> Result<()> {
         "jira" => string(&h["x-hub-signature"]).strip_prefix("sha256="),
         "plain" => {
             if let Some(credentials) = providers::setting(options, "basicAuth")
-                && h["authorization"] != format!("Basic {}", STANDARD.encode(credentials))
+                && !basic_authorized(h["authorization"].as_str(), &credentials)
             {
                 return Err(unauthorized());
             }
@@ -295,6 +309,7 @@ pub struct Webhook {
     raw: Value,
     answer: Value,
     events: Vec<Pending>,
+    files: BTreeMap<String, Vec<u8>>,
 }
 impl Webhook {
     pub fn read(s: &State, r: &Request, key: &str) -> Result<Self> {
@@ -315,6 +330,7 @@ impl Webhook {
             raw: b.clone(),
             answer: json!({"ok":true}),
             events: Vec::new(),
+            files: BTreeMap::new(),
         };
         if platform == "slack" && b["type"] == "url_verification" {
             webhook.answer = json!({"challenge":b["challenge"]});
@@ -384,12 +400,16 @@ impl Webhook {
         }
         Ok(webhook)
     }
-    pub fn prepare(&mut self, mut put: impl FnMut(&str, &[u8]) -> Result<()>) -> Result<()> {
+    /// Resolve channels, enrich events and download attachments without
+    /// touching board state. Downloaded bytes stay here until the caller has
+    /// written them to the attachment store outside its transaction.
+    pub async fn prepare(&mut self) -> Result<()> {
+        let mut files = BTreeMap::new();
         for pending in &mut self.events {
             if pending.channel.is_empty() && self.platform == "slack" {
                 for (key, value) in self.options["channels"].as_object().into_iter().flatten() {
                     if key.starts_with('#')
-                        && providers::channel(&self.key, &self.options, key)?
+                        && providers::channel(&self.key, &self.options, key).await?
                             == pending.event["channel"]
                     {
                         pending.channel = value
@@ -404,15 +424,21 @@ impl Webhook {
             if pending.channel.is_empty() && !pending.following {
                 continue;
             }
-            providers::enrich(&self.key, &self.platform, &self.options, &mut pending.event);
-            pending.attachments = providers::prepare_files(
-                &self.platform,
-                &self.options,
-                &mut pending.event,
-                &mut put,
-            )?;
+            providers::enrich(&self.key, &self.platform, &self.options, &mut pending.event).await;
+            let prepared =
+                providers::prepare_files(&self.platform, &self.options, &mut pending.event).await?;
+            pending.attachments = prepared.attachments;
+            for (id, data) in prepared.writes {
+                files.insert(id, data);
+            }
         }
+        self.files = files;
         Ok(())
+    }
+    /// Attachment bytes ready to be written by the caller outside the board
+    /// transaction, keyed by attachment id.
+    pub fn files(&self) -> &BTreeMap<String, Vec<u8>> {
+        &self.files
     }
     pub fn apply(self, s: &mut State) -> Result<Value> {
         for Pending {

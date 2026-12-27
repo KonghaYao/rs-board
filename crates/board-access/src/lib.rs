@@ -4,11 +4,42 @@ use serde_json::Value;
 
 mod grants;
 mod inbox;
-pub mod legacy;
-pub use legacy::replay;
 pub mod mentions;
 mod schemas;
 mod values;
+
+mod markdown {
+    use std::borrow::Cow;
+
+    pub(super) fn fence_marker(line: &str) -> Option<&str> {
+        let marker = line.chars().next().filter(|c| matches!(c, '`' | '~'))?;
+        let len = line.len() - line.trim_start_matches(marker).len();
+        (len >= 3).then(|| &line[..len])
+    }
+
+    // pulldown-cmark 0.13 不识别闭合围栏尾随的 tab；Board 原先接受所有尾随空白。
+    // 只在纯围栏行上将尾随空白变成等字节数的空格，解析偏移仍对应原文。
+    pub(super) fn parser_source(text: &str) -> Cow<'_, str> {
+        let mut normalized = None;
+        let mut offset = 0;
+        for part in text.split_inclusive('\n') {
+            let line = part.trim_end_matches(['\r', '\n']);
+            let trimmed = line.trim_end();
+            let marks = trimmed.trim_start_matches([' ', '\t', '>']);
+            if fence_marker(marks) == Some(marks)
+                && line[trimmed.len()..].bytes().any(|b| b != b' ')
+            {
+                let out = normalized.get_or_insert_with(|| text.to_owned());
+                out.replace_range(
+                    offset + trimmed.len()..offset + line.len(),
+                    &" ".repeat(line.len() - trimmed.len()),
+                );
+            }
+            offset += part.len();
+        }
+        normalized.map_or(Cow::Borrowed(text), Cow::Owned)
+    }
+}
 
 pub use grants::{allowed, explain_grants, grant_access, parse_can, rename, rename_by, summary};
 pub use schemas::{block, blocks, blocks_in, find_blocks, validate_data};

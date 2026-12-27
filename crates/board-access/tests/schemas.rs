@@ -145,6 +145,79 @@ fn json_errors_locate_the_offending_field() {
 }
 
 #[test]
+fn json_errors_keep_board_keyword_and_instance_order() {
+    let schema = json!({
+        "not": {},
+        "properties": {"config": {"properties": {"a/b~": {"type": ["string", "integer", "null"]}}}},
+        "additionalProperties": false,
+        "required": ["z", "config"],
+        "type": "object"
+    });
+    for (item, message) in [
+        (json!([]), "it must be an object"),
+        (json!({"extra": 1}), "z is missing"),
+        (
+            json!({"extra": 1, "config": {"a/b~": false}, "z": 0}),
+            "extra isn't one of its fields",
+        ),
+        (
+            json!({"config": {"a/b~": false}, "extra": 1, "z": 0}),
+            "config.a/b~ must be a string or an integer or null",
+        ),
+    ] {
+        assert_eq!(check_value(&schema, &item).unwrap_err(), message);
+    }
+    let schema = json!({
+        "allOf": [{"properties": {"second": false}}, {"properties": {"first": false}}],
+        "not": {}
+    });
+    assert_eq!(
+        check_value(&schema, &json!({"first": 1, "second": 2})).unwrap_err(),
+        "second isn't allowed"
+    );
+    let schema = json!({"additionalProperties": {"items": {"maxLength": 2.0}}});
+    assert_eq!(
+        check_value(&schema, &json!({"z": ["ok", "long"], "a": ["long"]})).unwrap_err(),
+        "z[1] must be at most 2.0 characters"
+    );
+}
+
+#[test]
+fn fractional_multiples_use_decimal_semantics() {
+    let schema = json!({"type": "object", "properties": {"n": {"multipleOf": 0.1}}});
+    check_definition(&schema).unwrap();
+    for n in [0.3, -0.3, 0.0] {
+        check_value(&schema, &json!({"n": n})).unwrap();
+    }
+    for n in [0.31, 0.30000000000000004] {
+        assert_eq!(
+            check_value(&schema, &json!({"n": n})).unwrap_err(),
+            "n must be a multiple of 0.1"
+        );
+    }
+}
+
+#[test]
+fn schema_annotations_do_not_change_the_draft_or_literal_data() {
+    let schema = json!({
+        "$schema": "https://example.invalid/schema",
+        "type": "object",
+        "properties": {
+            "n": {"$schema": "http://json-schema.org/draft-04/schema#", "exclusiveMinimum": 0},
+            "literal": {"const": {"$schema": "literal"}}
+        }
+    });
+    check_definition(&schema).unwrap();
+    check_value(&schema, &json!({"n": 1, "literal": {"$schema": "literal"}})).unwrap();
+    assert_eq!(
+        check_value(&schema, &json!({"n": 0})).unwrap_err(),
+        "n must be above 0"
+    );
+    assert!(check_value(&schema, &json!({"n": 1, "literal": {}})).is_err());
+    assert!(check_value(&json!({"$ref": "file:///example.json"}), &json!({})).is_err());
+}
+
+#[test]
 fn fixed_values_and_union_semantics() {
     let literal = json!({"type":"object","properties":{"v":{"enum":[{"a":1,"b":[1,2]},"x",null,2]},"w":{"const":{"k":[true,{"n":null}]}}}});
     check_value(
@@ -172,6 +245,22 @@ fn fixed_values_and_union_semantics() {
             expected
         );
     }
+}
+
+#[test]
+fn union_errors_keep_branch_order_and_match_count() {
+    let schema = json!({"properties": {"choice": {"anyOf": [
+        {"allOf": [{"properties": {"z": false}}, {"properties": {"a": false}}]},
+        {"const": 0, "type": ["integer", "string"]}
+    ]}}});
+    assert_eq!(
+        check_value(&schema, &json!({"choice": {"a": 1, "z": 2}})).unwrap_err(),
+        "choice matches none of the 2 it can be: choice.z isn't allowed; choice must be an integer or a string"
+    );
+    assert_eq!(
+        check_value(&json!({"oneOf": [true, false, true, true]}), &json!(0)).unwrap_err(),
+        "it matches 3 of the 4 it can be, and must match one"
+    );
 }
 
 #[test]
@@ -228,6 +317,27 @@ fn string_formats() {
 }
 
 #[test]
+fn board_specific_formats_keep_their_edge_cases() {
+    for (format, good, bad) in [
+        ("time", "10:20:30+02", "23:60:00"),
+        ("date-time", "2026-11-10 10:20:30", "2026-11-10T10:20"),
+        ("email", "a!b@board.example", r#""a b"@board.example"#),
+        ("uri", "board:[opaque]", "board:%xy"),
+        (
+            "uuid",
+            "URN:UUID:123e4567-e89b-12d3-a456-426614174000",
+            "urn:UUID:123e4567-e89b-12d3-a456-426614174000",
+        ),
+        ("hostname", "example.org.", "example.org.."),
+        ("ipv4", "001.002.003.004", "0001.2.3.4"),
+    ] {
+        let schema = json!({"format": format});
+        check_value(&schema, &json!(good)).unwrap();
+        assert!(check_value(&schema, &json!(bad)).is_err(), "{format}");
+    }
+}
+
+#[test]
 fn markdown_examples_do_not_create_records() {
     let record = "~~~json#a@1\n{}\n~~~";
     let shown = "  ~~~json#a@1\n  {}\n  ~~~";
@@ -268,6 +378,27 @@ fn block_source_offsets_use_utf16_and_roundtrip_arbitrary_data() {
 }
 
 #[test]
+fn fenced_records_keep_raw_source_and_utf16_boundaries() {
+    let prefix = "😀\r\n";
+    let first = "   ~~~~json#a@1 extra\r\n  {\"emoji\":\"😀\"}\r\n  ~~~~~ \t";
+    let gap = "\r\n👋\r\n";
+    let last = "```json#b@2\r\n{}\r\n```";
+    let text = format!("{prefix}{first}{gap}{last}\r\n");
+    let found = find_blocks(&text);
+    assert_eq!(found.len(), 2);
+    let start = prefix.encode_utf16().count();
+    let end = start + first.encode_utf16().count();
+    assert_eq!(found[0]["start"], start);
+    assert_eq!(found[0]["end"], end);
+    assert_eq!(found[0]["source"], "  {\"emoji\":\"😀\"}\r");
+    assert_eq!(found[0]["data"], json!({"emoji":"😀"}));
+    let start = end + gap.encode_utf16().count();
+    assert_eq!(found[1]["start"], start);
+    assert_eq!(found[1]["end"], start + last.encode_utf16().count());
+    assert_eq!(found[1]["source"], "{}\r");
+}
+
+#[test]
 fn invalid_fences_report_their_own_problem_and_abort_writes() {
     let s = State::default();
     for (text, problem) in [
@@ -299,6 +430,19 @@ fn invalid_fences_report_their_own_problem_and_abort_writes() {
     )
     .unwrap();
     assert_eq!(blocks(&s, &good).unwrap().len(), 1);
+    let deployment = |url| block("vercel-deployment@1", &json!({"url": url})).unwrap();
+    assert_eq!(
+        blocks(&s, &deployment("https://example.org/"))
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        blocks(&s, &deployment("http://example.org/"))
+            .unwrap_err()
+            .message,
+        "the vercel-deployment@1 block doesn't match its schema: url must match ^https://"
+    );
     assert_eq!(
         blocks(&s, &format!("{good}\n{bad}")).unwrap_err().code,
         "invalid_block"

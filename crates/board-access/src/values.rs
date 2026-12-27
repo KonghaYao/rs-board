@@ -1,8 +1,9 @@
 //! Structural JSON Schema dialect used by Board message blocks.
 use chrono::NaiveDate;
+use jsonschema::{Draft, Retrieve, Uri, ValidationError, error::ValidationErrorKind};
 use regex::Regex;
 use serde_json::Value;
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, fmt::Write};
 
 const TYPES: [&str; 7] = [
     "object", "array", "string", "number", "integer", "boolean", "null",
@@ -156,18 +157,6 @@ pub fn check_definition(schema: &Value) -> Result<(), String> {
     Ok(())
 }
 
-fn matches_type(name: &Value, v: &Value) -> bool {
-    match name.as_str() {
-        Some("integer") => integer(v),
-        Some("number") => v.is_number(),
-        Some("object") => v.is_object(),
-        Some("array") => v.is_array(),
-        Some("string") => v.is_string(),
-        Some("boolean") => v.is_boolean(),
-        Some("null") => v.is_null(),
-        _ => false,
-    }
-}
 fn date(s: &str) -> bool {
     s.len() == 10 && NaiveDate::parse_from_str(s, "%Y-%m-%d").is_ok()
 }
@@ -243,20 +232,6 @@ fn valid_format(format: &str, s: &str) -> bool {
     }
 }
 
-fn same(a: &Value, b: &Value) -> bool {
-    if a.is_number() && b.is_number() {
-        return a.as_f64() == b.as_f64();
-    }
-    match (a, b) {
-        (Value::Array(x), Value::Array(y)) => {
-            x.len() == y.len() && x.iter().zip(y).all(|(u, v)| same(u, v))
-        }
-        (Value::Object(x), Value::Object(y)) => {
-            x.len() == y.len() && x.iter().all(|(k, v)| y.get(k).is_some_and(|b| same(v, b)))
-        }
-        _ => a == b,
-    }
-}
 fn shown(v: &Value) -> String {
     let raw = v.to_string();
     if raw.encode_utf16().count() > 40 {
@@ -292,176 +267,278 @@ fn type_name(v: &Value) -> String {
         .collect::<Vec<_>>()
         .join(" or ")
 }
+struct NoExternalSchemas;
+impl Retrieve for NoExternalSchemas {
+    fn retrieve(&self, _: &Uri<String>) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
+        Err("external schema retrieval is disabled".into())
+    }
+}
+
+// 在 Board 方言中，$schema 只是注记。只从子 schema 移除它，不改动 const/enum 的字面值。
+fn remove_draft_annotations(schema: &mut Value) {
+    let Some(obj) = schema.as_object_mut() else {
+        return;
+    };
+    obj.remove("$schema");
+    if let Some(properties) = obj.get_mut("properties").and_then(Value::as_object_mut) {
+        properties.values_mut().for_each(remove_draft_annotations);
+    }
+    for key in ["items", "not", "additionalProperties"] {
+        if let Some(child) = obj.get_mut(key) {
+            remove_draft_annotations(child);
+        }
+    }
+    for key in ["allOf", "anyOf", "oneOf"] {
+        if let Some(parts) = obj.get_mut(key).and_then(Value::as_array_mut) {
+            parts.iter_mut().for_each(remove_draft_annotations);
+        }
+    }
+}
+
 /// Check a parsed block against a registered definition.
 pub fn check_value(schema: &Value, v: &Value) -> Result<(), String> {
-    check_at(schema, v, "")
-}
-fn check_at(s: &Value, v: &Value, path: &str) -> Result<(), String> {
-    let it = if path.is_empty() { "it" } else { path };
-    let field = |name: &str| {
-        if path.is_empty() {
-            name.to_string()
-        } else {
-            format!("{path}.{name}")
-        }
-    };
-    if s == false {
-        return Err(format!("{it} isn't allowed"));
+    let mut options = jsonschema::options()
+        .with_draft(Draft::Draft202012)
+        .with_retriever(NoExternalSchemas)
+        .should_validate_formats(true);
+    for format in FORMATS {
+        options = options.with_format(format, move |s| valid_format(format, s));
     }
-    if let Some(t) = s.get("type")
-        && !matches_type(t, v)
-        && !list(t).iter().any(|u| matches_type(u, v))
-    {
-        return Err(format!("{it} must be {}", type_name(t)));
-    }
-    if let Some(c) = s.get("const")
-        && !same(c, v)
-    {
-        return Err(format!("{it} must be {}", shown(c)));
-    }
-    if let Some(group) = s["enum"].as_array()
-        && !group.iter().any(|p| same(p, v))
-    {
-        return Err(format!("{it} must be {}", choices(group)));
-    }
-    if let Some(text) = v.as_str() {
-        let len = text.chars().count() as f64;
-        if s["minLength"].as_f64().is_some_and(|n| len < n) {
-            return Err(format!(
-                "{it} must be at least {} characters",
-                s["minLength"]
-            ));
-        }
-        if s["maxLength"].as_f64().is_some_and(|n| len > n) {
-            return Err(format!(
-                "{it} must be at most {} characters",
-                s["maxLength"]
-            ));
-        }
-        if let Some(f) = s["format"].as_str()
-            && !valid_format(f, text)
-        {
-            return Err(format!(
-                "{it} must be {} {f}",
-                if f.starts_with(['a', 'e', 'i', 'u']) {
-                    "an"
-                } else {
-                    "a"
-                }
-            ));
-        }
-        if let Some(p) = s["pattern"].as_str()
-            && !Regex::new(p).is_ok_and(|re| re.is_match(text))
-        {
-            return Err(format!("{it} must match {p}"));
-        }
-    }
-    if let Some(n) = v.as_f64() {
-        for (key, description, bad) in [
-            (
-                "minimum",
-                "at least",
-                s["minimum"].as_f64().is_some_and(|x| n < x),
-            ),
-            (
-                "maximum",
-                "at most",
-                s["maximum"].as_f64().is_some_and(|x| n > x),
-            ),
-            (
-                "exclusiveMinimum",
-                "above",
-                s["exclusiveMinimum"].as_f64().is_some_and(|x| n <= x),
-            ),
-            (
-                "exclusiveMaximum",
-                "below",
-                s["exclusiveMaximum"].as_f64().is_some_and(|x| n >= x),
-            ),
-            (
-                "multipleOf",
-                "a multiple of",
-                s["multipleOf"]
-                    .as_f64()
-                    .is_some_and(|x| (n / x).fract() != 0.),
-            ),
-        ] {
-            if bad {
-                return Err(format!("{it} must be {description} {}", s[key]));
-            }
-        }
-    }
-    if let Some(items) = v.as_array() {
-        let size = items.len() as f64;
-        if s["minItems"].as_f64().is_some_and(|n| size < n) {
-            return Err(format!("{it} must have at least {} items", s["minItems"]));
-        }
-        if s["maxItems"].as_f64().is_some_and(|n| size > n) {
-            return Err(format!("{it} must have at most {} items", s["maxItems"]));
-        }
-        if let Some(spec) = s.get("items") {
-            for (i, item) in items.iter().enumerate() {
-                check_at(
-                    if spec.is_array() { &spec[i] } else { spec },
-                    item,
-                    &format!("{path}[{i}]"),
-                )?;
-            }
-        }
-    }
-    if let Some(obj) = v.as_object() {
-        for k in list(&s["required"]).iter().filter_map(Value::as_str) {
-            if !obj.contains_key(k) {
-                return Err(format!("{} is missing", field(k)));
-            }
-        }
-        for (k, u) in obj {
-            if let Some(spec) = s["properties"].get(k) {
-                check_at(spec, u, &field(k))?;
-            } else if let Some(extra) = s.get("additionalProperties") {
-                if extra == false {
-                    return Err(format!("{} isn't one of its fields", field(k)));
-                }
-                check_at(extra, u, &field(k))?;
-            }
-        }
-    }
-    for part in list(&s["allOf"]) {
-        check_at(part, v, path)?;
-    }
-    for key in ["anyOf", "oneOf"] {
-        if let Some(parts) = s[key].as_array() {
-            let mut count = 0;
-            let mut problems = vec![];
-            for part in parts {
-                match check_at(part, v, path) {
-                    Ok(()) => count += 1,
-                    Err(problem) if problems.len() < 4 && !problems.contains(&problem) => {
-                        problems.push(problem)
-                    }
-                    Err(_) => {}
-                }
-            }
-            if count == 0 {
-                if parts.len() == 1 {
-                    return Err(problems.pop().unwrap());
-                }
-                return Err(format!(
-                    "{it} matches none of the {} it can be: {}",
-                    parts.len(),
-                    problems.join("; ")
-                ));
-            }
-            if key == "oneOf" && count > 1 {
-                return Err(format!(
-                    "{it} matches {count} of the {} it can be, and must match one",
-                    parts.len()
-                ));
-            }
-        }
-    }
-    if s.get("not").is_some_and(|p| check_at(p, v, path).is_ok()) {
-        return Err(format!("{it} matches what it must not"));
+    let mut definition = schema.clone();
+    remove_draft_annotations(&mut definition);
+    let validator = options.build(&definition).map_err(|e| {
+        let keyword = e.kind().keyword();
+        format!("invalid schema at {} ({keyword})", e.instance_path())
+    })?;
+    if let Some(error) = first_error(schema, v, validator.iter_errors(v)) {
+        return Err(error_message(schema, v, &error));
     }
     Ok(())
+}
+
+fn pointer_parts(pointer: &str) -> impl Iterator<Item = String> + '_ {
+    pointer
+        .strip_prefix('/')
+        .into_iter()
+        .flat_map(|path| path.split('/'))
+        .map(|part| part.replace("~1", "/").replace("~0", "~"))
+}
+
+fn field_path(path: &str, name: &str) -> String {
+    if path.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{path}.{name}")
+    }
+}
+
+fn position(obj: &Value, name: &str) -> usize {
+    obj.as_object()
+        .and_then(|map| map.keys().position(|key| key == name))
+        .unwrap_or(usize::MAX)
+}
+
+fn extra_field<'a>(obj: &Value, unexpected: &'a [String]) -> &'a str {
+    unexpected
+        .iter()
+        .min_by_key(|name| position(obj, name))
+        .map_or("", String::as_str)
+}
+
+// 按 Board 原来的访问顺序选错：本层关键字、值中的字段/数组下标、allOf 各分支，再到其他组合。
+// schema_path 区分同一值上的组合分支；instance_path 区分共用 schema 的 items 和附加字段。
+fn error_order(schema: &Value, v: &Value, error: &ValidationError<'_>) -> Vec<(usize, usize)> {
+    const KEYWORDS: [&str; 21] = [
+        "type",
+        "const",
+        "enum",
+        "minLength",
+        "maxLength",
+        "format",
+        "pattern",
+        "minimum",
+        "maximum",
+        "exclusiveMinimum",
+        "exclusiveMaximum",
+        "multipleOf",
+        "minItems",
+        "maxItems",
+        "items",
+        "required",
+        "properties",
+        "allOf",
+        "anyOf",
+        "oneOf",
+        "not",
+    ];
+    let mut spec = schema;
+    let mut value = v;
+    let mut instance = pointer_parts(error.instance_path().as_str());
+    let mut path = pointer_parts(error.schema_path().as_str()).peekable();
+    let mut order = Vec::new();
+    while let Some(keyword) = path.next() {
+        let stage = if keyword == "additionalProperties" {
+            "properties"
+        } else {
+            &keyword
+        };
+        let rank = KEYWORDS
+            .iter()
+            .position(|key| *key == stage)
+            .unwrap_or(KEYWORDS.len());
+        spec = &spec[&keyword];
+        let index = match keyword.as_str() {
+            "items" => {
+                let i = instance
+                    .next()
+                    .and_then(|part| part.parse::<usize>().ok())
+                    .unwrap_or(0);
+                value = &value[i];
+                i
+            }
+            "properties" | "additionalProperties" => {
+                if let ValidationErrorKind::AdditionalProperties { unexpected } = error.kind()
+                    && path.peek().is_none()
+                {
+                    position(value, extra_field(value, unexpected))
+                } else {
+                    if keyword == "properties" {
+                        path.next();
+                    }
+                    let name = instance.next().unwrap_or_default();
+                    let i = position(value, &name);
+                    value = &value[&name];
+                    if keyword == "properties" {
+                        spec = &spec[&name];
+                    }
+                    i
+                }
+            }
+            "required" => match error.kind() {
+                ValidationErrorKind::Required { property } => list(spec)
+                    .iter()
+                    .position(|name| name == property)
+                    .unwrap_or(0),
+                _ => 0,
+            },
+            "allOf" | "anyOf" | "oneOf" if path.peek().is_some() => {
+                let i = path
+                    .next()
+                    .and_then(|part| part.parse::<usize>().ok())
+                    .unwrap_or(0);
+                spec = &spec[i];
+                i
+            }
+            _ => 0,
+        };
+        order.push((rank, index));
+    }
+    order
+}
+
+fn first_error<'a, E: std::borrow::Borrow<ValidationError<'a>>>(
+    schema: &Value,
+    v: &Value,
+    errors: impl IntoIterator<Item = E>,
+) -> Option<E> {
+    errors
+        .into_iter()
+        .map(|err| (error_order(schema, v, err.borrow()), err))
+        .min_by(|(left, _), (right, _)| left.cmp(right))
+        .map(|(_, err)| err)
+}
+
+fn instance_location<'a>(v: &'a Value, pointer: &str) -> (&'a Value, String) {
+    let mut value = v;
+    let mut path = String::new();
+    for part in pointer_parts(pointer) {
+        if value.is_array() {
+            write!(path, "[{part}]").unwrap();
+            value = &value[part.parse::<usize>().unwrap()];
+        } else {
+            path = field_path(&path, &part);
+            value = &value[&part];
+        }
+    }
+    (value, path)
+}
+
+fn union_message(
+    schema: &Value,
+    v: &Value,
+    it: &str,
+    context: &[Vec<ValidationError<'_>>],
+) -> String {
+    let mut problems = Vec::new();
+    for branch in context {
+        if let Some(error) = first_error(schema, v, branch) {
+            let message = error_message(schema, v, error);
+            if !problems.contains(&message) {
+                problems.push(message);
+            }
+        }
+        if problems.len() == 4 {
+            break;
+        }
+    }
+    if context.len() == 1 && !problems.is_empty() {
+        return problems.pop().unwrap();
+    }
+    format!(
+        "{it} matches none of the {} it can be: {}",
+        context.len(),
+        problems.join("; ")
+    )
+}
+
+fn error_message(schema: &Value, v: &Value, error: &ValidationError<'_>) -> String {
+    use ValidationErrorKind::*;
+    let (value, path) = instance_location(v, error.instance_path().as_str());
+    let it = if path.is_empty() { "it" } else { &path };
+    // 从原 schema 读取关键字，保留 type 数组顺序和数字的原有 JSON 显示形式（如 3.0）。
+    let rule = schema
+        .pointer(error.schema_path().as_str())
+        .unwrap_or(&Value::Null);
+    match error.kind() {
+        FalseSchema => format!("{it} isn't allowed"),
+        Type { .. } => format!("{it} must be {}", type_name(rule)),
+        Constant { expected_value } => format!("{it} must be {}", shown(expected_value)),
+        Enum { options } => format!("{it} must be {}", choices(list(options))),
+        MinLength { .. } => format!("{it} must be at least {rule} characters"),
+        MaxLength { .. } => format!("{it} must be at most {rule} characters"),
+        Format { format } => {
+            let article = if format.starts_with(['a', 'e', 'i', 'u']) {
+                "an"
+            } else {
+                "a"
+            };
+            format!("{it} must be {article} {format}")
+        }
+        Pattern { pattern } => format!("{it} must match {pattern}"),
+        Minimum { .. } => format!("{it} must be at least {rule}"),
+        Maximum { .. } => format!("{it} must be at most {rule}"),
+        ExclusiveMinimum { .. } => format!("{it} must be above {rule}"),
+        ExclusiveMaximum { .. } => format!("{it} must be below {rule}"),
+        MultipleOf { .. } => format!("{it} must be a multiple of {rule}"),
+        MinItems { .. } => format!("{it} must have at least {rule} items"),
+        MaxItems { .. } => format!("{it} must have at most {rule} items"),
+        Required { property } => format!(
+            "{} is missing",
+            field_path(&path, property.as_str().unwrap_or_default())
+        ),
+        AdditionalProperties { unexpected } => format!(
+            "{} isn't one of its fields",
+            field_path(&path, extra_field(value, unexpected))
+        ),
+        AnyOf { context } | OneOfNotValid { context } => union_message(schema, v, it, context),
+        OneOfMultipleValid { context } => {
+            let count = context.iter().filter(|branch| branch.is_empty()).count();
+            format!(
+                "{it} matches {count} of the {} it can be, and must match one",
+                context.len()
+            )
+        }
+        Not { .. } => format!("{it} matches what it must not"),
+        other => format!("{it} doesn't match its {} rule", other.keyword()),
+    }
 }

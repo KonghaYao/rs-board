@@ -1,5 +1,6 @@
 """Run client and server subprocesses on a fresh scratch board."""
 import contextlib
+import json
 import os
 import pathlib
 import queue
@@ -19,7 +20,7 @@ def clean_env(home):
 
 def command(binary):
     path = str(pathlib.Path(binary).resolve(strict=True))
-    return ['node', path] if path.endswith(('.mjs', '.js', '.ts')) else [path]
+    return [path]
 
 
 def client(binary, args, home, url, *, profile=None, stdin=None, timeout=35):
@@ -73,3 +74,30 @@ def server(binary, home, port=0, extra=(), inspect=False):
 
 def scratch():
     return tempfile.TemporaryDirectory(prefix='board-acceptance-')
+
+
+def require(test, message):
+    if not test:
+        raise AssertionError(message)
+
+
+class Session:
+    def __init__(self, binary, home):
+        self.binary = binary
+        self.home = home
+
+    def run(self, *args, profile=None, ok=True):
+        p = client(self.binary, args, self.home, self.url, profile=profile)
+        if ok and p.returncode:
+            raise AssertionError(f'{args[0]} exited {p.returncode}: {p.stderr[:300]}')
+        return p
+
+    def api(self, *args, profile=None):
+        p = self.run(*args, '--json', profile=profile)
+        return json.loads(p.stdout)
+
+    def post(self, channel, text, *args, profile=None):
+        return self.api('post', channel, text, *args, profile=profile)['message']['id']
+
+    def message(self, mid):
+        return self.api('read', mid)['message']

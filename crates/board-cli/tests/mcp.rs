@@ -238,3 +238,58 @@ async fn retries_and_review_survive_cold_starts_on_one_sqlite_thread() {
     }
     c.close().await;
 }
+
+#[tokio::test]
+async fn invalid_arguments_are_structured_tool_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut a = Peer::start(dir.path()).await;
+    for (id, name, args, needle) in [
+        (
+            20,
+            "post",
+            json!({"channel":"work","text":"hi","profile":"other"}),
+            "profile",
+        ),
+        (
+            21,
+            "read",
+            json!({"id":"1/sync"}),
+            "expected a numeric message id",
+        ),
+        (
+            22,
+            "task_update",
+            json!({"id":"1","action":"revise","reason":"fix"}),
+            "action arguments do not match",
+        ),
+        (
+            23,
+            "events",
+            json!({"after":"0","waitMs":30001}),
+            "between 0 and 30000",
+        ),
+    ] {
+        a.request(id, name, args).await;
+        let response = a.recv(id).await;
+        assert_eq!(response["isError"], true, "{response}");
+        assert_eq!(
+            response["structuredContent"]["code"], "invalid_arguments",
+            "{response}"
+        );
+        assert!(
+            response["structuredContent"]["message"]
+                .as_str()
+                .unwrap()
+                .contains(needle),
+            "{response}"
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(response["content"][0]["text"].as_str().unwrap())
+                .unwrap(),
+            response["structuredContent"]
+        );
+    }
+    let channels = a.call("channels", json!({})).await;
+    assert_eq!(channels["cursor"], "0");
+    a.close().await;
+}

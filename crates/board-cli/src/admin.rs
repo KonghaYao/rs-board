@@ -253,10 +253,12 @@ async fn schemas(a: &Args, api: &Api) -> Result<()> {
                 f.doc["hint"] = json!("A file, or - for stdin, goes in --file");
                 f
             })?,
-            (None, Some(path)) => serde_json::from_str(&read_input(a, path)?).map_err(|_| {
-                let source = if path == "-" { "stdin" } else { path };
-                Fault::new("invalid_json", format!("{source} isn't JSON."), 2)
-            })?,
+            (None, Some(path)) => {
+                serde_json::from_str(&read_input(a, path).await?).map_err(|_| {
+                    let source = if path == "-" { "stdin" } else { path };
+                    Fault::new("invalid_json", format!("{source} isn't JSON."), 2)
+                })?
+            }
             (None, None) => {
                 bail!("Missing its JSON Schema: --file <path>, - for stdin, or --data <json>.")
             }

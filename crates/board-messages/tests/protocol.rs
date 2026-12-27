@@ -256,6 +256,62 @@ fn profile_authority_and_mentions() {
 }
 
 #[test]
+fn markdown_code_does_not_settle_or_index_mentions() {
+    let s = &mut fixture();
+    let code = concat!(
+        "    @[local:user:agent] @agent\r\n\r\n",
+        "> ~~~~md\r\n> ~~~\r\n> @agent\r\n> ~~~~\t\r\n\r\n",
+        "- ```\r\n  @agent\r\n  ```\r\n\r\n",
+        "😀 ``@agent\r\n  @agent``\r\n\r\n",
+    );
+    let code_only = format!("{code}```\r\n@agent");
+    let example = send(s, "/messages", json!({"channel":"dev","text":code_only}));
+    assert_eq!(example["message"]["text"], code_only);
+    assert!(example.get("mentions").is_none());
+    let prose = "😀 [@agent](https://example.org/)";
+    let post = send(
+        s,
+        "/messages",
+        json!({"channel":"dev","text":format!("{code}{prose}")}),
+    );
+    assert_eq!(post["mentions"].as_array().unwrap().len(), 1);
+    assert_eq!(post["mentions"][0]["actor"]["id"], "local:user:agent");
+    assert_eq!(
+        post["message"]["text"],
+        format!("{code}😀 [@[local:user:agent]](https://example.org/)")
+    );
+    let threads = get(s, "/threads?mentions=me");
+    assert_eq!(threads["threads"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        threads["threads"][0]["message"]["id"],
+        post["message"]["id"]
+    );
+}
+
+#[test]
+fn schema_records_respect_the_message_utf16_limit() {
+    let s = &mut fixture();
+    let record = "```json#vercel-deployment@1\n{\"url\":\"https://example.org/\"}\n```";
+    let prefix = "😀".repeat((10_000 - record.len() - 1) / 2);
+    let pad = "x".repeat(10_000 - prefix.encode_utf16().count() - record.len() - 1);
+    let text = format!("{prefix}{pad}\n{record}");
+    assert_eq!(text.encode_utf16().count(), 10_000);
+    let response = send(s, "/messages", json!({"channel":"dev","text":text}));
+    assert_eq!(
+        response["message"]["blocks"],
+        json!([{
+            "schema":"vercel-deployment", "version":1, "data":{"url":"https://example.org/"}
+        }])
+    );
+    fails(
+        s,
+        "/messages",
+        json!({"channel":"dev","text":format!("{text}x")}),
+        "text_too_long",
+    );
+}
+
+#[test]
 fn typing_is_a_renewable_lease_until_post_or_expiry() {
     let s = &mut fixture();
     let id = post(s, json!({"channel":"dev","text":"writing"}));
@@ -420,51 +476,6 @@ fn scoped_links_and_files_respect_the_readers_current_channels() {
     send(s, &format!("/messages/{shared}/delete"), json!({}));
     assert!(!attachment_readable(s, &reader, id));
 }
-
-#[test]
-fn original_schedule_log_resumes_at_its_next_unsent_occurrence() {
-    use board_messages::replay_schedule;
-    let s = &mut fixture();
-    let root = post(s, json!({"channel":"renamed","text":"root"}));
-    let now = millis();
-    let by = Request::default().by;
-    let payload = json!({"channel":"before","re":root.parse::<u64>().unwrap(),"text":"later","labels":{},"noSync":true,
-        "first":now-60_000,"every":60_000,"until":null,"times":2,
-        "as":{"author":by,"principal":{"id":by.principal},"actor":{"id":by.actor,"handle":"agent","kind":"person","name":"agent","avatar":null}}});
-    replay_schedule(s, "schedule.created", 1, &payload, now);
-    let fired = json!({"id":1,"message":17,"n":0,"next":now-1000});
-    replay_schedule(s, "schedule.fired", 2, &fired, now);
-    replay_schedule(s, "schedule.fired", 3, &fired, now);
-    replay_schedule(s, "schedule.created", 4, &payload, now);
-    replay_schedule(
-        s,
-        "schedule.canceled",
-        5,
-        &json!({"id":4,"by":by,"reason":"canceled"}),
-        now,
-    );
-    let before = get(s, "/schedules");
-    assert_eq!(before["schedules"].as_array().unwrap().len(), 1);
-    let first = &before["schedules"][0];
-    assert_eq!(first["id"], "s1");
-    assert_eq!(first["channel"], "renamed");
-    assert_eq!(first["re"], root);
-    assert_eq!(first["last"], "17");
-    assert_eq!(first["sent"], 1);
-    tick(s);
-    tick(s);
-    let thread = get(s, &format!("/messages/{root}"));
-    assert_eq!(thread["replies"].as_array().unwrap().len(), 1);
-    assert_eq!(thread["replies"][0]["schedule"], json!({"id":"s1","n":1}));
-    let history = get(s, "/schedules?all=1");
-    assert_eq!(history["schedules"][0]["state"], "done");
-    assert_eq!(history["schedules"][1]["state"], "canceled");
-    assert_eq!(
-        send(s, "/schedules", json!({"re":root,"text":"new","in":"1d"}))["schedule"]["id"],
-        "s7"
-    );
-}
-
 #[test]
 fn retry_reports_the_mentions_the_original_post_actually_kept() {
     let s = &mut fixture();

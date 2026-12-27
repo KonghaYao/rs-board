@@ -1,3 +1,4 @@
+use base64::{Engine, engine::general_purpose::STANDARD};
 use board_core::{Request, State, millis, now};
 use board_sync::{handle, lease, observe};
 use hmac::{Hmac, Mac};
@@ -34,8 +35,8 @@ fn github(typ: &str, uid: &str, mut body: Value) -> Request {
     req.headers["x-github-delivery"] = json!(uid);
     req
 }
-#[test]
-fn signed_pr_review_and_lifecycle_changes_share_the_same_root() {
+#[tokio::test]
+async fn signed_pr_review_and_lifecycle_changes_share_the_same_root() {
     let mut s = State::default();
     s.extra.providers =
         json!({"code":{"platform":"github","channels":{"org/repo":"pulls"},"secret":"secret"}});
@@ -107,8 +108,8 @@ fn slack(id: &str, body: Value) -> Request {
         "v0=",
     )
 }
-#[test]
-fn slack_verifies_challenge_edits_reactions_deletes_and_no_echo() {
+#[tokio::test]
+async fn slack_verifies_challenge_edits_reactions_deletes_and_no_echo() {
     let mut s = State::default();
     s.extra.providers = json!({"slack":{"channels":{"C1":"chat"},"secret":"secret"}});
     let challenge = signed(
@@ -161,8 +162,8 @@ fn slack_verifies_challenge_edits_reactions_deletes_and_no_echo() {
     assert_eq!(history["events"].as_array().unwrap().len(), 4);
     assert!(lease(&mut s).is_none());
 }
-#[test]
-fn linear_and_plain_keep_separate_native_threads() {
+#[tokio::test]
+async fn linear_and_plain_keep_separate_native_threads() {
     let mut s = State::default();
     s.extra.providers = json!({"linear":{"channels":{"ENG":"engineering"},"secret":"secret"},"plain":{"channels":{"w_1":"support"},"secret":"secret"}});
     let issue = json!({"id":"id-1","identifier":"ENG-42","title":"Investigate","state":{"type":"backlog"},"priorityLabel":"High","labels":[{"name":"Bug"}]});
@@ -212,8 +213,8 @@ fn linear_and_plain_keep_separate_native_threads() {
     assert!(lease(&mut s).is_none());
 }
 
-#[test]
-fn jira_site_webhook_groups_moved_issues_and_converts_documents_and_changes() {
+#[tokio::test]
+async fn jira_site_webhook_groups_moved_issues_and_converts_documents_and_changes() {
     let mut s = State::default();
     s.extra.providers = json!({"jira":{"platform":"jira","site":"acme","channels":{"acme":"issues"},"secret":"secret"}});
     let actor = json!({"accountId":"uid:1","displayName":"Renée Martínez"});
@@ -275,8 +276,8 @@ fn jira_site_webhook_groups_moved_issues_and_converts_documents_and_changes() {
     assert!(lease(&mut s).is_none());
 }
 
-#[test]
-fn github_ci_uses_latest_head_and_clears_only_the_passing_workflow() {
+#[tokio::test]
+async fn github_ci_uses_latest_head_and_clears_only_the_passing_workflow() {
     let mut s = State::default();
     s.extra.providers =
         json!({"code":{"platform":"github","channels":{"org/repo":"pulls"},"secret":"secret"}});
@@ -322,4 +323,50 @@ fn github_ci_uses_latest_head_and_clears_only_the_passing_workflow() {
     assert_eq!(labels["ci.11-9.lint"], "timed_out");
     assert_eq!(labels["ci.11-9.tests"], "failure");
     assert_eq!(labels["tag.help"], "Help");
+}
+
+fn plain_request(id: &str, authorization: Option<&str>) -> Request {
+    let body = json!({
+        "id": id,
+        "type": "thread.thread_created",
+        "workspaceId": "w_1",
+        "webhookMetadata": {"webhookDeliveryAttemptTimestamp": now()},
+        "payload": {"thread": {"id": "th_2", "title": "Ticket", "ref": "T-2", "status": "TODO", "createdBy": {"userId": "u_3"}}}
+    });
+    let mut req = signed("plain", body, "plain-request-signature", "");
+    if let Some(value) = authorization {
+        req.headers["authorization"] = json!(value);
+    }
+    req
+}
+
+#[tokio::test]
+async fn plain_basic_auth_accepts_case_insensitive_scheme_and_rejects_bad_credentials() {
+    let mut s = State::default();
+    s.extra.providers =
+        json!({"plain":{"channels":{"w_1":"support"},"secret":"secret","basicAuth":"user:pass"}});
+    let encoded = STANDARD.encode("user:pass");
+    let wrong = format!("Basic {}", STANDARD.encode("user:wrong"));
+    for (id, authorization) in [
+        ("plain-missing", None),
+        ("plain-wrong-scheme", Some(format!("Bearer {encoded}"))),
+        ("plain-wrong", Some(wrong)),
+    ] {
+        let req = plain_request(id, authorization.as_deref());
+        let error = handle(&mut s, &req).unwrap_err();
+        assert_eq!(error.status, 401, "{id}");
+        assert_eq!(error.code, "invalid_signature", "{id}");
+    }
+    for (id, authorization) in [
+        ("plain-basic", format!("Basic {encoded}")),
+        ("plain-lower", format!("basic {encoded}")),
+    ] {
+        let req = plain_request(id, Some(&authorization));
+        handle(&mut s, &req).unwrap();
+    }
+    assert!(
+        s.messages
+            .values()
+            .any(|message| message.channel == "support")
+    );
 }

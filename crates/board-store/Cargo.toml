@@ -6,17 +6,14 @@ license.workspace = true
 
 [features]
 default = ["postgres"]
-postgres = ["dep:postgres"]
+postgres = ["sqlx/postgres"]
 
 [dependencies]
-board-access={path="../board-access"}
-board-messages={path="../board-messages"}
-board-sync = {path="../board-sync"}
 board-core = { path = "../board-core" }
 serde_json.workspace = true
-chrono.workspace = true
-rusqlite.workspace = true
-postgres = { workspace = true, optional = true }
+sqlx.workspace = true
+tokio = { workspace = true, features = ["sync", "fs", "time", "io-util"] }
 
 [dev-dependencies]
 tempfile.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }

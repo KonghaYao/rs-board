@@ -84,7 +84,7 @@ pub(crate) fn history(s: &State, r: &Request, key: &str) -> Result<Value> {
     let cfg = super::config(s);
     let filter = match (cfg.get(key), r.q("channel")) {
         (Some(options), Some(input)) => Some(
-            super::providers::channel(key, options, input)
+            super::providers::channel_local(key, options, input)
                 .map_err(|e| bad(format!("can't resolve inbox channel: {e}")))?,
         ),
         (_, name) => name.map(str::to_owned),

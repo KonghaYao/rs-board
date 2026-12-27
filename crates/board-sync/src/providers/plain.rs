@@ -13,7 +13,7 @@ const TIMELINE:&str="timelineEntries(first:$first,after:$after) { edges { node {
     ... on DiscordMessageEntry { discord: markdownContent FILES }
 } } } pageInfo { hasNextPage endCursor } }";
 
-fn name(api: &Api, actor: &Value, names: &mut BTreeMap<String, String>) -> String {
+async fn name(api: &Api<'_>, actor: &Value, names: &mut BTreeMap<String, String>) -> String {
     let Some(field) = ["user", "machineUser", "customer"]
         .into_iter()
         .find(|f| actor[format!("{f}Id")].is_string())
@@ -21,29 +21,28 @@ fn name(api: &Api, actor: &Value, names: &mut BTreeMap<String, String>) -> Strin
         return "Plain".into();
     };
     let id = string(&actor[format!("{field}Id")]);
-    names
-        .entry(id.into())
-        .or_insert_with(|| {
-            let q = format!(
-                "query BoardPlainActor($id:ID!) {{ {field}({field}Id:$id) {{ fullName }} }}"
-            );
-            let data = api.graphql(&q, json!({"id":id})).unwrap_or_default();
-            data[field]["fullName"].as_str().unwrap_or(id).to_owned()
-        })
-        .clone()
+    if let Some(existing) = names.get(id) {
+        return existing.clone();
+    }
+    let q = format!("query BoardPlainActor($id:ID!) {{ {field}({field}Id:$id) {{ fullName }} }}");
+    let data = api.graphql(&q, json!({"id":id})).await.unwrap_or_default();
+    let value = data[field]["fullName"].as_str().unwrap_or(id).to_owned();
+    names.insert(id.to_owned(), value.clone());
+    value
 }
-pub(super) fn file(api: &Api, attachment: &Value) -> Value {
+pub(super) async fn file(api: &Api<'_>, attachment: &Value) -> Value {
     let query = "mutation BoardFile($input:CreateAttachmentDownloadUrlInput!) { createAttachmentDownloadUrl(input:$input) { attachmentDownloadUrl { downloadUrl } attachmentVirusScanResult } }";
     let data = api
         .graphql(query, json!({"input":{"attachmentId":attachment["id"]}}))
+        .await
         .unwrap_or_default();
     let result = &data["createAttachmentDownloadUrl"];
     let url = (result["attachmentVirusScanResult"] != "INFECTED")
         .then_some(&result["attachmentDownloadUrl"]["downloadUrl"]);
     json!({"name":attachment["fileName"],"url":url})
 }
-pub(super) fn read(
-    api: &Api,
+pub(super) async fn read(
+    api: &Api<'_>,
     _key: &str,
     target: &str,
     limit: usize,
@@ -76,7 +75,7 @@ pub(super) fn read(
         "thread(threadId:$id)"
     };
     let query=format!("query BoardPlainRead({selector},$first:Int!,$after:String) {{ {call} {{ {FIELDS} {TIMELINE} }} }}").replace("ACTOR",ACTOR).replace("FILES","attachments { id fileName }");
-    let data = api.graphql(&query, variables)?;
+    let data = api.graphql(&query, variables).await?;
     let thread = &data[if by_ref { "threadByRef" } else { "thread" }];
     if thread.is_null() {
         return Err(err(
@@ -112,7 +111,8 @@ pub(super) fn read(
             text.push_str("\n\n");
             text.push_str(desc.trim())
         }
-        messages.push(json!({"id":thread["id"],"thread":thread["id"],"author":name(api,&thread["createdBy"],&mut names),"text":text,"createdAt":null,"replies":0,"files":[]}))
+        let author = name(api, &thread["createdBy"], &mut names).await;
+        messages.push(json!({"id":thread["id"],"thread":thread["id"],"author":author,"text":text,"createdAt":null,"replies":0,"files":[]}))
     }
     for edge in rows(&thread["timelineEntries"]["edges"]) {
         let node = &edge["node"];
@@ -133,25 +133,28 @@ pub(super) fn read(
         )
         .or_else(|| first(node, &["llmText"]))
         .unwrap_or_default();
-        let files: Vec<_> = rows(&entry["attachments"])
-            .iter()
-            .map(|a| file(api, a))
-            .collect();
+        let mut files = Vec::new();
+        for attachment in rows(&entry["attachments"]) {
+            files.push(file(api, attachment).await);
+        }
         if text.is_empty() && files.is_empty() {
             continue;
         }
-        messages.push(json!({"id":node["id"],"thread":thread["id"],"author":name(api,&node["actor"],&mut names),"text":text,"createdAt":node["timestamp"]["iso8601"],"replies":0,"files":files}));
+        let author = name(api, &node["actor"], &mut names).await;
+        messages.push(json!({"id":node["id"],"thread":thread["id"],"author":author,"text":text,"createdAt":node["timestamp"]["iso8601"],"replies":0,"files":files}));
     }
     let page = &thread["timelineEntries"]["pageInfo"];
     let more = page["hasNextPage"] == true;
     let workspace = if api.options["workspaceId"].is_string() {
         api.options["workspaceId"].clone()
     } else {
-        api.graphql(
-            "query BoardPlainWorkspace { myWorkspace { id } }",
-            json!({}),
-        )?["myWorkspace"]["id"]
-            .clone()
+        let data = api
+            .graphql(
+                "query BoardPlainWorkspace { myWorkspace { id } }",
+                json!({}),
+            )
+            .await?;
+        data["myWorkspace"]["id"].clone()
     };
     Ok(
         json!({"channel":workspace,"name":null,"thread":thread["id"],"messages":messages,"more":more,"next":more.then_some(&page["endCursor"])}),
