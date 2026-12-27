@@ -49,7 +49,7 @@ async fn local_credential_is_instance_specific() -> anyhow::Result<()> {
 #[tokio::test]
 async fn files_and_threads_survive_a_fresh_handle() -> anyhow::Result<()> {
     let temp = tempfile::tempdir()?;
-    let cli = start(Board::sqlite(temp.path())?).await;
+    let cli = start(Board::sqlite(temp.path()).await?).await;
     let content = "✅".as_bytes().to_vec();
     let file = cli
         .upload("确认.txt", "text/plain", content.clone())
@@ -59,7 +59,7 @@ async fn files_and_threads_survive_a_fresh_handle() -> anyhow::Result<()> {
     let msg = cli
         .post_with(json!({"channel":"files","text":"read","attachments":[id]}))
         .await?;
-    let another = start(Board::sqlite(temp.path())?).await;
+    let another = start(Board::sqlite(temp.path()).await?).await;
     let body = another.thread(msg["id"].as_str().unwrap()).await?;
     assert_eq!(body["message"]["attachments"][0], file);
     assert_eq!(another.download(id).await?, content);
@@ -355,13 +355,13 @@ async fn binary_download_uses_the_same_access_and_metadata_as_the_record() -> an
     let mut reader = board_core::Request::new("GET", &route).as_user("local:user:reader", None);
     reader.headers["x-board-can"] = json!("docs=read");
     assert_eq!(
-        board.execute(&reader).unwrap_err().code,
+        board.execute(&reader).await.unwrap_err().code,
         "attachment_not_found"
     );
     uploader
         .post_with(json!({"channel":"docs","text":"document","attachments":[id]}))
         .await?;
-    assert_eq!(board.execute(&reader)?, file);
+    assert_eq!(board.execute(&reader).await?, file);
     let response = uploader
         .request(axum::http::Method::GET, &route)
         .send()
@@ -376,5 +376,30 @@ async fn binary_download_uses_the_same_access_and_metadata_as_the_record() -> an
         "attachment; filename*=UTF-8''data%2Ebin"
     );
     assert_eq!(response.bytes().await?.as_ref(), data);
+    Ok(())
+}
+
+#[tokio::test]
+async fn http_upload_without_permission_returns_403_and_writes_no_attachment_file()
+-> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let cli = start(Board::sqlite(temp.path()).await?).await;
+    let restricted = cli.with_can("docs=read");
+    let err = restricted
+        .upload("blocked.txt", "text/plain", vec![1, 2, 3])
+        .await
+        .unwrap_err();
+    let error = err.downcast_ref::<board_core::Error>().unwrap();
+    assert_eq!((error.status, error.code.as_str()), (403, "forbidden"));
+    let attachments = temp.path().join("local/board/attachments");
+    assert!(
+        !attachments.exists()
+            || std::fs::read_dir(&attachments)
+                .map(|mut entries| entries.next().is_none())
+                .unwrap_or(false),
+        "a rejected upload left files behind"
+    );
+    let file = cli.upload("ok.txt", "text/plain", vec![7]).await?;
+    assert_eq!(cli.download(file["id"].as_str().unwrap()).await?, vec![7]);
     Ok(())
 }

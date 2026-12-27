@@ -27,7 +27,7 @@ sha2.workspace = true
 regex.workspace = true
 hex.workspace = true
 url.workspace = true
-tokio = { workspace = true, features = ["rt", "macros", "sync", "time", "process", "signal"] }
+tokio = { workspace = true, features = ["rt", "macros", "sync", "time", "process", "signal", "fs", "io-std", "io-util"] }
 reqwest.workspace = true
 anyhow.workspace = true
 mime_guess.workspace = true

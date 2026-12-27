@@ -243,3 +243,43 @@ async fn opt_in_overview_ignores_filters_and_bounds_attention_by_priority() {
             .contains(grant["proof"].as_str().unwrap())
     );
 }
+
+#[tokio::test]
+async fn local_sqlite_board_persists_tool_calls() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let board = rs_board::LocalBoard::open_sqlite(dir.path()).await?;
+    let c = Client::local_as(board.clone(), "local:user:ada", None);
+    let posted = call(
+        &c,
+        "post",
+        json!({"channel":"work","text":"stored","id":"note-1"}),
+    )
+    .await
+    .unwrap();
+    let id = posted["message"]["id"].as_str().unwrap().to_owned();
+    drop(c);
+    drop(board);
+
+    let reopened = rs_board::LocalBoard::open_sqlite(dir.path()).await?;
+    let c = Client::local_as(reopened, "local:user:ada", None);
+    let read = call(&c, "read", json!({"id": id})).await.unwrap();
+    assert_eq!(read["message"]["text"], "stored");
+    assert_eq!(read["message"]["id"], id);
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancelled_wait_keeps_the_board_available() {
+    let c = Client::memory();
+    let cursor = call(&c, "channels", json!({})).await.unwrap()["cursor"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let pending = call(&c, "wait", json!({"after": cursor, "waitMs": 5000}));
+    let cancelled = tokio::time::timeout(std::time::Duration::from_millis(50), pending).await;
+    assert!(cancelled.is_err());
+    let posted = call(&c, "post", json!({"channel":"work","text":"after cancel"}))
+        .await
+        .unwrap();
+    assert_eq!(posted["message"]["text"], "after cancel");
+}

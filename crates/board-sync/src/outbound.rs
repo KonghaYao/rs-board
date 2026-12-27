@@ -2,7 +2,7 @@
 //! call with no storage lock held, and a transaction committing its receipt.
 use super::*;
 use board_core::millis;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 const PRINCIPAL: &str = "board:sync";
 
 fn enqueue(sync: &mut Value, config: &Value, event: &Event, message: &Message, target: &str) {
@@ -256,21 +256,22 @@ pub fn lease(s: &mut State) -> Option<Value> {
     }
     None
 }
-pub fn deliver(job: &Value) -> Result<Value> {
-    providers::send(job)
+pub async fn deliver(job: &Value) -> Result<Value> {
+    providers::send(job).await
 }
 
 /// Uploading attachments is a separate job so a failed upload never re-posts the text.
-pub fn deliver_with_files(job: &Value, get: impl FnMut(&str) -> Result<Vec<u8>>) -> Result<Value> {
+/// The caller reads attachment bytes outside the board transaction and passes them in.
+pub async fn deliver_with_files(job: &Value, files: &BTreeMap<String, Vec<u8>>) -> Result<Value> {
     if job["event"] != "files" {
-        return deliver(job);
+        return deliver(job).await;
     }
-    match providers::upload(job, get) {
+    match providers::upload(job, files).await {
         Err(_) if job["attempt"].as_u64().unwrap_or_default() >= 4 => {
             let mut note = job.clone();
             note["event"] = json!("message.edited");
             note["noteFiles"] = json!(true);
-            providers::send(&note)?;
+            providers::send(&note).await?;
             Ok(Value::Null)
         }
         outcome => outcome,
@@ -374,10 +375,13 @@ impl Typing {
             status: r.body["status"].as_str().map(str::to_owned),
         }
     }
-    pub fn send(self) -> Value {
+    pub async fn send(self) -> Value {
         let mut targets = Vec::new();
         for (external, options) in self.destinations {
-            if providers::typing(&options, &external, self.status.as_deref()).is_ok() {
+            if providers::typing(&options, &external, self.status.as_deref())
+                .await
+                .is_ok()
+            {
                 targets.push(external)
             }
         }

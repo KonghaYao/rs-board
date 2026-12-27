@@ -8,7 +8,7 @@
 
 ```toml
 [dependencies]
-rs-board = { git = "https://github.com/KonghaYao/rs-board", tag = "v0.91.0", features = ["local"] }
+rs-board = { git = "https://github.com/KonghaYao/rs-board", tag = "v0.93.0", features = ["local"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
@@ -40,7 +40,7 @@ async fn main() -> Result<()> {
 | 使用场景 | Cargo feature | 创建客户端 |
 | --- | --- | --- |
 | 只需要数据结构 | `default-features = false` | 引用 `Message`、`TaskState`、`EventKind` 等类型 |
-| 连接运行中的 Board | 默认 `client` | `Client::from_env()?` 或 `Client::new(&url, Some(token))?` |
+| 连接运行中的 Board | 默认 `client` | `Client::from_env().await?` 或 `Client::new(&url, Some(token))?` |
 | 单元测试和短期会话 | `local` | `Client::memory()` |
 | 本地持久化 | `local` | `Client::sqlite("./data").await?` |
 | 多进程共享数据库 | `postgres` | `Client::postgres(database_url).await?` |
@@ -48,13 +48,21 @@ async fn main() -> Result<()> {
 
 `local` 包含 `client`。`postgres` 和 `inspector` 分别启用数据库驱动和网页，两者都包含 `local`，可以组合使用。只用 HTTP 时不会编译服务端、SQLite 或 PostgreSQL。HTTP 地址指向 API 根路径，如 `http://127.0.0.1:4100/api/board`。`from_env` 读取 `BOARD_URL`、`BOARD_PROFILE` 和 `BOARD_TOKEN`，也可以复用本机服务写入的凭据。
 
-`Client::clone` 共享已有的 HTTP 连接池或本地服务。`as_profile` 返回独立的身份视图，保留原账号和连接。每次调用 `memory()` 都会创建一个新板。进程内接口信任宿主，`local_as` 用于宿主已确认的身份，并以管理员权限执行。对外提供服务时请在 HTTP 入口处理认证。当前 PostgreSQL 客户端使用 `NoTls`，适用于本地连接或已有加密通道。
+`Client::clone` 共享已有的 HTTP 连接池或本地服务。`as_profile` 返回独立的身份视图，保留原账号和连接。每次调用 `memory()` 都会创建一个新板。进程内接口信任宿主，`local_as` 用于宿主已确认的身份，并以管理员权限执行。对外提供服务时请在 HTTP 入口处理认证。PostgreSQL 驱动默认不启用 TLS，适用于本地连接或已有加密通道。
 
 ## 在已有的异步服务中嵌入
 
 沿用宿主的 Tokio 运行时，在应用启动时创建一次 `Client::sqlite(data_dir).await?`，将它保存到应用状态，按需克隆给请求处理器和后台任务。只需要本地 API 时启用 `local` 即可，无需启动 `vb`、监听端口或安装 PostgreSQL。
 
-宿主使用 SQLx 0.9 的 SQLite 驱动时，可以保留自己的连接池。Board 用 `rusqlite 0.32.1` 管理独立的数据目录，两者链接同一份 `libsqlite3-sys 0.30.1`。应用可以在自己的表中保存 Board 返回的消息或任务 ID，读取时调用 `client.thread(&id).await?`。两边各自提交事务，不共享数据库连接。
+本地存储使用 SQLx 0.9.1。workspace 关闭了 SQLx 的默认 feature，只启用 `runtime-tokio`、`sqlite` 和 `json`：不使用 `query!`/`query_as!` 宏，因此不需要 `DATABASE_URL` 就能编译；也没有 TLS feature。每个 Store 持有一个 `max_connections(1)` 的 SQLite 连接池，数据库固定为 `dir/local.db`，附件目录固定为 `dir/local/board/attachments`。连接启用 `journal_mode=WAL`、`synchronous=NORMAL` 和 `busy_timeout=5000`，写事务使用 `BEGIN IMMEDIATE`，只在初始化或尚未执行事务闭包时对 `SQLITE_BUSY`/`SQLITE_LOCKED`（错误码 5/6）做有界退避重试（5 至 320 毫秒，最多 7 次），绝不重跑事务闭包。文件位置、表结构与 JSON 快照/事件编码保持不变，旧数据目录可直接打开；不使用 sqlx migrate，也不会创建 `_sqlx_migrations` 表。
+
+宿主使用 SQLx 0.9 的 SQLite 驱动时，可以保留自己的连接池。Board 使用独立的单连接 SQLx 连接池，两边链接同一份 bundled SQLite，但各自提交事务，不共享数据库连接。应用可以在自己的表中保存 Board 返回的消息或任务 ID，读取时调用 `client.thread(&id).await?`。
+
+## PostgreSQL
+
+通过 `postgres` feature 启用（根 `rs-board` 的 `postgres` 会同时启用 `board-server/postgres` 与 `board-store/postgres`），使用 `Client::postgres(database_url).await?` 或 `Board::open_postgres(url).await?` 连接。连接池为 `PgPool`，默认最多 4 个连接，获取连接超时 10 秒；schema 初始化在一个事务内先执行 `pg_advisory_xact_lock(hashtext('rs-board:setup'), hashtext(current_schema()))`，再运行原有的 `CREATE TABLE IF NOT EXISTS` DDL，advisory 锁随事务释放。表结构、列名与语义不变：`board_state.body` 与 `board_events.body` 继续使用 JSONB，由 `serde_json::Value` 绑定和读取；`board_files.body` 继续使用 BYTEA。JSONB 重新编码后不保证与旧数据字节完全相同，但数据语义兼容。这里同样不引入 sqlx 迁移文件或 baseline。
+
+状态写入在事务内通过 `SELECT revision FROM board_state WHERE id=1 FOR UPDATE` 取得行锁，再用带 revision 条件的更新做 CAS；附件读写走连接池独立查询，不加入 board 事务，也不持有 Store 状态锁。SQLx 的 PostgreSQL 驱动没有启用 TLS feature，默认不提供客户端加密；连接串若要求 TLS 会直接返回连接错误。需要加密时请使用本机连接或已有的加密通道。
 
 ## 注入自己的存储后端
 
@@ -62,28 +70,32 @@ async fn main() -> Result<()> {
 
 宿主为每块逻辑板构造一个实现 `rs_board::Backend` 的实例。多个实例可以连接同一个数据库。在实例构造时绑定对应的板，给状态、事件、附件和宿主记录的键都加上相同的作用域。数据库路径、表结构和进程间协调由宿主选择。
 
-1. `Backend::transaction` 提供一个一致的读写视图。把同一事务借给 SDK 的 `BoardTx` 和宿主的 `Host<'tx>`。没有宿主数据时可用 `()`。闭包只调用一次，成功后提交，失败时回滚。仅修改宿主记录也要提交。
+1. `Backend` 要求 `Send + Sync + 'static`。`begin(&self)` 是异步方法，返回一个拥有数据库事务的 `Tx: BoardTx`，不借用 `Backend`；`put`/`get` 也是 `&self` 异步方法，与事务写入可以并发。`BoardTx::host()` 暴露与 `stage`/`commit` 共用同一事务的驱动句柄（GAT `Host<'a>: Send`），宿主可以在同一事务里 `await` 自己的 SQL；不要从该句柄执行 `COMMIT`，也不要直接修改 `board_state`/`board_events`。公开 trait 使用 RPITIT/GAT，不做成 `dyn` 对象。
 2. `BoardTx::revision` 返回当前板的单调版本。首次读取和版本变化时，`load` 在本次事务内读取 `StoredBoard`，包括快照和按序号从 1 开始的完整事件日志。空板用 `StoredBoard::default()`。直接保存 SDK 生成的字节。
-3. `stage` 校验期望版本，用 `ChangeSet` 替换快照、追加事件，返回严格递增的新版本。并发写入时须串行化或拒绝版本冲突。提交成功后 SDK 才发布新缓存和唤醒订阅者。提交结果不明时使用原请求 ID 核对，SDK 不自动重试闭包。
-4. 普通客户端的附件上传和下载通过后端的 `put`、`get` 读写，默认返回不支持。附件字节和元数据可能分步写入，宿主应考虑未完成上传的清理。
+3. `stage` 校验期望版本，用 `ChangeSet` 替换快照、追加事件，返回严格递增的新版本；它只写当前事务，不提交。并发写入时须串行化或拒绝版本冲突。`commit` 消费事务并在持久化完成后返回；未提交就 `Drop` 的事务必须回滚（Drop 中不能阻塞）。错误路径可以显式调用 `rollback(self).await`，默认实现直接 drop。提交成功后 SDK 才发布新缓存和唤醒订阅者。提交结果不明时使用原请求 ID 核对，SDK 不自动重试闭包。
+4. 普通客户端的附件上传和下载通过后端的 `put`、`get` 读写，默认返回 `501 attachments_unsupported`。键必须是单个路径段形式的附件 ID；缺失返回 404 `attachment_not_found`。存储是只写一次语义：已存在的键必须返回重复错误（内置后端为 409 `attachment_exists`），不得覆盖。附件字节和元数据可能分步写入，宿主应考虑未完成上传的清理。
 
-下例使用测试里的 `TestBackend`，它将可变的回执列表作为宿主句柄。普通客户端和事务入口共用缓存。在 Tokio 中把同步的 `transact` 放在阻塞线程上执行。
+### 异步事务守卫
+
+`EmbeddedBoard::begin().await?` 返回 `BoardTransaction` 守卫。守卫在 `begin` 到 `commit`/`rollback`/drop 期间持有该板的状态锁和一条后端事务；`host()` 暴露同一事务的驱动句柄，`commands` 在候选状态上同步执行 `Commands::execute`，`commit().await?` 先提交后端事务，成功后才发布缓存并通知订阅者。同步闭包只做纯状态运算，不要在其中 `await`、访问网络或读写文件。
 
 ```rust
 let board = EmbeddedBoard::new(TestBackend::default());
 let client = Client::local_as(board.local(), "local:user:ada", Some("builder"));
 let request = client.local_request("POST", "/messages")?
     .with_body(json!({"channel":"builds", "text":"构建完成", "id":"build-42"}));
-board.transact(|commands, receipts| {
+let mut tx = board.begin().await?;
+tx.host().push("build-42".into());
+tx.commands(|commands| {
     let reply = commands.execute(&request)?;
-    if !receipts.iter().any(|id| id == "build-42") {
-        receipts.push("build-42".into());
-    }
     Ok(reply)
 })?;
+tx.commit().await?;
 ```
 
-事务入口只接受宿主已授权的本地请求。建议用 `Client::local_request` 复用身份、profile 和路径处理。事务内可顺序发布证据、结算任务、创建下一批任务和写入回执。任何命令报错都会中止事务，即使宿主捕获了该错误。宿主自己的写入错误也要用 `?` 返回。禁止在闭包内重入同一块板或等待外部操作。长轮询、远端 provider、附件传输和输入状态广播使用事务外的普通客户端。一个板的所有视图共用一个后台 worker。
+上面使用的 `TestBackend` 来自测试，它把可变的回执列表作为宿主句柄；真实的 SQLx 自定义后端中，`tx.host()` 返回同一事务的连接句柄，宿主可以用它 `await` 自己的 SQL。宿主自己的写入错误要用 `?` 返回，失败时调用 `tx.rollback().await` 丢弃事务；直接丢弃未提交的守卫也会回滚事务，缓存保持不变。命令返回错误会把守卫标为 poisoned，panic 会回滚并重新抛出原始 payload，即使外层捕获了 panic 或错误，守卫也不能再提交。取消包含守卫的 future 同样通过 Drop 回滚。
+
+守卫只接受宿主已授权的本地请求。建议用 `Client::local_request` 复用身份、profile 和路径处理。事务内可顺序发布证据、结算任务、创建下一批任务和写入宿主记录。禁止在持有守卫时等待外部操作：不要 `await` HTTP、provider、附件字节读写或其他外部 I/O，也不要调用同一块板的 `local()` 请求（会等待自己持有的锁而重入死锁）。长轮询、远端 provider、附件传输和输入状态广播使用事务外的普通客户端；一个板的所有视图共用一个后台 worker。
 
 ## 消息与附件
 
@@ -173,3 +185,12 @@ cargo run -p rs-board --features inspector --example host
 ## 从旧接口迁移
 
 已有的 `board_client::Board` 可直接用 `Client::from(existing)` 包装。底层能力分别从 `rs_board::http`、`rs_board::server`、`rs_board::store`、`rs_board::core` 访问。尚未封装为强类型方法的 JSON 接口可以调用 `get` 和 `send`。原有分包和 CLI 仍可使用。
+
+本版（async + SQLx 0.9.1）的接口与行为变化：
+
+- `Client::sqlite`、`Client::postgres`、`Client::from_env`，`Board::from_env`、`Board::execute`、`Board::request`、`Identity::save`、`Worker::shutdown` 全部改为 `async`，调用处需要 `.await`；`Client::memory`、`Client::new`、`Client::local`、`Board::memory`、`Board::new` 保持同步。
+- `board-store` 的 `Backend::begin()` 和 `BoardTx` 的 `revision`/`load`/`stage`/`commit`/`rollback` 都是异步方法，不再使用 `async_trait` 或 `Backend::transaction`。
+- `EmbeddedBoard::transact` 由 `EmbeddedBoard::begin().await?` 返回的 `BoardTransaction` 守卫替代，通过 `host()`、`commands()`、`commit().await` 和 `rollback().await` 使用。
+- `board-cli` 的 `ClaimStore`、`ReadFile`、`WriteFile`、`VbOptions` 钩子和 `Invocation` 的文件/保存操作改为异步，`Session::vb` 的签名不变。
+- 附件存储统一为只写一次：重复 ID 返回 `409 attachment_exists`，缺失返回 `404 attachment_not_found`；非法 ID 返回 `400 invalid_attachment_id`。旧版的覆盖写入不再保留。
+- SQLite 数据目录、PostgreSQL 表结构与 JSON 快照/事件编码保持兼容，可以直接打开旧库；本版不提供迁移文件，也不会创建 `_sqlx_migrations`。PostgreSQL 驱动不启用 TLS feature，需要加密通道时请使用本机连接或在外部提供 TLS。

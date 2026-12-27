@@ -6,7 +6,7 @@ use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode
 use reqwest::{Client, RequestBuilder, Response};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{env, fs, io::Write, path::Path};
+use std::{env, path::Path};
 use url::Url;
 pub fn component(s: &str) -> String {
     const SET: &percent_encoding::AsciiSet = &NON_ALPHANUMERIC
@@ -86,7 +86,7 @@ pub async fn checked(res: Response) -> Result<Response> {
     Err(fault.into())
 }
 impl Api {
-    pub fn open(a: &Args) -> Result<Self> {
+    pub async fn open(a: &Args) -> Result<Self> {
         let embedded = a.io.as_ref().map(|i| &i.board);
         let base = embedded
             .map(|board| board.url())
@@ -119,9 +119,9 @@ impl Api {
             (None, None)
         } else if let Some(t) = setting("BOARD_TOKEN") {
             (Some(t), Some("BOARD_TOKEN"))
-        } else if let Some(t) = board_client::serve_token(&base) {
+        } else if let Some(t) = board_client::serve_token(&base).await {
             (Some(t), Some("vb serve"))
-        } else if let Some(t) = board_client::cached_token(&base) {
+        } else if let Some(t) = board_client::cached_token(&base).await {
             (Some(t), Some("cached token"))
         } else {
             (None, None)
@@ -310,10 +310,10 @@ impl Api {
                 return Err(Fault::new("file_not_found","Can't attach -: stdin is for the message's text. Pass - as the text to read it from stdin.",2).into());
             }
             if let Some(io) = &a.io {
-                files.push((p, io.file(p, "attach")?));
+                files.push((p, io.file(p, "attach").await?));
                 continue;
             }
-            let meta = fs::metadata(p).map_err(|_| {
+            let meta = tokio::fs::metadata(p).await.map_err(|_| {
                 Fault::new(
                     "file_not_found",
                     format!("Can't attach {p}. There's no such file."),
@@ -328,7 +328,7 @@ impl Api {
                 )
                 .into());
             }
-            files.push((p, fs::read(p)?));
+            files.push((p, tokio::fs::read(p).await?));
         }
         let mut ids = vec![];
         for (p, bytes) in files {
@@ -374,17 +374,22 @@ impl Api {
             return Ok(());
         }
         let exclusive = a.arg(1).is_none();
-        let saved = if let Some(io) = &a.io {
-            io.save(path, &bytes, exclusive)
+        let saved: Result<()> = if let Some(io) = &a.io {
+            io.save(path, &bytes, exclusive).await
         } else {
-            fs::OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .create_new(exclusive)
-                .open(path)
-                .and_then(|mut file| file.write_all(&bytes))
-                .map_err(Into::into)
+            async {
+                use tokio::io::AsyncWriteExt;
+                let mut file = tokio::fs::OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .truncate(true)
+                    .create_new(exclusive)
+                    .open(path)
+                    .await?;
+                file.write_all(&bytes).await
+            }
+            .await
+            .map_err(Into::into)
         };
         if let Err(e) = saved {
             if e.downcast_ref::<std::io::Error>()

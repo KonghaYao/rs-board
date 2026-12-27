@@ -12,7 +12,7 @@ fn reaction(emoji: &str) -> Option<&str> {
         _ => None,
     }
 }
-pub(super) fn send(api: &Api, job: &Value, rendered: &str) -> Result<Value> {
+pub(super) async fn send(api: &Api<'_>, job: &Value, rendered: &str) -> Result<Value> {
     let target = required(job, "place")?;
     let location: Vec<_> = target.split(':').skip(1).collect();
     let (repo, number, review) = match location.as_slice() {
@@ -42,7 +42,7 @@ pub(super) fn send(api: &Api, job: &Value, rendered: &str) -> Result<Value> {
                 Some(parent) => format!("{root}/pulls/{number}/comments/{parent}/replies"),
                 None => format!("{root}/issues/{number}/comments"),
             };
-            let sent = api.request(Method::POST, &path, &body)?;
+            let sent = api.request(Method::POST, &path, &body).await?;
             let comment = id(&sent["id"]);
             if comment.is_empty() {
                 return Err(err("platform_error", "GitHub didn't return a comment ID"));
@@ -50,10 +50,10 @@ pub(super) fn send(api: &Api, job: &Value, rendered: &str) -> Result<Value> {
             return Ok(json!({"thread":target,"message":comment}));
         }
         "message.edited" if message.parse::<u64>().is_ok() => {
-            api.request(Method::PATCH, &path, &body)?;
+            api.request(Method::PATCH, &path, &body).await?;
         }
         "message.deleted" if message.parse::<u64>().is_ok() => {
-            api.request(Method::DELETE, &path, &Value::Null)?;
+            api.request(Method::DELETE, &path, &Value::Null).await?;
         }
         "reaction.added" | "reaction.removed" => {
             let Some(content) = reaction(string(&job["emoji"])) else {
@@ -62,15 +62,16 @@ pub(super) fn send(api: &Api, job: &Value, rendered: &str) -> Result<Value> {
             let path = format!("{path}/reactions");
             let args = json!({"content":content});
             if operation == "reaction.added" {
-                api.request(Method::POST, &path, &args)?;
+                api.request(Method::POST, &path, &args).await?;
             } else if let Some(bot) = api.options.get("botUserId") {
-                let all = api.request(Method::GET, &path, &args)?;
+                let all = api.request(Method::GET, &path, &args).await?;
                 if let Some(row) = rows(&all).iter().find(|v| id(&v["user"]["id"]) == id(bot)) {
                     api.request(
                         Method::DELETE,
                         &format!("{path}/{}", id(&row["id"])),
                         &Value::Null,
-                    )?;
+                    )
+                    .await?;
                 }
             }
         }

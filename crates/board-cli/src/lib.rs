@@ -30,12 +30,7 @@ pub use args::command_word;
 use chrono::{DateTime, SecondsFormat, Utc};
 use http::{Api, component, query};
 use serde_json::{Value, json};
-use std::{
-    fmt, fs,
-    io::{Read, Write},
-    path::PathBuf,
-    time::Duration,
-};
+use std::{fmt, io::Write, path::PathBuf, time::Duration};
 
 #[derive(Debug)]
 pub struct Fault {
@@ -101,15 +96,19 @@ fn reference(v: &str) -> String {
         format!("#{v}")
     }
 }
-fn read_input(a: &Args, path: &str) -> Result<String> {
+async fn read_input(a: &Args, path: &str) -> Result<String> {
     if let Some(io) = &a.io {
-        return io.text(path);
+        return io.text(path).await;
     }
     let mut value = String::new();
     if path == "-" {
-        std::io::stdin().read_to_string(&mut value)?;
+        use tokio::io::AsyncReadExt;
+        tokio::io::stdin().read_to_string(&mut value).await?;
     } else {
-        if fs::metadata(path).is_ok_and(|m| m.len() > 100 * 1024 * 1024) {
+        if tokio::fs::metadata(path)
+            .await
+            .is_ok_and(|m| m.len() > 100 * 1024 * 1024)
+        {
             return Err(Fault::new(
                 "payload_too_large",
                 format!(
@@ -119,7 +118,7 @@ fn read_input(a: &Args, path: &str) -> Result<String> {
             )
             .into());
         }
-        value = fs::read_to_string(path).map_err(|_| {
+        value = tokio::fs::read_to_string(path).await.map_err(|_| {
             Fault::new(
                 "file_not_found",
                 format!("Can't read {path}. There's no such file."),
@@ -263,17 +262,22 @@ impl Args {
             PathBuf::from(dir)
         } else {
             let cwd = std::env::current_dir()?;
-            let root = cwd
-                .ancestors()
-                .find(|p| {
-                    p.join(".git/HEAD").is_file()
-                        || fs::read_to_string(p.join(".git"))
-                            .is_ok_and(|s| s.starts_with("gitdir:"))
-                })
-                .unwrap_or(&cwd);
+            let mut root = cwd.as_path();
+            for p in cwd.ancestors() {
+                let head = tokio::fs::metadata(p.join(".git/HEAD"))
+                    .await
+                    .is_ok_and(|m| m.is_file());
+                let linked = tokio::fs::read_to_string(p.join(".git"))
+                    .await
+                    .is_ok_and(|s| s.starts_with("gitdir:"));
+                if head || linked {
+                    root = p;
+                    break;
+                }
+            }
             if !self.has("memory") && database_url.is_none() {
                 let path = root.join(".gitignore");
-                let ignore = match fs::read_to_string(&path) {
+                let ignore = match tokio::fs::read_to_string(&path).await {
                     Ok(v) => v,
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
                     Err(e) => return Err(e.into()),
@@ -282,14 +286,18 @@ impl Args {
                     .lines()
                     .any(|line| matches!(line, ".board/" | ".board" | "/.board" | "/.board/"))
                 {
-                    let mut out = fs::OpenOptions::new()
+                    use tokio::io::AsyncWriteExt;
+                    let mut addition = String::new();
+                    if !ignore.is_empty() && !ignore.ends_with('\n') {
+                        addition.push('\n');
+                    }
+                    addition.push_str(".board/\n");
+                    let mut out = tokio::fs::OpenOptions::new()
                         .create(true)
                         .append(true)
-                        .open(path)?;
-                    if !ignore.is_empty() && !ignore.ends_with('\n') {
-                        writeln!(out)?
-                    }
-                    writeln!(out, ".board/")?;
+                        .open(&path)
+                        .await?;
+                    out.write_all(addition.as_bytes()).await?;
                 }
             }
             root.join(".board")
@@ -348,10 +356,10 @@ impl Args {
             }
             "serve" => return self.serve().await.map(|_| 0),
             "hook" => return Ok(0),
-            "hooks" => return hooks::uninstall(self).map(|_| 0),
+            "hooks" => return hooks::uninstall(self).await.map(|_| 0),
             _ => {}
         }
-        let api = Api::open(self)?;
+        let api = Api::open(self).await?;
         match self.cmd.as_str() {
             #[cfg(feature = "standalone")]
             "inspect" => {

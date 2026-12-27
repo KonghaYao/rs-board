@@ -74,9 +74,23 @@ vb sources code events example/project --json
 
 示例中的服务令牌应按实际启用的方向授予权限。Board 的来源读取和加入命令沿用全频道 `manage` 权限要求。事件历史、导入和投递记录沿用同步权限及原有的令牌范围规则。
 
+## 异步阶段与事务边界
+
+同步、来源读取和出站投递都已改为异步，网络请求和附件字节读写全部放在短事务之外，不在持有 store 状态锁或 `EmbeddedBoard` 事务守卫时执行：
+
+| 流程 | 阶段 |
+| --- | --- |
+| 接收 webhook | 短读 `State` 并用 `Webhook::read` 校验签名、去重 → `Webhook::prepare().await` 解析频道、补查、下载附件（只改 webhook 自身的准备数据，不触碰 `State`）→ `Store::put` 保存附件字节 → 在短事务中 `Webhook::apply` 写入状态和事件。`board_sync` 内部的同步 `receive` 快捷路径只做 read+apply，不执行网络准备；服务端 HTTP 入口始终走完整三阶段。 |
+| 读取来源 | 短读准备 `ProviderRead::prepare_read` → `resolve(&request).await` 异步访问平台，得到 `Resolution::Value` 或 `FollowUp(Box<Request>)` → 若为 follow-up（`query["channel"]` 已是平台 ID 形式的 `key:id`），在新的短事务中同步应用 `apply_follow_up`。`GET /messages/<id>/sync` 的 Slack 消息链接也会在该网络阶段异步查询 `chat.getPermalink`。绕过 `resolve` 直接调用同步 `board_sync::handle` 时，需要网络访问的来源读取或加入返回 `501 async_required`，本地读取只生成本地可推导的链接（Slack 链接为 `null`）。 |
+| 出站投递 | 短事务中领取租约并写入待投递记录 → 事务外读取附件并 `deliver`/`deliver_with_files` 发起 HTTP 请求 → 新的短事务中 `settle` 记录回执或失败。 |
+| 输入状态 | 状态提交后再 `Typing::send().await` 发送请求，不占用事务。 |
+
+`board_sync::handle` 保持同步；需要网络解析的入口由 `board-server` 按上述阶段异步编排。第三方网络请求只在网络阶段发生，不会在 `Commands` 闭包或 `BoardTransaction` 守卫内等待。
+
 ## 兼容范围和验证
 
 - 已移除 Vercel Connect 的投递封装、平台凭证代理、托管同步配置、项目身份及部署唤醒。需要自行安装第三方应用、配置 webhook 和维护令牌。CLI 中查询单条消息的同步位置仍可使用。
 - 本实现提供静态频道映射。原先在 TypeScript 中注入的自定义路由函数、渲染器、认证中间件和 Chat SDK 适配器不会自动迁移。已同步平台消息可按平台 ID 及回执定位。
-- Slack 文件在正文成功后按独立任务上传，支持同步回执。当前没有复刻原版的全部内联图片布局、复杂消息预览、语音会议格式或多工作区 OAuth 流程。Plain 事件按 webhook 中提供的工单字段处理，缺少的工单字段可能需在来源读取时补查。
+- Slack 文件在正文成功后按独立任务上传，支持同步回执。Slack 同步目标的消息链接在 `ProviderRead::resolve` 网络阶段通过异步 `chat.getPermalink` 查询并写入 `url`，查询失败或仅走同步 `handle` 本地 fallback 时为 `null`；Slack 文件行的 `url` 直接取自 webhook payload 的 permalink 字段。当前没有复刻原版的全部内联图片布局、复杂消息预览、语音会议格式或多工作区 OAuth 流程。Plain 事件按 webhook 中提供的工单字段处理，缺少的工单字段可能需在来源读取时补查。
+- 出站附件上传失败时沿用出站队列的尝试计数重试；当失败发生在 `attempt >= 4`（重试配额耗尽）时降级为 `message.edited`，并在消息中带上 `noteFiles=true`，改为列出 Board 上的附件说明。导入附件在单文件超过 25 MiB、单条消息超过 10 个文件或下载失败时不会中止整条事件，而是在导入消息正文追加 `📎 <名称> (<大小>) didn't come over: <错误>` 说明。
 - 通过 `cargo test -p board-sync` 运行签名、去重、导入、回执、重放、来源读取、文件与出站投递测试。网络测试使用回环地址上的模拟 API。该结果不包含真实平台账号的在线联调。

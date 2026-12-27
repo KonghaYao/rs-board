@@ -1,8 +1,8 @@
 //! A successful claim is between invocations, scoped to the board, task and profile.
 use super::*;
 use anyhow::bail;
-use std::{collections::HashSet, io::Write, process::Stdio};
-use tokio::process::Command;
+use std::{collections::HashSet, process::Stdio};
+use tokio::{io::AsyncWriteExt, process::Command};
 use uuid::Uuid;
 
 struct Proof {
@@ -44,10 +44,12 @@ impl Proof {
             );
         }
         if let Some(store) = &self.store {
-            return store.get(&self.base, &self.task, self.profile.as_deref());
+            return store
+                .get(&self.base, &self.task, self.profile.as_deref())
+                .await;
         }
 
-        let c: Value = serde_json::from_slice(&fs::read(&self.file).ok()?).ok()?;
+        let c: Value = serde_json::from_slice(&tokio::fs::read(&self.file).await.ok()?).ok()?;
         (c["board"] == self.base
             && c["task"] == self.task
             && c["profile"] == json!(self.profile)
@@ -56,66 +58,78 @@ impl Proof {
             && c["until"].is_string())
         .then(|| json!({"epoch":c["epoch"],"token":c["token"],"until":c["until"]}))
     }
-    fn put(&self, c: &Value) -> Result<()> {
+    async fn put(&self, c: &Value) -> Result<()> {
         if self.secret.is_some() {
             return Ok(());
         }
         if let Some(store) = &self.store {
-            return store.put(&self.base, &self.task, self.profile.as_deref(), c);
+            return store
+                .put(&self.base, &self.task, self.profile.as_deref(), c)
+                .await;
         }
 
         let dir = self.file.parent().unwrap();
-        let mut dirs = fs::DirBuilder::new();
-        let mut opts = fs::OpenOptions::new();
+        let mut dirs = tokio::fs::DirBuilder::new();
+        let mut opts = tokio::fs::OpenOptions::new();
         #[cfg(unix)]
         {
-            use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
             dirs.mode(0o700);
             opts.mode(0o600);
         }
-        dirs.recursive(true).create(dir)?;
+        dirs.recursive(true).create(dir).await?;
         let temp = dir.join(format!("{}.tmp", Uuid::new_v4()));
         let record = json!({"board":self.base,"task":self.task,"profile":self.profile,"epoch":c["epoch"],"until":c["until"],"token":c["token"]});
-        let mut handle = opts.write(true).create_new(true).open(&temp)?;
-        let written = handle.write_all(&serde_json::to_vec(&record)?);
+        let mut handle = opts.write(true).create_new(true).open(&temp).await?;
+        let written = handle.write_all(&serde_json::to_vec(&record)?).await;
         drop(handle);
-        let write = written.and_then(|_| fs::rename(&temp, &self.file));
+        let write = match written {
+            Ok(()) => tokio::fs::rename(&temp, &self.file).await,
+            Err(e) => Err(e),
+        };
         if let Err(e) = write {
-            let _ = fs::remove_file(temp);
+            let _ = tokio::fs::remove_file(temp).await;
             return Err(e.into());
         }
-        if let Ok(files) = fs::read_dir(dir) {
-            for item in files.flatten() {
+        if let Ok(mut files) = tokio::fs::read_dir(dir).await {
+            loop {
+                let item = match files.next_entry().await {
+                    Ok(Some(item)) => item,
+                    _ => break,
+                };
                 let path = item.path();
                 let expired = if path.extension().is_some_and(|s| s == "json") {
-                    fs::read(&path)
+                    tokio::fs::read(&path)
+                        .await
                         .ok()
                         .and_then(|data| serde_json::from_slice::<Value>(&data).ok())
                         .and_then(|v| str_at(&v, "until").parse::<DateTime<Utc>>().ok())
                         .is_some_and(|t| t < Utc::now() - chrono::Duration::days(1))
                 } else {
                     item.metadata()
+                        .await
                         .and_then(|m| m.modified())
                         .ok()
                         .and_then(|m| m.elapsed().ok())
                         .is_some_and(|d| d > Duration::from_secs(86400))
                 };
                 if expired {
-                    let _ = fs::remove_file(path);
+                    let _ = tokio::fs::remove_file(path).await;
                 }
             }
         }
         Ok(())
     }
-    fn clear(&self) {
+    async fn clear(&self) {
         if self.secret.is_some() {
             return;
         }
         if let Some(store) = &self.store {
-            return store.remove(&self.base, &self.task, self.profile.as_deref());
+            return store
+                .remove(&self.base, &self.task, self.profile.as_deref())
+                .await;
         }
 
-        let _ = fs::remove_file(&self.file);
+        let _ = tokio::fs::remove_file(&self.file).await;
     }
     async fn credentials(&self, a: &Args, api: &Api) -> Result<Value> {
         if let Some(proof) = self.read(api).await {
@@ -335,7 +349,7 @@ async fn create(a: &Args, api: &Api) -> Result<()> {
     let task = str_at(&doc["task"], "id");
     if !doc["claim"].is_null() {
         let claim = doc["claim"].clone();
-        Proof::at(a, api, task)?.put(&claim)?;
+        Proof::at(a, api, task)?.put(&claim).await?;
         print_claim(a, doc, &claim)
     } else {
         let line = reference(task);
@@ -363,8 +377,8 @@ fn without<'a>(a: &'a Args, key: &str) -> Vec<&'a str> {
     result
 }
 
-fn parsed_plan(a: &Args, path: &str, from: &str) -> Result<Vec<Value>> {
-    let source = read_input(a, path)?;
+async fn parsed_plan(a: &Args, path: &str, from: &str) -> Result<Vec<Value>> {
+    let source = read_input(a, path).await?;
     let parsed = serde_json::from_str::<Value>(&source).map_err(|_| {
         let mut command = without(a, "--file");
         command.push("-");
@@ -507,7 +521,7 @@ async fn plan(a: &Args, api: &Api, path: &str) -> Result<()> {
         "Text is one task's: with --file, each task in the file has its own."
     );
     let from = if path == "-" { "stdin" } else { path };
-    let mut tasks = parsed_plan(a, path, from)?;
+    let mut tasks = parsed_plan(a, path, from).await?;
     prepare_tasks(&mut tasks, from)?;
     let mut principal = None;
     for t in &mut tasks {
@@ -651,7 +665,7 @@ async fn write(api: &Api, proof: &Proof, verb: &str, body: Value) -> Result<Valu
         .post(&format!("/tasks/{}/{verb}", component(&proof.task)), body)
         .await;
     if r.as_ref().is_err_and(|e| error_code(e) == "claim_lost") {
-        proof.clear()
+        proof.clear().await
     }
     r
 }
@@ -698,7 +712,7 @@ async fn change(a: &Args, api: &Api) -> Result<()> {
                         let doc = write(api, &proof, verb, body).await?;
                         let claim =
                             json!({"token":c["token"],"epoch":c["epoch"],"until":doc["until"]});
-                        proof.put(&claim)?;
+                        proof.put(&claim).await?;
                         print_claim(a, json!({"task":doc["task"]}), &claim);
                         return Ok(());
                     }
@@ -706,7 +720,7 @@ async fn change(a: &Args, api: &Api) -> Result<()> {
             }
             if let Some(arg) = a.arg(1) {
                 let note = if arg == "-" {
-                    read_input(a, "-")?
+                    read_input(a, "-").await?
                 } else {
                     arg.to_owned()
                 };
@@ -805,7 +819,7 @@ async fn change(a: &Args, api: &Api) -> Result<()> {
         result_line = Some(format!("{} needs {what}", reference(task)));
     }
     if matches!(verb, "complete" | "release" | "block" | "cancel" | "fail") {
-        proof.clear()
+        proof.clear().await
     }
     a.output(
         json!({"task":doc["task"],"outcome":outcome}),
@@ -860,7 +874,7 @@ async fn run(a: &Args, api: &Api, proof: Proof, mut c: Value) -> Result<u8> {
         Ok(child) => child,
         Err(e) => {
             let _ = write(api, &proof, "release", with_proof(&c)).await;
-            proof.clear();
+            proof.clear().await;
             let why = if e.kind() == std::io::ErrorKind::NotFound {
                 "There's no such command.".into()
             } else {
@@ -897,7 +911,7 @@ async fn run(a: &Args, api: &Api, proof: Proof, mut c: Value) -> Result<u8> {
             _=interval.tick(),if done.is_none()&&interrupted.is_none()=>{
                 let mut request=with_proof(&c);lease(a,&mut request)?;
                 match write(api,&proof,"renew",request).await{
-                    Ok(doc)=>{c["until"]=doc["until"].clone();proof.put(&c)?;}
+                    Ok(doc)=>{c["until"]=doc["until"].clone();proof.put(&c).await?;}
                     Err(e) if error_code(&e)=="claim_lost"=>{
                         done=settled(api,&proof.task,&c).await;
                         if done.is_none(){
@@ -956,7 +970,7 @@ async fn run(a: &Args, api: &Api, proof: Proof, mut c: Value) -> Result<u8> {
             }
         }
     }
-    proof.clear();
+    proof.clear().await;
     if let Some(sig) = interrupted {
         return Ok((128 + sig) as u8);
     }
@@ -975,7 +989,7 @@ pub async fn dispatch(a: &Args, api: &Api) -> Result<u8> {
                 tokio::select! {r=claim(a,api)=>r?,s=signal()=>return Ok((128+s)as u8)}
             };
             let proof = Proof::at(a, api, str_at(&doc["task"], "id"))?;
-            proof.put(&doc["claim"])?;
+            proof.put(&doc["claim"]).await?;
             if a.sub == "run" {
                 return run(a, api, proof, doc["claim"].clone()).await;
             }
@@ -1266,4 +1280,85 @@ pub fn failure(a: &Args, f: &Fault) -> Option<Fault> {
         }
     }
     Some(issue)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_api(base: &str) -> Api {
+        Api {
+            base: base.into(),
+            #[cfg(feature = "standalone")]
+            token: None,
+            source: None,
+            profile: Some("builder".into()),
+            #[cfg(feature = "standalone")]
+            profile_header: None,
+            client: reqwest::Client::new(),
+            board: board_client::Board::new(base, None).unwrap(),
+        }
+    }
+
+    #[tokio::test]
+    async fn file_claim_puts_are_atomic_under_concurrency() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = "http://127.0.0.1:1";
+        let proof = std::sync::Arc::new(Proof {
+            file: dir.path().join("claim.json"),
+            store: None,
+            secret: None,
+            task: "task-1".into(),
+            profile: Some("builder".into()),
+            base: base.into(),
+        });
+        let api = std::sync::Arc::new(test_api(base));
+        let until = (Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
+        let mut set = tokio::task::JoinSet::new();
+        for epoch in 0..16u64 {
+            let proof = proof.clone();
+            let api = api.clone();
+            let until = until.clone();
+            set.spawn(async move {
+                let claim = json!({
+                    "epoch": epoch,
+                    "token": format!("token-{epoch}"),
+                    "until": until,
+                });
+                proof.put(&claim).await.unwrap();
+                let record = proof.read(&api).await.unwrap();
+                assert!(record["token"].as_str().unwrap().starts_with("token-"));
+                assert!(record["epoch"].as_u64().unwrap() < 16);
+            });
+        }
+        while let Some(result) = set.join_next().await {
+            result.unwrap();
+        }
+        let mut entries = Vec::new();
+        let mut files = tokio::fs::read_dir(dir.path()).await.unwrap();
+        while let Some(entry) = files.next_entry().await.unwrap() {
+            entries.push(entry.path());
+        }
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert_eq!(entries[0], dir.path().join("claim.json"));
+        let record: Value =
+            serde_json::from_slice(&tokio::fs::read(&entries[0]).await.unwrap()).unwrap();
+        assert_eq!(record["board"], base);
+        assert_eq!(record["task"], "task-1");
+        assert_eq!(record["profile"], "builder");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = tokio::fs::metadata(&entries[0])
+                .await
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        proof.clear().await;
+        assert!(proof.read(&api).await.is_none());
+        assert!(!dir.path().join("claim.json").exists());
+    }
 }

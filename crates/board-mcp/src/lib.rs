@@ -15,6 +15,7 @@ use rs_board::{Client, LocalBoard};
 use serde_json::{Value, json};
 use std::path::Path;
 use std::{
+    future::Future,
     pin::Pin,
     task::{Context as TaskContext, Poll},
 };
@@ -48,6 +49,55 @@ struct BoardMcp {
     eof: watch::Receiver<bool>,
 }
 
+impl BoardMcp {
+    fn new(client: Client, catalog: Vec<Tool>, eof: watch::Receiver<bool>) -> Self {
+        Self {
+            client,
+            catalog,
+            calls: Semaphore::new(32),
+            waits: Semaphore::new(8),
+            eof,
+        }
+    }
+
+    /// Run one validated tool call. Cancelling or closing the input of a long
+    /// poll releases its semaphore slot; other calls finish normally.
+    async fn dispatch(
+        &self,
+        name: &str,
+        args: Value,
+        cancel: impl Future<Output = ()>,
+        mut eof: watch::Receiver<bool>,
+    ) -> CallToolResponse {
+        // A backlog of long polls must leave room for renewals and settlement.
+        let slots = if matches!(name, "events" | "wait") {
+            &self.waits
+        } else {
+            &self.calls
+        };
+        let Ok(_permit) = slots.try_acquire() else {
+            return CallToolResponse::Complete(CallToolResult::structured_error(
+                json!({"code":"busy","message":"too many concurrent Board calls"}),
+            ));
+        };
+        let call = tools::call(&self.client, name, args);
+        let response = if matches!(name, "events" | "wait") {
+            tokio::select! {
+                value = call => value,
+                _ = cancel => Err(json!({"code":"cancelled","message":"poll cancelled"})),
+                _ = eof.wait_for(|v| *v) => Err(json!({"code":"closed","message":"input closed"})),
+            }
+        } else {
+            call.await
+        };
+        let result = match response {
+            Ok(value) => CallToolResult::structured(value),
+            Err(value) => CallToolResult::structured_error(value),
+        };
+        CallToolResponse::Complete(result)
+    }
+}
+
 impl ServerHandler for BoardMcp {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
@@ -75,36 +125,10 @@ impl ServerHandler for BoardMcp {
         if self.get_tool(name).is_none() {
             return Err(ErrorData::invalid_params("unknown Board tool", None));
         }
-        // A backlog of long polls must leave room for renewals and settlement.
-        let slots = if matches!(name, "events" | "wait") {
-            &self.waits
-        } else {
-            &self.calls
-        };
-        let Ok(_permit) = slots.try_acquire() else {
-            return Ok(CallToolResponse::Complete(
-                CallToolResult::structured_error(
-                    json!({"code":"busy","message":"too many concurrent Board calls"}),
-                ),
-            ));
-        };
         let args = Value::Object(request.arguments.unwrap_or_default());
-        let call = tools::call(&self.client, name, args);
-        let mut eof = self.eof.clone();
-        let response = if matches!(name, "events" | "wait") {
-            tokio::select! {
-                value = call => value,
-                _ = ctx.ct.cancelled() => Err(json!({"code":"cancelled","message":"poll cancelled"})),
-                _ = eof.wait_for(|v| *v) => Err(json!({"code":"closed","message":"input closed"})),
-            }
-        } else {
-            call.await
-        };
-        let result = match response {
-            Ok(value) => CallToolResult::structured(value),
-            Err(value) => CallToolResult::structured_error(value),
-        };
-        Ok(CallToolResponse::Complete(result))
+        Ok(self
+            .dispatch(name, args, ctx.ct.cancelled(), self.eof.clone())
+            .await)
     }
 }
 
@@ -119,13 +143,11 @@ pub async fn serve(dir: &Path, profile: Option<&str>) -> Result<()> {
     let board = LocalBoard::open_sqlite(dir).await?;
     let principal = format!("local:user:{}", rs_board::server::local_handle());
     let (closed, eof) = watch::channel(false);
-    let service = BoardMcp {
-        eof,
-        client: Client::local_as(board.clone(), &principal, profile.as_deref()),
+    let service = BoardMcp::new(
+        Client::local_as(board.clone(), &principal, profile.as_deref()),
         catalog,
-        calls: Semaphore::new(32),
-        waits: Semaphore::new(8),
-    };
+        eof,
+    );
     let (stdin, stdout) = rmcp::transport::io::stdio_pipes();
     let running = service.serve((Input(stdin, closed), stdout)).await?;
     let worker = board.start_background();
@@ -133,4 +155,98 @@ pub async fn serve(dir: &Path, profile: Option<&str>) -> Result<()> {
     worker.shutdown().await?;
     result?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn structured(response: CallToolResponse) -> Value {
+        match response {
+            CallToolResponse::Complete(result) => result.structured_content.unwrap_or(Value::Null),
+            _ => panic!("expected a complete tool response"),
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_long_poll_releases_wait_slot_and_leaves_board_writable() {
+        let (_eof_tx, eof) = watch::channel(false);
+        let mcp = BoardMcp::new(Client::memory(), Vec::new(), eof);
+        let cancel = async { tokio::task::yield_now().await };
+        let value = structured(
+            mcp.dispatch(
+                "wait",
+                json!({"after":"0","waitMs":30000}),
+                cancel,
+                mcp.eof.clone(),
+            )
+            .await,
+        );
+        assert_eq!(value["code"], "cancelled");
+        assert_eq!(mcp.waits.available_permits(), 8);
+        assert_eq!(mcp.calls.available_permits(), 32);
+
+        let posted = structured(
+            mcp.dispatch(
+                "post",
+                json!({"channel":"work","text":"ok"}),
+                std::future::pending(),
+                mcp.eof.clone(),
+            )
+            .await,
+        );
+        assert_eq!(posted["message"]["text"], "ok");
+        assert_eq!(mcp.calls.available_permits(), 32);
+    }
+
+    #[tokio::test]
+    async fn closed_input_releases_long_poll_slot() {
+        let (closed, eof) = watch::channel(false);
+        closed.send_replace(true);
+        let mcp = BoardMcp::new(Client::memory(), Vec::new(), eof);
+        let value = structured(
+            mcp.dispatch(
+                "events",
+                json!({"after":"0","waitMs":30000}),
+                std::future::pending(),
+                mcp.eof.clone(),
+            )
+            .await,
+        );
+        assert_eq!(value["code"], "closed");
+        assert_eq!(mcp.waits.available_permits(), 8);
+    }
+
+    #[tokio::test]
+    async fn busy_long_poll_slot_reports_busy_without_blocking_other_calls() {
+        let (_eof_tx, eof) = watch::channel(false);
+        let mcp = BoardMcp::new(Client::memory(), Vec::new(), eof);
+        let held: Vec<_> = (0..8).map(|_| mcp.waits.try_acquire().unwrap()).collect();
+        let busy = structured(
+            mcp.dispatch(
+                "wait",
+                json!({"after":"0","waitMs":30000}),
+                std::future::pending(),
+                mcp.eof.clone(),
+            )
+            .await,
+        );
+        assert_eq!(busy["code"], "busy");
+        assert_eq!(mcp.waits.available_permits(), 0);
+        drop(held);
+        assert_eq!(mcp.waits.available_permits(), 8);
+
+        let cancel = async { tokio::task::yield_now().await };
+        let cancelled = structured(
+            mcp.dispatch(
+                "wait",
+                json!({"after":"0","waitMs":30000}),
+                cancel,
+                mcp.eof.clone(),
+            )
+            .await,
+        );
+        assert_eq!(cancelled["code"], "cancelled");
+        assert_eq!(mcp.waits.available_permits(), 8);
+    }
 }

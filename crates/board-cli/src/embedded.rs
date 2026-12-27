@@ -4,22 +4,52 @@ use super::*;
 use board_client::Board;
 use std::{
     collections::BTreeMap,
+    future::Future,
     io,
+    pin::Pin,
     sync::{Arc, Mutex},
 };
 use tokio::sync::{Mutex as AsyncMutex, watch};
 
 /// File providers return NotFound or AlreadyExists using ordinary I/O errors.
-pub type ReadFile = Arc<dyn Fn(&str) -> io::Result<Vec<u8>> + Send + Sync>;
+pub type ReadFile = Arc<
+    dyn for<'a> Fn(&'a str) -> Pin<Box<dyn Future<Output = io::Result<Vec<u8>>> + Send + 'a>>
+        + Send
+        + Sync,
+>;
 /// The last argument is true for an inferred file name (exclusive create).
-pub type WriteFile = Arc<dyn Fn(&str, &[u8], bool) -> io::Result<()> + Send + Sync>;
+pub type WriteFile = Arc<
+    dyn for<'a> Fn(
+            &'a str,
+            &'a [u8],
+            bool,
+        ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'a>>
+        + Send
+        + Sync,
+>;
 
 /// Credentials used to release, renew or settle a task. Treat them as secrets.
 /// A shared implementation must keep board URLs, tasks and profiles distinct.
 pub trait ClaimStore: Send + Sync {
-    fn get(&self, board: &str, task: &str, profile: Option<&str>) -> Option<Value>;
-    fn put(&self, board: &str, task: &str, profile: Option<&str>, claim: &Value) -> Result<()>;
-    fn remove(&self, board: &str, task: &str, profile: Option<&str>);
+    fn get<'a>(
+        &'a self,
+        board: &'a str,
+        task: &'a str,
+        profile: Option<&'a str>,
+    ) -> Pin<Box<dyn Future<Output = Option<Value>> + Send + 'a>>;
+    fn put<'a>(
+        &'a self,
+        board: &'a str,
+        task: &'a str,
+        profile: Option<&'a str>,
+        claim: &'a Value,
+    ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>>;
+    fn remove<'a>(
+        &'a self,
+        board: &'a str,
+        task: &'a str,
+        profile: Option<&'a str>,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
 }
 type Key = (String, String, Option<String>);
 fn key(board: &str, task: &str, profile: Option<&str>) -> Key {
@@ -33,22 +63,44 @@ fn key(board: &str, task: &str, profile: Option<&str>) -> Key {
 #[derive(Default)]
 pub struct MemoryClaims(Mutex<BTreeMap<Key, Value>>);
 impl ClaimStore for MemoryClaims {
-    fn get(&self, board: &str, task: &str, profile: Option<&str>) -> Option<Value> {
-        self.0
-            .lock()
-            .unwrap()
-            .get(&key(board, task, profile))
-            .cloned()
+    fn get<'a>(
+        &'a self,
+        board: &'a str,
+        task: &'a str,
+        profile: Option<&'a str>,
+    ) -> Pin<Box<dyn Future<Output = Option<Value>> + Send + 'a>> {
+        Box::pin(async move {
+            self.0
+                .lock()
+                .unwrap()
+                .get(&key(board, task, profile))
+                .cloned()
+        })
     }
-    fn put(&self, board: &str, task: &str, profile: Option<&str>, claim: &Value) -> Result<()> {
-        self.0
-            .lock()
-            .unwrap()
-            .insert(key(board, task, profile), claim.clone());
-        Ok(())
+    fn put<'a>(
+        &'a self,
+        board: &'a str,
+        task: &'a str,
+        profile: Option<&'a str>,
+        claim: &'a Value,
+    ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> {
+        Box::pin(async move {
+            self.0
+                .lock()
+                .unwrap()
+                .insert(key(board, task, profile), claim.clone());
+            Ok(())
+        })
     }
-    fn remove(&self, board: &str, task: &str, profile: Option<&str>) {
-        self.0.lock().unwrap().remove(&key(board, task, profile));
+    fn remove<'a>(
+        &'a self,
+        board: &'a str,
+        task: &'a str,
+        profile: Option<&'a str>,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(async move {
+            self.0.lock().unwrap().remove(&key(board, task, profile));
+        })
     }
 }
 /// Arguments beyond the command words for one embedded call.
@@ -118,13 +170,13 @@ fn unavailable(message: impl Into<String>) -> Fault {
     Fault::new("not_available", message, 2)
 }
 impl Invocation {
-    pub fn file(&self, path: &str, verb: &str) -> Result<Vec<u8>> {
+    pub async fn file(&self, path: &str, verb: &str) -> Result<Vec<u8>> {
         let read = self.options.read_file.as_ref().ok_or_else(|| {
             unavailable(
                 "--attach and --file can't read files here: pass read_file in vb()'s options.",
             )
         })?;
-        read(path).map_err(|e| {
+        read(path).await.map_err(|e| {
             if e.kind() == io::ErrorKind::NotFound {
                 Fault::new(
                     "file_not_found",
@@ -137,24 +189,24 @@ impl Invocation {
             }
         })
     }
-    pub fn text(&self, path: &str) -> Result<String> {
+    pub async fn text(&self, path: &str) -> Result<String> {
         let mut value = if path == "-" {
             self.options.stdin.clone().ok_or_else(|| {
                 unavailable("- can't read stdin here: pass stdin in vb()'s options.")
             })?
         } else {
-            String::from_utf8_lossy(&self.file(path, "read")?).into_owned()
+            String::from_utf8_lossy(&self.file(path, "read").await?).into_owned()
         };
         if value.ends_with('\n') {
             value.pop();
         }
         Ok(value)
     }
-    pub fn save(&self, path: &str, bytes: &[u8], exclusive: bool) -> Result<()> {
+    pub async fn save(&self, path: &str, bytes: &[u8], exclusive: bool) -> Result<()> {
         let write = self.options.write_file.as_ref().ok_or_else(|| {
             unavailable("download can't save files here: pass write_file in vb()'s options.")
         })?;
-        write(path, bytes, exclusive)?;
+        write(path, bytes, exclusive).await?;
         Ok(())
     }
 }

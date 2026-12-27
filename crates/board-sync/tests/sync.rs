@@ -17,8 +17,8 @@ fn write(s: &mut State, path: &str, body: Value) -> Value {
 fn get(s: &mut State, path: &str) -> Value {
     handle(s, &Request::new("GET", path)).unwrap()
 }
-#[test]
-fn remote_posts_use_scoped_profiles_and_retries_keep_the_first_id() {
+#[tokio::test]
+async fn remote_posts_use_scoped_profiles_and_retries_keep_the_first_id() {
     let mut s = State::default();
     let mut first = remote(&mut s);
     first["text"] = json!("ping @[work:user:B]");
@@ -65,8 +65,8 @@ fn remote_posts_use_scoped_profiles_and_retries_keep_the_first_id() {
         id
     );
 }
-#[test]
-fn import_retries_match_by_place_and_author_after_thread_resolution() {
+#[tokio::test]
+async fn import_retries_match_by_place_and_author_after_thread_resolution() {
     let mut s = State::default();
     let mut post = remote(&mut s);
     let root = write(&mut s, "/sync/imports", post.clone());
@@ -95,8 +95,8 @@ fn import_retries_match_by_place_and_author_after_thread_resolution() {
         assert_eq!(error.code, "duplicate_id");
     }
 }
-#[test]
-fn receipts_carry_files_and_do_not_leak_between_sync_principals() {
+#[tokio::test]
+async fn receipts_carry_files_and_do_not_leak_between_sync_principals() {
     let mut s = State::default();
     let first = remote(&mut s);
     let post = write(&mut s, "/sync/imports", first);
@@ -140,8 +140,8 @@ fn receipts_carry_files_and_do_not_leak_between_sync_principals() {
         "2"
     );
 }
-#[test]
-fn grouped_review_records_resolve_the_pr_and_both_comment_urls() {
+#[tokio::test]
+async fn grouped_review_records_resolve_the_pr_and_both_comment_urls() {
     let mut s = State::default();
     let mut first = remote(&mut s);
     s.extra.sync["registrations"][Request::default().principal()][0]["platform"] = json!("github");
@@ -169,8 +169,8 @@ fn grouped_review_records_resolve_the_pr_and_both_comment_urls() {
         reply["message"]
     );
 }
-#[test]
-fn inbox_lease_excludes_the_rest_of_a_thread_until_ack() {
+#[tokio::test]
+async fn inbox_lease_excludes_the_rest_of_a_thread_until_ack() {
     let mut s = State::default();
     let item = |n: &str, t: &str| json!({"id":n,"event":{"kind":"deleted","channel":"work:C","thread":t,"subthread":null,"message":n},"raw":{"x":n}});
     let payload =
@@ -221,8 +221,8 @@ fn post(s: &mut State, body: Value) -> Value {
     observe(s, &r, before).unwrap();
     value
 }
-#[test]
-fn ordered_deliveries_keep_secrets_out_of_queue_and_retry_before_replies() {
+#[tokio::test]
+async fn ordered_deliveries_keep_secrets_out_of_queue_and_retry_before_replies() {
     let mut s = State::default();
     s.extra.providers = json!({"work":{"platform":"slack","channels":{"C":"team"},"token":"do-not-persist-in-job"}});
     let registration = json!([{"key":"work","platform":"slack"}]);
@@ -282,8 +282,8 @@ fn ordered_deliveries_keep_secrets_out_of_queue_and_retry_before_replies() {
     .unwrap();
     assert!(lease(&mut s).is_none());
 }
-#[test]
-fn profile_updates_keep_earlier_event_snapshots_and_link_previews() {
+#[tokio::test]
+async fn profile_updates_keep_earlier_event_snapshots_and_link_previews() {
     let mut s = State::default();
     let mut source = remote(&mut s);
     let avatar = "https://example.invalid/ada.png";
@@ -334,8 +334,8 @@ fn profile_updates_keep_earlier_event_snapshots_and_link_previews() {
     assert_eq!(snapshot.from.as_deref(), Some("work"));
 }
 
-#[test]
-fn failed_delivery_remains_visible_until_success_and_survives_reload() {
+#[tokio::test]
+async fn failed_delivery_remains_visible_until_success_and_survives_reload() {
     let mut s = State::default();
     let source = remote(&mut s);
     let root = write(&mut s, "/sync/imports", source);
@@ -384,8 +384,8 @@ fn failed_delivery_remains_visible_until_success_and_survives_reload() {
     );
 }
 
-#[test]
-fn observing_a_batch_backfills_each_message_once_for_each_route() {
+#[tokio::test]
+async fn observing_a_batch_backfills_each_message_once_for_each_route() {
     let mut s = State::default();
     s.extra.providers =
         json!({"chat":{"platform":"slack","channels":{"C1":"team", "C2":{"channel":"team"}}}});

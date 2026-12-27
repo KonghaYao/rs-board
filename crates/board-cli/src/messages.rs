@@ -19,7 +19,7 @@ pub fn pairs<'a>(values: impl IntoIterator<Item = &'a str>, kind: &str) -> Resul
     }
     Ok(labels)
 }
-fn content(a: &Args) -> Result<String> {
+async fn content(a: &Args) -> Result<String> {
     if let Some(schema) = a.get("schema") {
         ensure!(
             regex::Regex::new("^[a-z][a-z0-9._-]{0,79}@[1-9][0-9]{0,4}$")?.is_match(schema),
@@ -30,8 +30,8 @@ fn content(a: &Args) -> Result<String> {
         (Some(_), Some(_)) => bail!(
             "Can't use --file with text: a message has no title, so its whole text comes from one or the other."
         ),
-        (Some(p), None) => read_input(a, p)?,
-        (None, Some("-")) => read_input(a, "-")?,
+        (Some(p), None) => read_input(a, p).await?,
+        (None, Some("-")) => read_input(a, "-").await?,
         (None, Some(s)) => s.to_owned(),
         (None, None) if a.has("attach") && !a.has("schema") && a.cmd != "tasks" => String::new(),
         (None, None) if a.cmd == "tasks" => bail!(
@@ -73,7 +73,7 @@ pub async fn new_message(a: &Args, api: &Api) -> Result<Value> {
         );
         body["after"] = json!(id(after))
     }
-    body["text"] = json!(content(a)?);
+    body["text"] = json!(content(a).await?);
     if a.has("label") {
         body["labels"] = pairs(a.all("label"), "post")?
     }
@@ -401,7 +401,7 @@ async fn update(a: &Args, api: &Api) -> Result<()> {
     }
     let (path, outcome) = match a.cmd.as_str() {
         "edit" => {
-            body["text"] = json!(content(a)?);
+            body["text"] = json!(content(a).await?);
             ("edit", "edited")
         }
         "delete" => ("delete", "deleted"),

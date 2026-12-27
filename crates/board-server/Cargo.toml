@@ -24,7 +24,7 @@ sha2.workspace = true
 regex.workspace = true
 hex.workspace = true
 url.workspace = true
-tokio = { workspace = true, features = ["rt", "macros", "sync", "time", "net", "signal"] }
+tokio = { workspace = true, features = ["rt", "macros", "sync", "time", "net", "signal", "fs", "io-util"] }
 axum.workspace = true
 anyhow.workspace = true
 percent-encoding.workspace = true
@@ -33,6 +33,7 @@ futures-util.workspace = true
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread"] }
 tempfile.workspace = true
+sqlx.workspace = true
 
 [features]
 default = ["inspector", "postgres"]

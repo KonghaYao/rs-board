@@ -12,6 +12,8 @@ struct TestApp {
     embedded: Client,
     http: Client,
     service: JoinHandle<()>,
+    url: String,
+    token: String,
 }
 impl Drop for TestApp {
     fn drop(&mut self) {
@@ -27,9 +29,106 @@ async fn start() -> anyhow::Result<TestApp> {
     let service = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     Ok(TestApp {
         embedded: Client::local_as(board, "local:user:ada", None),
-        http: Client::new(&url, Some(token))?,
+        http: Client::new(&url, Some(token.clone()))?,
         service,
+        url,
+        token,
     })
+}
+
+struct EnvGuard(Vec<(String, Option<std::ffi::OsString>)>);
+impl EnvGuard {
+    fn set(values: &[(&str, Option<&str>)]) -> Self {
+        let mut previous = Vec::with_capacity(values.len());
+        for (key, value) in values {
+            previous.push(((*key).to_owned(), std::env::var_os(key)));
+            // SAFETY: this is the only test in the binary that mutates these
+            // variables, and no other test reads BOARD_* or XDG_CONFIG_HOME.
+            unsafe {
+                match value {
+                    Some(value) => std::env::set_var(key, value),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
+        Self(previous)
+    }
+}
+impl Drop for EnvGuard {
+    fn drop(&mut self) {
+        for (key, value) in self.0.drain(..) {
+            // SAFETY: restores the values saved by `EnvGuard::set`.
+            unsafe {
+                match value {
+                    Some(value) => std::env::set_var(&key, value),
+                    None => std::env::remove_var(&key),
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn env_credentials_construct_a_client_asynchronously() -> anyhow::Result<()> {
+    let app = start().await?;
+    let config = tempfile::tempdir()?;
+    let _env = EnvGuard::set(&[
+        ("BOARD_URL", Some(app.url.as_str())),
+        ("BOARD_TOKEN", Some(app.token.as_str())),
+        ("BOARD_PROFILE", Some("Builder")),
+        ("XDG_CONFIG_HOME", Some(config.path().to_str().unwrap())),
+    ]);
+    let client = Client::from_env().await?;
+    assert!(client.http().is_some());
+    let post = client.post("work", "from env").await?;
+    assert_eq!(post.by.profile.as_deref(), Some("builder"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn local_sqlite_uploads_and_cancelled_subscription_leave_consistent_state()
+-> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let client = Client::sqlite(dir.path()).await?;
+    let bytes = vec![9, 0, 255, 3];
+    let file = client
+        .upload("local.bin", "application/octet-stream", bytes.clone())
+        .await?;
+    let post = client
+        .post_with(Post::new("work", "stored").attachment(&file))
+        .await?;
+    assert_eq!(client.download(&file.id).await?, bytes);
+
+    let mut feed = Box::pin(client.subscribe("0"));
+    let first = timeout(Duration::from_secs(5), feed.next())
+        .await?
+        .unwrap()?;
+    assert_eq!(
+        first.message.as_ref().map(|message| message.id.as_str()),
+        Some(post.id.as_str())
+    );
+
+    // Cancelling a pending local long poll must release the board and commit nothing.
+    let pending = timeout(Duration::from_millis(100), feed.next()).await;
+    assert!(pending.is_err());
+    let reply = client.reply(&post.id, "after cancel").await?;
+    let next = timeout(Duration::from_secs(5), feed.next())
+        .await?
+        .unwrap()?;
+    assert_eq!(
+        next.message.as_ref().map(|message| message.id.as_str()),
+        Some(reply.id.as_str())
+    );
+    let thread = client.thread(&post.id).await?;
+    assert_eq!(thread.replies.len(), 1);
+    assert_eq!(thread.message.attachments, vec![file.clone()]);
+    drop(feed);
+
+    // Reopen proves both the attachment and state reached disk.
+    let reopened = Client::sqlite(dir.path()).await?;
+    assert_eq!(reopened.download(&file.id).await?, bytes);
+    assert_eq!(reopened.thread(&post.id).await?.replies.len(), 1);
+    Ok(())
 }
 
 #[tokio::test]

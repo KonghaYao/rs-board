@@ -2,7 +2,7 @@
 //! immutable metadata is committed with an imported message.
 use super::*;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use std::io::Read;
+use std::collections::BTreeMap;
 
 const IMPORT_BYTES_MAX: u64 = 25 * 1024 * 1024;
 pub(crate) fn size(n: u64) -> String {
@@ -27,7 +27,7 @@ fn imported_name(filename: &str) -> String {
         name.chars().take(255).collect()
     }
 }
-fn download(api: &Api, file: &Value) -> Result<Vec<u8>> {
+async fn download(api: &Api<'_>, file: &Value) -> Result<Vec<u8>> {
     if file["size"].as_u64().is_some_and(|n| n > IMPORT_BYTES_MAX) {
         return Err(bad("over 25 MB"));
     }
@@ -39,49 +39,59 @@ fn download(api: &Api, file: &Value) -> Result<Vec<u8>> {
             api.client.get(url).bearer_auth(token)
         }
         "plain" => {
-            let url = plain::file(api, file);
+            let url = plain::file(api, file).await;
             api.client
                 .get(url["url"].as_str().ok_or_else(|| bad("no download URL"))?)
         }
         _ => return Err(bad("provider has no download API")),
     };
-    let response = request
+    let mut response = request
         .send()
+        .await
         .and_then(|r| r.error_for_status())
         .map_err(network)?;
     let mut data = Vec::new();
-    response
-        .take(IMPORT_BYTES_MAX + 1)
-        .read_to_end(&mut data)
-        .map_err(|e| err("platform_error", e.to_string()))?;
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|e| err("platform_error", e.to_string()))?
+    {
+        if data.len() as u64 + chunk.len() as u64 > IMPORT_BYTES_MAX {
+            return Err(bad("over 25 MB"));
+        }
+        data.extend_from_slice(&chunk);
+    }
     if data.is_empty() {
         return Err(bad("empty file"));
     }
-    if data.len() as u64 > IMPORT_BYTES_MAX {
-        return Err(bad("over 25 MB"));
-    }
     Ok(data)
 }
-pub(crate) fn prepare_files(
+pub(crate) struct PreparedFiles {
+    pub attachments: Vec<Attachment>,
+    pub writes: Vec<(String, Vec<u8>)>,
+}
+pub(crate) async fn prepare_files(
     platform: &str,
     options: &Value,
     event: &mut Value,
-    put: &mut impl FnMut(&str, &[u8]) -> Result<()>,
-) -> Result<Vec<Attachment>> {
+) -> Result<PreparedFiles> {
+    let mut prepared = PreparedFiles {
+        attachments: Vec::new(),
+        writes: Vec::new(),
+    };
     if event["kind"] != "message" || rows(&event["files"]).is_empty() {
-        return Ok(vec![]);
+        return Ok(prepared);
     }
     let api = Api::new(platform, options)?;
-    let mut attachments = Vec::new();
     let mut notes = Vec::new();
     for file in rows(&event["files"]) {
         let name = imported_name(first(file, &["name", "fileName", "title"]).unwrap_or("file"));
         let meta = first(file, &["mimetype", "mimeType", "fileMimeType"])
             .unwrap_or("application/octet-stream");
-        let got = if attachments.len() >= 10 {
+        let got = if prepared.attachments.len() >= 10 {
             Err(bad("at most 10 files"))
         } else {
-            download(&api, file)
+            download(&api, file).await
         };
         match got {
             Ok(data) => {
@@ -91,12 +101,12 @@ pub(crate) fn prepare_files(
                         break id;
                     }
                 };
-                put(&id, &data)?;
-                attachments.push(Attachment {
+                prepared.writes.push((id.clone(), data));
+                prepared.attachments.push(Attachment {
                     id,
                     media_type: meta.to_owned(),
                     name,
-                    size: data.len() as u64,
+                    size: prepared.writes.last().map_or(0, |(_, d)| d.len() as u64),
                     ..Default::default()
                 })
             }
@@ -117,10 +127,11 @@ pub(crate) fn prepare_files(
             format!("{text}\n\n{}", notes.join("\n"))
         });
     }
-    if !attachments.is_empty() {
-        event["attachments"] = Value::Array(attachments.iter().map(|f| json!(f.id)).collect())
+    if !prepared.attachments.is_empty() {
+        event["attachments"] =
+            Value::Array(prepared.attachments.iter().map(|f| json!(f.id)).collect())
     }
-    Ok(attachments)
+    Ok(prepared)
 }
 fn slack_filename(file: &Value) -> String {
     let name = string(&file["name"]);
@@ -175,7 +186,7 @@ fn slack_filename(file: &Value) -> String {
         name.into()
     }
 }
-pub(crate) fn upload(job: &Value, mut get: impl FnMut(&str) -> Result<Vec<u8>>) -> Result<Value> {
+pub(crate) async fn upload(job: &Value, files: &BTreeMap<String, Vec<u8>>) -> Result<Value> {
     let api = Api::new(required(job, "platform")?, &job["options"])?;
     let mut location = required(job, "place")?.split(':').skip(1);
     let channel = location.next().ok_or_else(|| bad("missing channel"))?;
@@ -183,20 +194,26 @@ pub(crate) fn upload(job: &Value, mut get: impl FnMut(&str) -> Result<Vec<u8>>) 
     let mut uploaded = Vec::new();
     let mut ids = Vec::new();
     for file in rows(&job["message"]["attachments"]) {
-        let data = get(required(file, "id")?)?;
         let name = slack_filename(file);
-        let target = api.request(
-            Method::GET,
-            "/files.getUploadURLExternal",
-            &json!({"filename":name,"length":data.len()}),
-        )?;
+        let file_id = required(file, "id")?;
+        let data = files
+            .get(file_id)
+            .ok_or_else(|| bad(format!("missing attachment {file_id}")))?;
+        let target = api
+            .request(
+                Method::GET,
+                "/files.getUploadURLExternal",
+                &json!({"filename":name,"length":data.len()}),
+            )
+            .await?;
         let url = required(&target, "upload_url")?;
         let id = required(&target, "file_id")?;
         api.client
             .post(url)
             .header("content-type", "application/octet-stream")
-            .body(data)
+            .body(data.clone())
             .send()
+            .await
             .and_then(|r| r.error_for_status())
             .map_err(network)?;
         uploaded.push(json!({"id":id,"title":file["name"]}));
@@ -206,6 +223,7 @@ pub(crate) fn upload(job: &Value, mut get: impl FnMut(&str) -> Result<Vec<u8>>) 
         Method::POST,
         "/files.completeUploadExternal",
         &json!({"files":uploaded,"channel_id":channel,"thread_ts":ts}),
-    )?;
+    )
+    .await?;
     Ok(json!(ids))
 }

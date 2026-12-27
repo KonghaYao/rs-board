@@ -12,7 +12,12 @@ pub use chunks::ChunkError;
 use reqwest::{Method, Response};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{env, path::PathBuf, time::Duration};
+use std::{
+    env,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+use tokio::fs as disk;
 
 pub fn config_dir() -> Result<PathBuf> {
     let home = env::var_os("XDG_CONFIG_HOME")
@@ -26,24 +31,21 @@ pub fn config_dir() -> Result<PathBuf> {
         .context("Cannot find the board config directory")?;
     Ok(home.join("board"))
 }
-/// Look up a bearer issued by the local server or already cached for this exact URL.
-/// This is offline. No external login or token exchange is performed.
-pub fn local_token(url: &str) -> Option<String> {
-    serve_token(url).or_else(|| cached_token(url))
+fn token_digest(url: &str) -> String {
+    hex::encode(Sha256::digest(url.as_bytes()))[..32].to_owned()
 }
-pub fn cached_token(url: &str) -> Option<String> {
+async fn cached_token_from(dir: &Path, url: &str) -> Option<String> {
     let url = url.trim_end_matches('/');
-    let file = config_dir().ok()?.join("tokens").join(format!(
-        "{}.json",
-        &hex::encode(Sha256::digest(url.as_bytes()))[..32]
-    ));
-    let saved: Value = serde_json::from_slice(&std::fs::read(file).ok()?).ok()?;
+    let file = dir
+        .join("tokens")
+        .join(format!("{}.json", token_digest(url)));
+    let saved: Value = serde_json::from_slice(&disk::read(file).await.ok()?).ok()?;
     if saved["expiresAt"].as_i64()? <= board_core::millis() + 300_000 {
         return None;
     }
     Some(saved["token"].as_str()?.to_owned())
 }
-pub fn serve_token(url: &str) -> Option<String> {
+async fn serve_token_from(dir: &Path, url: &str) -> Option<String> {
     let url = url.trim_end_matches('/');
     if !matches!(
         url::Url::parse(url).ok()?.host_str(),
@@ -51,15 +53,36 @@ pub fn serve_token(url: &str) -> Option<String> {
     ) {
         return None;
     }
-    let file = config_dir().ok()?.join("local").join(format!(
-        "{}.json",
-        &hex::encode(Sha256::digest(url.as_bytes()))[..32]
-    ));
-    let saved: Value = serde_json::from_slice(&std::fs::read(file).ok()?).ok()?;
+    let file = dir
+        .join("local")
+        .join(format!("{}.json", token_digest(url)));
+    let saved: Value = serde_json::from_slice(&disk::read(file).await.ok()?).ok()?;
     if saved["url"] != url {
         return None;
     }
     Some(saved["token"].as_str()?.to_owned())
+}
+async fn local_token_from(dir: &Path, url: &str) -> Option<String> {
+    match serve_token_from(dir, url).await {
+        Some(token) => Some(token),
+        None => cached_token_from(dir, url).await,
+    }
+}
+/// Look up a bearer issued by the local server or already cached for this exact URL.
+/// This is offline. No external login or token exchange is performed.
+///
+/// Performs asynchronous file reads under the board config directory; missing,
+/// unreadable or malformed files yield `None`.
+pub async fn local_token(url: &str) -> Option<String> {
+    local_token_from(&config_dir().ok()?, url).await
+}
+/// Look up a cached bearer for this exact URL, ignoring tokens within 300 seconds of expiry.
+pub async fn cached_token(url: &str) -> Option<String> {
+    cached_token_from(&config_dir().ok()?, url).await
+}
+/// Look up the bearer written by a local `vb serve`, limited to loopback URLs.
+pub async fn serve_token(url: &str) -> Option<String> {
+    serve_token_from(&config_dir().ok()?, url).await
 }
 #[derive(Clone)]
 pub struct Board {
@@ -92,10 +115,18 @@ fn written(mut response: Value, key: &str) -> Value {
     result
 }
 impl Board {
-    pub fn from_env() -> Result<Self> {
+    /// Build a handle from `BOARD_URL`, `BOARD_PROFILE` and `BOARD_TOKEN`.
+    ///
+    /// `BOARD_TOKEN` takes precedence. Without it, a local `vb serve` token
+    /// (loopback URLs only) or a cached token with at least 300 seconds left
+    /// is read asynchronously from the board config directory.
+    pub async fn from_env() -> Result<Self> {
         let url =
             env::var("BOARD_URL").unwrap_or_else(|_| "http://127.0.0.1:4100/api/board".into());
-        let token = env::var("BOARD_TOKEN").ok().or_else(|| local_token(&url));
+        let token = match env::var("BOARD_TOKEN") {
+            Ok(token) => Some(token),
+            Err(_) => local_token(&url).await,
+        };
         let mut handle = Self::new(&url, token)?;
         handle.profile = env::var("BOARD_PROFILE").ok();
         Ok(handle)
@@ -266,5 +297,215 @@ mod requests {
             assert_eq!(request.url().path(), expected);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tokens {
+    use super::*;
+    use std::time::Duration;
+
+    async fn write_json(path: &Path, value: &Value) {
+        if let Some(parent) = path.parent() {
+            disk::create_dir_all(parent).await.unwrap();
+        }
+        disk::write(path, serde_json::to_vec(value).unwrap())
+            .await
+            .unwrap();
+    }
+
+    fn cached_path(dir: &Path, url: &str) -> PathBuf {
+        dir.join("tokens")
+            .join(format!("{}.json", token_digest(url.trim_end_matches('/'))))
+    }
+
+    fn served_path(dir: &Path, url: &str) -> PathBuf {
+        dir.join("local")
+            .join(format!("{}.json", token_digest(url.trim_end_matches('/'))))
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn cached_tokens_validate_expiry_and_shape() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = "http://127.0.0.1:4100/api/board/";
+        let path = cached_path(dir.path(), url);
+        assert_eq!(cached_token_from(dir.path(), url).await, None);
+
+        let now = board_core::millis();
+        write_json(&path, &json!({"token":"live","expiresAt": now + 900_000})).await;
+        let token =
+            tokio::time::timeout(Duration::from_secs(1), cached_token_from(dir.path(), url))
+                .await
+                .unwrap();
+        assert_eq!(token.as_deref(), Some("live"));
+
+        // The 300 second safety margin rejects tokens that are about to expire.
+        write_json(
+            &path,
+            &json!({"token":"expiring","expiresAt": now + 299_000}),
+        )
+        .await;
+        assert_eq!(cached_token_from(dir.path(), url).await, None);
+        write_json(&path, &json!({"token":"expired","expiresAt": now - 1})).await;
+        assert_eq!(cached_token_from(dir.path(), url).await, None);
+
+        for value in [
+            json!({"expiresAt": now + 900_000}),
+            json!({"token": 7, "expiresAt": now + 900_000}),
+            json!({"token": "missing expiry"}),
+        ] {
+            write_json(&path, &value).await;
+            assert_eq!(cached_token_from(dir.path(), url).await, None);
+        }
+
+        // Malformed JSON is treated the same as a missing file.
+        disk::write(&path, b"{not json").await.unwrap();
+        assert_eq!(cached_token_from(dir.path(), url).await, None);
+        disk::remove_file(&path).await.unwrap();
+        assert_eq!(cached_token_from(dir.path(), url).await, None);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn serve_tokens_only_match_loopback_and_their_url() {
+        let dir = tempfile::tempdir().unwrap();
+        for url in [
+            "http://127.0.0.1:4100/api/board",
+            "http://localhost:4100/api/board/",
+            "http://[::1]:4100/api/board",
+        ] {
+            let trimmed = url.trim_end_matches('/');
+            let path = served_path(dir.path(), url);
+            write_json(&path, &json!({"url": trimmed, "token": "local"})).await;
+            let token =
+                tokio::time::timeout(Duration::from_secs(1), serve_token_from(dir.path(), url))
+                    .await
+                    .unwrap();
+            assert_eq!(token.as_deref(), Some("local"), "{url}");
+            disk::remove_file(&path).await.unwrap();
+        }
+        let remote = "https://board.example/api/board";
+        let path = served_path(dir.path(), remote);
+        write_json(&path, &json!({"url": remote, "token": "remote"})).await;
+        assert_eq!(serve_token_from(dir.path(), remote).await, None);
+
+        let local = "http://127.0.0.1:4100/api/board";
+        let path = served_path(dir.path(), local);
+        write_json(
+            &path,
+            &json!({"url": "http://127.0.0.1:4100/other", "token": "wrong"}),
+        )
+        .await;
+        assert_eq!(serve_token_from(dir.path(), local).await, None);
+        disk::write(&path, b"broken").await.unwrap();
+        assert_eq!(serve_token_from(dir.path(), local).await, None);
+        disk::remove_file(&path).await.unwrap();
+        assert_eq!(serve_token_from(dir.path(), local).await, None);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn local_token_prefers_served_credentials_then_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = "http://127.0.0.1:4100/api/board";
+        let now = board_core::millis();
+        write_json(
+            &cached_path(dir.path(), url),
+            &json!({"token":"cached","expiresAt": now + 900_000}),
+        )
+        .await;
+        assert_eq!(
+            local_token_from(dir.path(), url).await.as_deref(),
+            Some("cached")
+        );
+        write_json(
+            &served_path(dir.path(), url),
+            &json!({"url": url, "token": "served"}),
+        )
+        .await;
+        assert_eq!(
+            local_token_from(dir.path(), url).await.as_deref(),
+            Some("served")
+        );
+
+        // Non-loopback URLs never use the local server token.
+        let remote = "https://board.example/api/board";
+        write_json(
+            &cached_path(dir.path(), remote),
+            &json!({"token":"remote-cached","expiresAt": now + 900_000}),
+        )
+        .await;
+        write_json(
+            &served_path(dir.path(), remote),
+            &json!({"url": remote, "token": "remote-served"}),
+        )
+        .await;
+        assert_eq!(
+            local_token_from(dir.path(), remote).await.as_deref(),
+            Some("remote-cached")
+        );
+    }
+
+    struct EnvGuard(Vec<(String, Option<std::ffi::OsString>)>);
+
+    impl EnvGuard {
+        fn set(values: &[(&str, Option<&str>)]) -> Self {
+            let mut saved = Vec::new();
+            for (key, value) in values {
+                saved.push(((*key).to_owned(), env::var_os(key)));
+                match value {
+                    Some(value) => unsafe { env::set_var(key, value) },
+                    None => unsafe { env::remove_var(key) },
+                }
+            }
+            Self(saved)
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            for (key, value) in self.0.drain(..) {
+                match value {
+                    Some(value) => unsafe { env::set_var(&key, value) },
+                    None => unsafe { env::remove_var(&key) },
+                }
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn public_token_lookup_and_from_env_use_async_config_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("board");
+        let url = "http://127.0.0.1:4100/api/board";
+        let now = board_core::millis();
+        write_json(
+            &served_path(&config, url),
+            &json!({"url": url, "token": "served"}),
+        )
+        .await;
+        write_json(
+            &cached_path(&config, url),
+            &json!({"token": "cached", "expiresAt": now + 900_000}),
+        )
+        .await;
+        let _guard = EnvGuard::set(&[
+            ("BOARD_URL", Some(url)),
+            ("XDG_CONFIG_HOME", Some(dir.path().to_str().unwrap())),
+            ("BOARD_TOKEN", None),
+        ]);
+        assert_eq!(serve_token(url).await.as_deref(), Some("served"));
+        assert_eq!(local_token(url).await.as_deref(), Some("served"));
+        assert_eq!(cached_token(url).await.as_deref(), Some("cached"));
+        let board = Board::from_env().await.unwrap();
+        assert_eq!(board.base, url);
+        assert_eq!(board.token.as_deref(), Some("served"));
+
+        disk::remove_file(served_path(&config, url)).await.unwrap();
+        assert_eq!(local_token(url).await.as_deref(), Some("cached"));
+
+        // An explicit environment token wins without touching credential files.
+        disk::remove_dir_all(&config).await.unwrap();
+        let _explicit = EnvGuard::set(&[("BOARD_TOKEN", Some("explicit"))]);
+        let board = Board::from_env().await.unwrap();
+        assert_eq!(board.token.as_deref(), Some("explicit"));
     }
 }

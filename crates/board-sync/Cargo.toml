@@ -19,8 +19,9 @@ regex.workspace = true
 hex.workspace = true
 ring.workspace = true
 subtle.workspace = true
-reqwest = { workspace = true, features = ["blocking"] }
+reqwest = { workspace = true, features = ["stream"] }
 url.workspace = true
 
 [dev-dependencies]
 hmac = "0.12"
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "io-util", "time"] }

@@ -11,11 +11,12 @@ serde_json.workspace = true
 sha2.workspace = true
 hex.workspace = true
 url.workspace = true
-tokio = { workspace = true, features = ["time"] }
+tokio = { workspace = true, features = ["time", "fs"] }
 reqwest = { workspace = true, features = ["stream"] }
 anyhow.workspace = true
 percent-encoding.workspace = true
 futures-util.workspace = true
 
 [dev-dependencies]
+tempfile.workspace = true
 tokio = { workspace = true, features = ["rt", "macros"] }

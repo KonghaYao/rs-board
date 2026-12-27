@@ -137,8 +137,9 @@ async fn write_attachment(
     meta: Attachment,
     data: Bytes,
 ) -> Result<Attachment> {
-    spawn_blocking(move || {
-        let ok = board.store.apply_commands(|s| {
+    let ok = board
+        .store
+        .apply_commands(|s| {
             Ok(board_access::summary(s, &r)
                 .as_object()
                 .into_iter()
@@ -149,29 +150,26 @@ async fn write_attachment(
                         .flatten()
                         .any(|a| a == "post" || a == "sync")
                 }))
-        })?;
-        if !ok {
-            return Err(Error::new(403, "forbidden", "cannot upload here"));
-        }
-        board.store.put(&meta.id, &data)?;
-        board.store.apply_commands(|s| {
+        })
+        .await?;
+    if !ok {
+        return Err(Error::new(403, "forbidden", "cannot upload here"));
+    }
+    board.store.put(&meta.id, &data).await?;
+    board
+        .store
+        .apply_commands(|s| {
             s.extra.uploaded_by[&meta.id] = json!(r.principal());
             s.attachments.insert(meta.id.clone(), meta.clone());
             Ok(meta)
         })
-    })
-    .await
-    .map_err(internal)?
+        .await
 }
 
 async fn read_attachment(board: Board, r: Request) -> Result<(Vec<u8>, Attachment)> {
-    spawn_blocking(move || {
-        let meta = board.transaction(&r, |s| metadata(s, &r).cloned())?;
-        let bytes = board.store.get(&meta.id)?;
-        Ok((bytes, meta))
-    })
-    .await
-    .map_err(internal)?
+    let meta = board.transaction(&r, |s| metadata(s, &r).cloned()).await?;
+    let bytes = board.store.get(&meta.id).await?;
+    Ok((bytes, meta))
 }
 
 pub async fn download(board: Board, r: Request) -> Result<Response> {

@@ -8,7 +8,9 @@ use ring::{
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{fs, io::Write, path::PathBuf, sync::LazyLock};
+use std::{path::PathBuf, sync::LazyLock};
+use tokio::fs as disk;
+use tokio::io::AsyncWriteExt;
 
 pub struct Identity {
     pub handle: String,
@@ -46,29 +48,33 @@ impl Identity {
             audience: audience.to_string(),
         }
     }
-    pub fn save(&self) -> anyhow::Result<LocalToken> {
+    pub async fn save(&self) -> anyhow::Result<LocalToken> {
         let dir = board_client::config_dir()?.join("local");
-        fs::create_dir_all(&dir)?;
+        disk::create_dir_all(&dir).await?;
         let path = dir.join(format!(
             "{}.json",
             &hex::encode(Sha256::digest(self.audience.as_bytes()))[..32]
         ));
-        let mut options = fs::OpenOptions::new();
-        options.create(true).truncate(true).write(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
         let tmp = dir.join(format!(".{}.tmp", uuid::Uuid::new_v4()));
-        let mut file = options.open(&tmp)?;
-        write!(
-            file,
-            "{}",
-            json!({"url":self.audience,"token":self.token,"handle":self.handle})
-        )?;
-        drop(file);
-        fs::rename(tmp, &path)?;
+        let content = json!({"url":self.audience,"token":self.token,"handle":self.handle});
+        let body = content.to_string();
+        let saved = async {
+            let mut options = disk::OpenOptions::new();
+            options.create_new(true).write(true);
+            #[cfg(unix)]
+            options.mode(0o600);
+            let mut file = options.open(&tmp).await?;
+            file.write_all(body.as_bytes()).await?;
+            file.flush().await?;
+            drop(file);
+            disk::rename(&tmp, &path).await?;
+            anyhow::Ok(())
+        }
+        .await;
+        if let Err(err) = saved {
+            let _ = disk::remove_file(&tmp).await;
+            return Err(err);
+        }
         Ok(LocalToken(path))
     }
     pub fn authenticate(&self, r: Request, tailnet: bool, audience: &str) -> Result<Request> {
@@ -126,9 +132,15 @@ impl Identity {
     }
 }
 pub struct LocalToken(PathBuf);
-impl Drop for LocalToken {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+impl LocalToken {
+    /// Remove the cached credential file. Dropping the token leaves the file
+    /// behind; shutdown and failure paths must await this explicitly.
+    pub async fn remove(self) -> anyhow::Result<()> {
+        match disk::remove_file(&self.0).await {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err.into()),
+        }
     }
 }
 /// Resolve a profile header to its canonical board identity.
@@ -212,5 +224,21 @@ mod tests {
         );
         assert_eq!(signature.len(), 64);
         assert_eq!(parts.next(), None);
+    }
+
+    #[tokio::test]
+    async fn serve_finish_stops_worker_and_removes_token_regardless_of_result() {
+        let dir = tempfile::tempdir().unwrap();
+        for result in [Err(std::io::Error::other("serve failed")), Ok(())] {
+            let path = dir.path().join("local-token.json");
+            disk::write(&path, b"token").await.unwrap();
+            let board = crate::Board::memory();
+            let worker = board.start_background();
+            let outcome = crate::finish_serve(result, worker, LocalToken(path.clone())).await;
+            if outcome.is_err() {
+                assert!(outcome.unwrap_err().to_string().contains("serve failed"));
+            }
+            assert!(!path.exists());
+        }
     }
 }

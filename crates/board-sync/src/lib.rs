@@ -12,7 +12,7 @@ mod outbound;
 pub mod providers;
 mod reads;
 mod receipts;
-pub use reads::{ProviderRead, prepare_read};
+pub use reads::{ProviderRead, Resolution, apply_follow_up, prepare_read};
 mod webhooks;
 pub use webhooks::{Webhook, jira_events};
 
@@ -194,7 +194,7 @@ fn linked(s: &mut State, r: &Request) -> Result<Value> {
 
 pub fn handle(s: &mut State, r: &Request) -> Result<Value> {
     if let Some(read) = prepare_read(s, r)? {
-        return read.execute(r, |resolved| handle(s, resolved));
+        return read.execute_local();
     }
     let path: Vec<_> = r.path.trim_matches('/').split('/').collect();
     let method = r.method.as_str();

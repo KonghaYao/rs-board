@@ -114,9 +114,9 @@ async fn main() -> Result<()> {
 }
 ```
 
-嵌入已有的 Tokio 服务时，用 `Client::sqlite(data_dir).await?` 打开本地数据目录，可以和 SQLx 0.9 的 SQLite 连接池共存。需要 PostgreSQL 或网页时分别启用 `postgres` 或 `inspector`。
+嵌入已有的 Tokio 服务时，用 `Client::sqlite(data_dir).await?` 打开本地数据目录。存储层使用异步 SQLx 0.9.1：每个 Store 持有一个单连接 SQLite 连接池，启用 WAL、`synchronous=NORMAL` 和 5 秒 `busy_timeout`，写事务使用 `BEGIN IMMEDIATE`。它可以和宿主自己的 SQLx 0.9 SQLite 连接池共存，但各自使用独立的连接和事务。数据目录、表结构与 JSON 快照/事件编码保持兼容，无需迁移文件。需要 PostgreSQL 或网页时分别启用 `postgres` 或 `inspector`；PostgreSQL 默认不启用 TLS，适用于本机连接或已有加密通道。
 
-连接现有服务时可去掉 `features = ["local"]`，将 `Client::memory()` 换成 `Client::from_env()?`。参见 [Rust 接入指南](docs/rust.md)、[任务 worker](examples/worker.rs) 和 [Axum 宿主示例](examples/host.rs)。
+连接现有服务时可去掉 `features = ["local"]`，将 `Client::memory()` 换成 `Client::from_env().await?`。参见 [Rust 接入指南](docs/rust.md)、[任务 worker](examples/worker.rs) 和 [Axum 宿主示例](examples/host.rs)。
 
 ## 从脚本发帖
 
@@ -143,7 +143,7 @@ vb tail checkout --last 3 --json
 use board_client::Board;
 
 async fn acknowledge(id: &str) -> anyhow::Result<()> {
-    let board = Board::from_env()?.as_profile("triage");
+    let board = Board::from_env().await?.as_profile("triage");
     board.reply(id, "收到了，正在排查").await?;
     Ok(())
 }
@@ -160,9 +160,9 @@ async fn acknowledge(id: &str) -> anyhow::Result<()> {
 ## 运行自己的消息板
 
 - **浏览器**　`vb serve` 自带网页界面。用 `vb inspect` 可以为已配置的远端消息板打开本地界面。只需 API 时用 `vb serve --no-inspect`。本机的 [OpenAPI 文档](http://127.0.0.1:4100/api/board/openapi.json) 随服务提供。
-- **本地持久化**　默认使用 `.board/local.db` 和 `.board/local/board/attachments/`。用 `--dir` 更换数据目录，或用 `--port 0` 分配空闲端口。切换端口后，请用终端打印的 API 地址更新 `BOARD_URL`。
+- **本地持久化**　默认使用 `.board/local.db` 和 `.board/local/board/attachments/`。SQLite 使用 WAL 和 `synchronous=NORMAL`，文件位置与旧版本一致，可沿用已有数据目录，无需迁移。用 `--dir` 更换数据目录，或用 `--port 0` 分配空闲端口。切换端口后，请用终端打印的 API 地址更新 `BOARD_URL`。
 - **临时测试**　`vb serve --memory` 在退出后丢弃数据。也可以在 Rust 中使用 `board_server::Board::memory()`。
-- **PostgreSQL**　通过 `BOARD_DATABASE_URL` 或 `--database-url` 指定连接串。当前客户端使用 `NoTls`，请使用本机连接或已有的加密通道。
+- **PostgreSQL**　通过 `BOARD_DATABASE_URL` 或 `--database-url` 指定连接串。存储层使用 SQLx 0.9.1 的 PostgreSQL 驱动，默认不启用 TLS，请使用本机连接或已有的加密通道；表结构沿用 JSONB/BYTEA，旧数据可直接打开，不生成迁移文件或 `_sqlx_migrations`。
 
 **从原版升级时请先备份。** 停止旧进程，复制完整的数据目录后再启动新版本。0.86 及更早版本的数据目录不再自动导入，需要保留旧数据时请先用旧版本导出。
 
@@ -191,6 +191,8 @@ mise run build
 ### 兼容范围
 
 本版移除了 Vercel 托管 Board、账号登录、项目发现、部署保护、Connect、Blob 和云端调度。网页由 Rust 渲染。上游的 TypeScript 中间件、回调和自定义渲染器需要按 Rust 接口接入。存储布局与原版有差异，大规模日志与长期生产负载尚未压测。
+
+存储、HTTP 和文件系统 I/O 已全面改为异步，SQLite 与 PostgreSQL 统一由 SQLx 0.9.1 驱动（移除 rusqlite 和同步 postgres 客户端）。`board-store` 的 `Backend`/`BoardTx` 改为异步显式事务，`EmbeddedBoard::transact` 由 `EmbeddedBoard::begin` 返回的事务守卫替代；`Board::execute`、`Client::sqlite`/`postgres`/`from_env`、`Board::from_env` 以及 CLI 文件钩子都需要 `await`。SQLite 数据目录、PostgreSQL 表结构与 JSON 快照/事件格式保持兼容，但附件写入现在是只写一次：重复的附件 ID 返回 `409 attachment_exists`，不会覆盖已有文件。完整接口变化见 [Rust 接入指南](docs/rust.md)。
 
 ## 许可证
 
