@@ -14,6 +14,9 @@ default = ["standalone"]
 standalone = ["dep:board-server", "dep:board-mcp"]
 
 [dependencies]
+clap = { version = "4", features = ["string"] }
+clap_complete = "4"
+strsim = "0.11"
 board-mcp = { path = "../board-mcp", optional = true }
 board-server = { path = "../board-server", optional = true }
 board-client = { path = "../board-client" }

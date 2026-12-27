@@ -285,29 +285,7 @@ fn outdated(action: &str) -> anyhow::Error {
 
 // Damerau-Levenshtein distance with transposed neighbors costing one edit.
 fn distance(a: &str, b: &str) -> usize {
-    let a = a.as_bytes();
-    let b = b.as_bytes();
-    let mut prev: Vec<usize> = (0..=b.len()).collect();
-    let mut row = vec![0; b.len() + 1];
-    let mut older = row.clone();
-    for i in 1..=a.len() {
-        row[0] = i;
-        for j in 1..=b.len() {
-            row[j] = (prev[j] + 1)
-                .min(row[j - 1] + 1)
-                .min(prev[j - 1] + usize::from(!a[i - 1].eq_ignore_ascii_case(&b[j - 1])));
-            if i > 1
-                && j > 1
-                && a[i - 1].eq_ignore_ascii_case(&b[j - 2])
-                && a[i - 2].eq_ignore_ascii_case(&b[j - 1])
-            {
-                row[j] = row[j].min(older[j - 2] + 1);
-            }
-        }
-        std::mem::swap(&mut older, &mut prev);
-        std::mem::swap(&mut prev, &mut row);
-    }
-    prev[b.len()]
+    strsim::damerau_levenshtein(&a.to_ascii_lowercase(), &b.to_ascii_lowercase())
 }
 pub fn closest_channel(ch: &str, channels: &[String]) -> Option<String> {
     let threshold = if ch.len() >= 6 { 2 } else { 1 };

@@ -2557,6 +2557,15 @@
     },
     {
       "group": "live",
+      "name": "completions",
+      "description": "generate shell completions for vb",
+      "hidden": true,
+      "arguments": [
+        { "name": "shell", "required": true, "description": "bash, zsh, fish, powershell or elvish" }
+      ]
+    },
+    {
+      "group": "live",
       "name": "help",
       "description": "this help, or a command's",
       "arguments": [

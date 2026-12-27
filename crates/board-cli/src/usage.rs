@@ -1,37 +1,45 @@
 //! Usage diagnostics generated from the command table.
-use super::{Args, Fault, TABLE, Value, entries, name, options, spec};
+use super::{Args, CLI, Command, Fault};
 use serde_json::json;
 
-fn distance(a: &str, b: &str) -> usize {
-    let a = a.to_lowercase().chars().collect::<Vec<_>>();
-    let b = b.to_lowercase().chars().collect::<Vec<_>>();
-    let mut prev = (0..=b.len()).collect::<Vec<_>>();
-    let mut before = prev.clone();
-    let mut row = prev.clone();
-    for (i, x) in a.iter().enumerate() {
-        row[0] = i + 1;
-        for (j, y) in b.iter().enumerate() {
-            row[j + 1] = (row[j] + 1)
-                .min(prev[j + 1] + 1)
-                .min(prev[j] + usize::from(x != y));
-            if i > 0 && j > 0 && a[i - 1] == *y && b[j - 1] == *x {
-                row[j + 1] = row[j + 1].min(before[j - 1] + 1)
+pub fn task(args: &Args) -> anyhow::Result<()> {
+    if let Some(arg) = args.arg(0) {
+        let cmd = match arg {
+            "comment" | "respond" => "reply",
+            other => other,
+        };
+        let given = args
+            .arg(1)
+            .filter(|s| !s.starts_with('-'))
+            .map(|s| s.trim_start_matches('#'));
+        if cmd == "reply"
+            || given.is_some()
+                && matches!(
+                    cmd,
+                    "read" | "label" | "edit" | "delete" | "react" | "typing"
+                )
+        {
+            let mut argv = vec!["vb", cmd, given.unwrap_or("<ID>")];
+            match cmd {
+                "reply" | "edit" => argv.push("<TEXT>"),
+                "label" => argv.push("<KEY=VALUE>"),
+                "react" => argv.push("<EMOJI>"),
+                _ => {}
             }
+            return Err(Fault::new("unknown_command",format!("{arg} isn't a command for vb tasks: a task is a thread, and {cmd} works on it as on any thread."),2).next("Run it on the task's thread",&argv).next("See how to use it",&["vb",cmd,"--help"]).into());
         }
-        std::mem::swap(&mut before, &mut prev);
-        std::mem::swap(&mut row, &mut prev)
     }
-    prev[b.len()]
+    Ok(())
 }
-fn closest<'a>(s: &str, candidates: impl Iterator<Item = &'a Value>) -> Option<&'a str> {
+fn closest<'a>(s: &str, candidates: impl Iterator<Item = &'a str>) -> Option<&'a str> {
+    let lower = s.to_lowercase();
     candidates
-        .map(name)
         .filter_map(|word| {
             let max = if s.chars().count() >= 6 { 2 } else { 1 };
             if s.len().abs_diff(word.len()) > max {
                 return None;
             }
-            let d = distance(s, word);
+            let d = strsim::damerau_levenshtein(&lower, &word.to_lowercase());
             (d <= max && d != 0).then_some((d, word))
         })
         .min_by_key(|t| t.0)
@@ -130,10 +138,14 @@ pub fn command(a: &Args, token: &str) -> Fault {
         }
         _ => {}
     }
-    let known = spec(cmd)
-        .map(|v| entries(v, "subcommands"))
-        .unwrap_or_else(|| entries(&TABLE, "commands"));
-    let guess = closest(token, known.iter());
+    let known = CLI.find_subcommand(cmd).unwrap_or(&CLI);
+    let guess = closest(
+        token,
+        known
+            .get_subcommands()
+            .filter(|c| !c.is_hide_set())
+            .map(Command::get_name),
+    );
     let mut message = format!(
         "Unknown command {token} for {}.",
         format!("vb {cmd}").trim_end()
@@ -245,7 +257,12 @@ pub fn option(a: &Args, token: &str) -> Fault {
         location.push(&a.sub)
     }
     let mut headline = format!("Unknown option {word} for {}.", location.join(" "));
-    let guess = spec(cmd).and_then(|c| closest(key.trim_start_matches('-'), options(c)));
+    let guess = CLI.find_subcommand(cmd).and_then(|c| {
+        closest(
+            key.trim_start_matches('-'),
+            c.get_arguments().filter_map(clap::Arg::get_long),
+        )
+    });
     if let Some(guess) = guess
         && key.starts_with("--")
         && !token.contains(char::is_whitespace)
