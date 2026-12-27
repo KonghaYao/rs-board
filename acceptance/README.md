@@ -37,6 +37,17 @@
 
 `inspector.py` 临时注册 Vitest 的测试夹具，在不改动上游文件的前提下把原测试创建的 URL、令牌和身份交给 Rust。它分别启动 `vb inspect` 和 `board-inspector` 的 `mount` 示例。对嵌入式接口，测试夹具将 Fetch 请求通过回环 HTTP 流转给 Axum，保留原 Host 和请求体。上游 Node 服务继续充当后端。
 
+### Projects 浏览器验收
+
+在仓库根目录构建当前分支的 `vb`，准备 Python Playwright 和 Chromium。脚本在临时目录启动 SQLite 服务，用浏览器创建项目、上传下载、编辑规则、关联讨论、移动资源、归档和恢复。它还会切换到窄屏深色模式，重启服务，并用 CLI 读回数据。
+
+```sh
+cargo build --locked --release --bin vb
+python acceptance/projects_browser.py target/release/vb
+```
+
+可追加 `--browser /path/to/chromium` 指定本地浏览器。Windows 下使用 `target/release/vb.exe`。该脚本独立于下方上游兼容性用例。
+
 ### 实际使用验收
 
 `dogfood.py` 为每对客户端和服务端分配独立的临时目录与随机端口。它验证多身份中文发帖回复、重复提交、条件回复冲突、消息修订、标签与检索、二进制附件往返、跨进程等待、输入状态、定时消息真实送达与取消、收件箱、批量任务依赖、四个工作进程竞争同一任务以及重启后数据恢复。
