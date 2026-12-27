@@ -1,3 +1,6 @@
+use crate::markdown::parser_source;
+use pulldown_cmark::{Event, Parser, Tag};
+
 #[derive(Debug)]
 pub struct Token<'a> {
     pub start: usize,
@@ -13,25 +16,30 @@ fn name_part(b: u8) -> bool {
 /// Offsets are byte positions at the boundaries of ASCII punctuation. Keeping
 /// the offsets lets us rewrite a mention without reformatting the markdown.
 pub fn tokens(text: &str) -> Vec<Token<'_>> {
+    if !text.contains('@') {
+        return vec![];
+    }
+    let input = parser_source(text);
+    let mut code = Parser::new(&input)
+        .into_offset_iter()
+        .filter_map(|(event, range)| {
+            matches!(event, Event::Start(Tag::CodeBlock(_)) | Event::Code(_)).then_some(range)
+        })
+        .peekable();
     let b = text.as_bytes();
     let mut i = 0;
     let mut result = vec![];
     while i < b.len() {
+        if let Some(range) = code.peek()
+            && i >= range.start
+        {
+            i = i.max(range.end);
+            code.next();
+            continue;
+        }
         let start = i;
         let c = b[i];
         i += 1;
-        if c == b'`' || (c == b'~' && b[start..].starts_with(b"~~~")) {
-            while i < b.len() && b[i] == c {
-                i += 1;
-            }
-            let marker = &text[start..i];
-            if let Some(end) = text[i..].find(marker)
-                && (marker.len() >= 3 || !text[i..i + end].contains('\n'))
-            {
-                i += end + marker.len();
-            }
-            continue;
-        }
         if c != b'@' || (start > 0 && (name_part(b[start - 1]) || b[start - 1] == b'@')) {
             continue;
         }
